@@ -2,6 +2,7 @@ import { Zalo, LoginQRCallbackEventType } from 'zca-js';
 import { createInterface } from 'node:readline';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { normalizeMessage, normalizeReaction, validateSend, validateAccount, withDeadline } from './normalize.mjs';
 import { attachHistory } from './history.mjs';
 import { attachPhoneSync } from './phone-sync.mjs';
@@ -17,6 +18,20 @@ globalThis.fetch = (url, options = {}) => fetchDirect(url, {...options,
 let api;
 let history;
 let phoneSync;
+let savedSession;
+const sessionSaves=new Map();
+async function savePending(pending) {
+  if(!savedSession)throw new Error('No saved Zalo session');
+  const session={...savedSession};
+  if(pending)session.chathub_phone_pending=pending;else delete session.chathub_phone_pending;
+  const request_id=randomUUID();
+  await new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{sessionSaves.delete(request_id);reject(new Error('Secure session save timeout'));},10_000);
+    sessionSaves.set(request_id,success=>{clearTimeout(timer);sessionSaves.delete(request_id);success?resolve():reject(new Error('Secure session save failed'));});
+    emit({event:'session',request_id,session});
+  });
+  savedSession=session;
+}
 let connecting = false;
 const names = new Map();
 const avatars = new Map();
@@ -157,8 +172,11 @@ async function connect(command) {
     history?.close();
     await phoneSync?.close();
     history=undefined;phoneSync=undefined;
+    savedSession=undefined;
     if (command.cmd === 'resume') {
-      api = await zalo.login(command.session);
+      const {chathub_phone_pending,...credentials}=command.session;
+      api = await zalo.login(credentials);
+      savedSession=command.session;
     } else {
       await mkdir(process.env.CHATHUB_DATA, {recursive:true});
       api = await zalo.loginQR({qrPath:join(process.env.CHATHUB_DATA, 'zalo-qr.png')}, (event) => {
@@ -173,13 +191,14 @@ async function connect(command) {
         } else if (event.type === LoginQRCallbackEventType.QRCodeScanned) {
           emit({event:'status', text:'Đã quét QR; xác nhận trên điện thoại.'});
         } else if (event.type === LoginQRCallbackEventType.GotLoginInfo) {
+          savedSession=event.data;
           emit({event:'session', session:event.data});
         }
       });
     }
     account = String(api.getOwnId());
     api.listener.on('message', (message) => handleMessageEvent(message, false));
-    phoneSync=attachPhoneSync(api,message=>handleMessageEvent(message,true),emit,{decodeEventData,dataRoot:process.env.CHATHUB_DATA});
+    phoneSync=attachPhoneSync(api,message=>handleMessageEvent(message,true),emit,{decodeEventData,dataRoot:process.env.CHATHUB_DATA,pendingTransfer:savedSession?.chathub_phone_pending,savePending});
     history=attachHistory(api,(message,page)=>handleMessageEvent(message,true,page),emit,{archive:phoneSync.archive,phonePending:phoneSync.pending});
     api.listener.on('reaction', (reaction) => handleReactionEvent(reaction));
     api.listener.on('old_reactions', (reactions) => {
@@ -249,7 +268,9 @@ async function connect(command) {
 }
 
 async function handle(command) {
+  if(command.cmd==='session_saved') {validateAccount(command,account);sessionSaves.get(command.request_id)?.(command.success===true);return;}
   if (command.cmd === 'login' || command.cmd === 'resume') return connect(command);
+  if(command.cmd==='retry_phone_sync') {validateAccount(command,account);await phoneSync?.retry();return;}
   if (command.cmd === 'fetch_history' || command.cmd === 'fetch_older') {
     try {
       validateAccount(command,account);

@@ -1626,6 +1626,11 @@ impl App {
     unsafe fn handle_ui_action(&mut self, payload: &Value) {
         match payload["action"].as_str().unwrap_or("") {
             "restore_history" => {let _ = self.write("messenger", &json!({"cmd":"history"}));}
+            "retry_zalo_sync" => {
+                if let Some(t)=self.model.threads.iter().find(|t|t.platform=="zalo") {
+                    let cmd=json!({"cmd":"retry_phone_sync","account_id":t.account_id});let _=self.write("zalo",&cmd);
+                }
+            }
             "refresh_avatars" => {let _ = self.write("messenger", &json!({"cmd":"refresh_metadata"}));}
             "fetch_older" | "history_latest" => {
                 let platform = payload["platform"].as_str().unwrap_or("messenger");

@@ -6,37 +6,57 @@ import {createHash} from 'node:crypto';
 import {openPhoneArchive} from './phone-archive.mjs';
 
 function backupURL(value) {
-  const u=new URL(value);
+  let u;try{u=new URL(value);}catch{throw Object.assign(new Error('Invalid backup URL'),{detail:'DOWNLOAD_URL'});}
   if(u.protocol!=='https:' || u.username || u.password || (u.port&&u.port!=='443') ||
-    !['zalo.me','zaloapp.com','zadn.vn','zdn.vn','zaloapp.com.vn'].some(h=>u.hostname===h||u.hostname.endsWith('.'+h)))throw new Error('Invalid backup URL host');
+    !['zalo.me','zaloapp.com','zadn.vn','zdn.vn','zaloapp.com.vn'].some(h=>u.hostname===h||u.hostname.endsWith('.'+h)))throw Object.assign(new Error('Invalid backup URL host'),{detail:'DOWNLOAD_HOST'});
   return u;
 }
 export async function downloadPhoneBackup(url,output,checksum,{cookie,fetch=globalThis.fetch,maxBytes=512*1024*1024,signal}={}) {
+  let stage='DOWNLOAD_CHECKSUM_FORMAT';
+  try {
   const checksumAlgorithms={32:'md5',40:'sha1',64:'sha256'};
   if(checksum && (!/^[a-f\d]+$/i.test(checksum)||!checksumAlgorithms[checksum.length]))throw new Error('Unsupported backup checksum');
   const hash=checksum?createHash(checksumAlgorithms[checksum.length]):null;
   const deadline=AbortSignal.timeout(10*60_000),abort=signal?AbortSignal.any([signal,deadline]):deadline;
   let target=backupURL(url),response;
   for(let n=0;n<=5;n++) {
-    response=await fetch(target,{redirect:'manual',signal:abort,headers:{Cookie:await cookie?.getCookieString(target.href)||'',Referer:'https://chat.zalo.me/'}});
+    stage='DOWNLOAD_COOKIE';let cookies=await cookie?.getCookieString(target.href)||'';
+    // Zalo PC authenticates phone backup downloads using its auth-domain cookie.
+    // Restrict this exception to the observed backup service, including redirects.
+    if(target.hostname==='trans-bin.zaloapp.com') {
+      const auth=(await cookie?.getCookieString('https://chat.zalo.me/')||'').split(/;\s*/).find(c=>c.startsWith('zpw_sek='));
+      if(auth)cookies=[...cookies.split(/;\s*/).filter(c=>c&&!c.startsWith('zpw_sek=')),auth].join('; ');
+    }
+    stage='DOWNLOAD_NETWORK';response=await fetch(target,{redirect:'manual',signal:abort,headers:{Cookie:cookies,Referer:'https://chat.zalo.me/'}});
     if([301,302,303,307,308].includes(response.status)) {
+      stage='DOWNLOAD_REDIRECT';
       await response.body?.cancel();target=backupURL(new URL(response.headers.get('location')||'',target));
       if(n===5)throw new Error('Too many backup redirects');
     } else break;
   }
-  if(!response.ok || !response.body)throw new Error('Backup download failed');
-  if(Number(response.headers.get('content-length'))>maxBytes){await response.body.cancel();throw new Error('Backup size limit');}
+  if(!response.ok){await response.body?.cancel();throw Object.assign(new Error('Backup HTTP failure'),{detail:'DOWNLOAD_HTTP',status:response.status});}
+  stage='DOWNLOAD_BODY';if(!response.body)throw new Error('Missing backup body');
+  stage='DOWNLOAD_SIZE';if(Number(response.headers.get('content-length'))>maxBytes){await response.body.cancel();throw new Error('Backup size limit');}
+  stage='DOWNLOAD_DISK';
   const file=await open(output,'wx',0o600);let size=0;
   try {
+    stage='DOWNLOAD_BODY';
     for await(const chunk of response.body) {
+      stage='DOWNLOAD_SIZE';
       size+=chunk.length;if(size>maxBytes)throw new Error('Backup size limit');
       hash?.update(chunk);
+      stage='DOWNLOAD_DISK';
       let offset=0;while(offset<chunk.length){const r=await file.write(chunk,offset,chunk.length-offset);if(!r.bytesWritten)throw new Error('Backup disk write failed');offset+=r.bytesWritten;}
+      stage='DOWNLOAD_BODY';
     }
+    stage='DOWNLOAD_DISK';
     await file.sync();
+    stage='DOWNLOAD_EMPTY';
     if(!size)throw new Error('Empty backup');
+    stage='DOWNLOAD_CHECKSUM';
     if(hash && hash.digest('hex')!==checksum.toLowerCase())throw new Error('Backup checksum mismatch');
   } finally {await file.close();}
+  }catch(e){const detail=['DOWNLOAD_URL','DOWNLOAD_HOST','DOWNLOAD_HTTP'].includes(e.detail)?e.detail:stage;throw Object.assign(new Error(detail),{detail,status:Number.isInteger(e.status)?e.status:undefined});}
 }
 
 async function installedDecoder() {

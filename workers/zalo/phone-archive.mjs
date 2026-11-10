@@ -1,6 +1,7 @@
 import {DatabaseSync} from 'node:sqlite';
 import {readdir,lstat,open} from 'node:fs/promises';
 import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
 
 const types={0:'webchat',2:'chat.doodle',3:'chat.photo',4:'chat.photo',6:'chat.voice',10:'chat.sticker',12:'chat.recommended',15:'chat.list.action',18:'chat.location.new',19:'chat.video.msg',22:'share.file',23:'chat.gif',24:'chat.webcontent',31:'chat.photo',33:'chat.delete',36:'chat.undo',53:'chat.webcontent.v2'};
 const excluded='20,21,25,26,29,32,34,35,45,51,52';
@@ -11,7 +12,7 @@ async function database(path,validate=true) {
   if(!stat?.isFile() || stat.isSymbolicLink() || stat.size<100)throw new Error('Invalid archive database');
   const f=await open(path,'r');
   try{const b=Buffer.alloc(16);await f.read(b,0,16,0);if(b.toString()!=='SQLite format 3\0')throw new Error('Invalid archive database');}finally{await f.close();}
-  const db=new DatabaseSync(path,{readOnly:true,enableDoubleQuotedStringLiterals:false});
+  const db=new DatabaseSync(pathToFileURL(path).href+'?immutable=1',{readOnly:true,enableDoubleQuotedStringLiterals:false});
   try{if(validate&&db.prepare('PRAGMA quick_check').get()?.quick_check!=='ok')throw new Error('Corrupt archive database');return db;}catch(e){db.close();throw e;}
 }
 
