@@ -2,6 +2,7 @@
 
 ## Current behavior
 
+- All and Zalo inbox filters order personal/group conversations by newest sent or received message. Friend `lastActionTime` is presence metadata and must not become conversation time. Regression checks run the actual worker with a synthetic friend and exercise both UI filters, incoming/outgoing reordering and draft preservation.
 - One automatic phone-transfer request per account, remembered across ChatHub restarts in a protected account request marker. Reconnect and ordinary reopen do not request again. Failed, rejected, timed-out or interrupted attempts remain incomplete; they never become success or automatically retry.
 - After a matched backup control, preserve its bounded metadata and generated RSA private key inside the existing DPAPI-protected Zalo session. Wait for the Rust host's correlated save acknowledgment before downloading. An unfinished transfer can resume its download/import once at startup without a fresh phone request, for up to24 hours; invalid/expired records stop without requesting again. Clear pending metadata after verified cache creation. Cleanup-save failures never hide verified history.
 - Maintenance-only `retry_phone_sync` allows one explicit repair attempt per worker, preferring an existing pending transfer. It cannot overlap an unresolved original request. Ordinary startup never resets the account attempt marker; there is no load/retry button.
@@ -34,3 +35,5 @@ Actual approved backup now downloads with checksum validation, decrypts, passes 
 ## Verification
 
 Final command results recorded in task response and implementation ledger. Messenger helper unchanged; its suite is checked for compatibility.
+
+Inbox-order follow-up: Zalo45/45 and UI17/17 passed. Installed worker matches source; after restart, live app state has no Zalo conversation timestamp ahead of its latest message and no empty contact promoted by presence metadata. Existing phone cache reopened without another phone request.

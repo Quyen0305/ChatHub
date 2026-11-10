@@ -1,6 +1,40 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {createInterface} from 'node:readline';
+import {fileURLToPath} from 'node:url';
 import { normalizeMessage, normalizeReaction, validateSend, validateAccount, withDeadline } from './normalize.mjs';
+
+test('friend online activity never becomes conversation message time', {timeout:5000}, async t => {
+  const script = `
+    import {Zalo} from 'zca-js';
+    import {EventEmitter} from 'node:events';
+    Zalo.prototype.login=async()=>({
+      getOwnId:()=> '11', custom(){},
+      listener:Object.assign(new EventEmitter(),{start(){},stop(){}}),
+      fetchAccountInfo:async()=>null,
+      getAllFriends:async()=>[{userId:'22',displayName:'Fixture friend',lastActionTime:1794286800000}],
+      getAllGroups:async()=>({gridVerMap:{}})
+    });
+    await import('./worker.mjs');
+  `;
+  const child=spawn(process.execPath,['--input-type=module','--eval',script],{cwd:fileURLToPath(new URL('.',import.meta.url)),windowsHide:true});
+  t.after(()=>child.kill());
+  const exited=once(child,'exit'),events=[];
+  let stderr='';child.stderr.on('data',chunk=>{stderr+=chunk;});
+  const lines=createInterface({input:child.stdout});t.after(()=>lines.close());
+  lines.on('line',line=>{
+    const event=JSON.parse(line);events.push(event);
+    if(event.event==='thread')child.stdin.write(JSON.stringify({cmd:'shutdown'})+'\n');
+  });
+  child.stdin.write(JSON.stringify({cmd:'resume',session:{}})+'\n');
+  const [code]=await exited;
+  assert.equal(code,0,stderr);
+  const thread=events.find(e=>e.event==='thread');
+  assert.ok(thread,'friend metadata must reach host');
+  assert.equal(thread.timestamp||0,0,'lastActionTime is presence, not latest sent/received message');
+});
 
 test('preserves real IDs and Vietnamese content, keeps group routing', () => {
   const m = normalizeMessage({type:1, threadId:'42', isSelf:false, data:{msgId:'123',uidFrom:'7',dName:'An',content:'Xin chào 👋',ts:'123456'}});

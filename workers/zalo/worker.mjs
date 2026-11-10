@@ -234,7 +234,6 @@ async function connect(command) {
         thread_type: 0,
         title,
         avatar_url: avatarUrl,
-        timestamp: Number(friend.lastActionTime) || 0,
       });
     }
     const groups = await api.getAllGroups();
