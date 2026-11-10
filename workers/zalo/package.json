@@ -1,0 +1,8 @@
+{
+  "name": "chat-hub-zalo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": { "test": "node --test normalize.test.mjs" },
+  "dependencies": { "zca-js": "2.2.0" }
+}
