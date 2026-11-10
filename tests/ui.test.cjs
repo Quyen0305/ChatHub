@@ -26,6 +26,30 @@ before(async()=>{
 after(async()=>{await browser?.close();await new Promise(resolve=>server?.close(resolve));});
 async function loadFixture(){await page.evaluate(f=>{demoMode=false;state=f;selectedKey='messenger:fixture:42';renderUI(true);},fixture);}
 
+test('slow state reads never overlap and resume after completion',async()=>{
+  const isolated=await browser.newPage();
+  let calls=0,active=0,maxActive=0,release;
+  const held=new Promise(resolve=>{release=resolve;});
+  await isolated.route('**/api/state?*',async route=>{calls++;active++;maxActive=Math.max(maxActive,active);await held;active--;await route.fulfill({json:fixture});});
+  try {
+    await isolated.goto(base+'?token=fixture');
+    await isolated.waitForTimeout(1100);
+    assert.equal(maxActive,1);
+    release();await isolated.waitForTimeout(500);
+    assert.ok(calls>=2);
+  }finally{release();await isolated.close();}
+});
+
+test('revisiting conversations requests the selected message buffer without losing draft',async()=>{
+  await page.reload();await loadFixture();
+  await page.locator('#composeInput').fill('Bản nháp giữ lại');
+  await page.waitForTimeout(50);const start=actions.length;
+  await page.evaluate(()=>{selectThread('zalo:fixture:43');selectThread('messenger:fixture:42');});
+  await page.waitForTimeout(100);
+  assert.deepEqual(actions.slice(start).filter(a=>a.action==='select').map(a=>a.index),[1,0]);
+  assert.equal(await page.locator('#composeInput').inputValue(),'Bản nháp giữ lại');
+});
+
 test('inbox places most recent outgoing or incoming message first even after out of order history',async()=>{
   await loadFixture();
   assert.deepEqual(await page.locator('.thread-title').allTextContents(),['An','Bình']);

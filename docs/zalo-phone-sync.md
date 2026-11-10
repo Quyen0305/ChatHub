@@ -1,31 +1,28 @@
 # Zalo phone history — 2026-11-10
 
-## Implemented
+## Current behavior
 
-- One automatic transfer attempt per authenticated worker, after first cipher key. Saved-session login counts as a new worker login. Reconnect, repeated cipher keys, repeated/foreign/late control events never trigger another attempt.
-- Source-evidenced legacy `pull_mobile_msg` request with fresh RSA-2048 public key and current device IMEI; preserves phone confirmation. Request acceptance alone is not import success.
-- Observes controls alongside zca-js without replacing its live message/history listener. Existing session AES/cookies/API helpers and server ID mapping are reused; no credentials logged.
-- Downloads into a private per-worker temporary directory; HTTPS Zalo-owned hosts, at most five redirects, cookies scoped independently to each target, 512 MiB/10-minute limits, optional recognized checksum verification. No phone-provided filename is used as a filesystem path.
-- Installed compatible Zalo runtime/addon only, no copied Zalo binaries or app bundle execution. Checks x86 executable and enabled RunAsNode fuse, probes native exports, then launches hidden child to unwrap RSA key/decode. Keys travel over stdin, never command line or logs. Native stdout is framed and bounded; children have timeout and close handling.
-- SQLite formats 0 and 1: validate file signature, quick_check, required columns, raw counts, positive usable count, exact sender/thread/account ID mapping. Current IDs never pass through Number. Reject unsafe original numeric IDs rather than rounding them. Already-expired TTL messages are excluded using the installed app's millisecond expiry rule.
-- Personal/group recent pages seed automatically. Local archive pages and server pages merge by time/ID with at most 100 emitted per scroll. Reset cursor when truncation would skip server rows. Same-timestamp numeric IDs sort consistently through worker, Rust model and browser UI. A late phone import reopens exhausted paging without replacing current visible window or draft.
-- Archive lives only for this authenticated worker. Close aborts downloads, stops owned native children and removes this worker's directory. Forced termination can leave protected temporary files; no secure deletion claim.
+- One automatic phone-transfer request per account, remembered across ChatHub restarts in a protected account request marker. Reconnect and ordinary reopen do not request again. Failed, rejected, timed-out or interrupted attempts remain incomplete; they never become success or automatically retry.
+- Installed Zalo legacy routing distinguishes `transfer_msg` (after-login trigger) and `syncmsgmb` (phone confirmation/backup). Both are observed alongside zca-js without replacing live/history listeners. Foreign public keys, late controls and other accounts are rejected.
+- Fresh RSA-2048 request preserves phone approval. HTTPS Zalo-owned download hosts only; scoped cookies, five redirects, 512 MiB/10-minute bounds, checksum validation when present. Keys travel over stdin to installed compatible hidden native helper, never command line/logs. No shipped Zalo binaries copied.
+- Decoded SQLite formats 0/1 require valid signature, quick_check, columns, counts, positive readable rows, exact identity mappings and matching account. Follow installed client's origin_db count precedence. Read-only pages exclude expired TTL/service/unstable-ID records and preserve timestamp ties.
+- After validation, save SQLite plus exact mappings in `%LOCALAPPDATA%/ChatHub/zalo-history-<account>`, publishing staged directory with rename. Restore requires matching account/version and validated SQLite; no network ID mapping or phone request. Windows user/SYSTEM ACL inherited from protected data root. SQLite and mapping cache are local plaintext under that ACL; session credentials remain DPAPI-protected. Cache is never committed to repository.
+- Close stops owned children/downloads and deletes unpublished staging only. Published cache survives close and is preserved on read failure. Forced termination may leave staging. No secure-deletion or power-loss durability claim.
+- One preview per imported conversation; up to100 recent rows when selected, including native fallback. Scroll merges local/server pages, bounded to100 per request. Late import reopens exhausted paging without replacing active history/draft. Unreadable cache is detached so server history can keep working.
+- Safe stage codes distinguish BACKUP_METADATA, BACKUP_DOWNLOAD, BACKUP_DECODE, ARCHIVE_VALIDATE, CACHE_SAVE and CACHE_READ. No message bodies, cookies, keys or download URLs appear in status.
+
+## Embedded UI memory
+
+Previously every state update copied all message buffers and history into WebView2; slow 350 ms polls overlapped. Snapshot now includes full buffers only for selected chat; others carry a text preview capped at512 characters without inline message media. One state request at a time,10-second timeout. All messages/drafts remain in backend model and selected buffers reload on selection. Existing per-thread300 / history300 limits remain. This reduces frontend allocation but is not a global backend memory cap.
+
+Windows commit usage was near its limit when original OOM was investigated. This does not prove ChatHub alone caused crash; no pagefile settings or unrelated processes changed.
 
 ## Verified and unverified boundaries
 
-Static research used installed Zalo PC 26.10.20.3253 JavaScript package/native addon. Reports are in task research directory `research/zalo-pc/`. Source default sync_2_pc flag is false, but server can override; presence of v1 code does not prove this account accepts it.
+Static evidence: installed Zalo PC26.10.20.3253 JavaScript/native addon, including distinct legacy control routes. Installed isolated native helper loads. Synthetic junk format0 is rejected by SQLite validation even when native decoder reports success. Synthetic verified caches reopen across importer instances without mapping network access.
 
-Real installed isolated decoder loads successfully. A synthetic RSA-wrapped junk format0 archive is rejected by SQLite validation even though native decoder returns result0. This proves the failure path and runtime integration, not positive backup decryption.
+Tests cover control routing, no repeat after restart, cached previews/selected pages, account mismatch, invalid archive, page read failure, close during awaited read, paging/timestamp ties, bounded browser snapshots, single-flight polls, drafts/selection and existing media preservation. No real-account login, phone transfer, PIN or sends used. Real-account legacy acceptance and positive actual-backup decryption remain unverified. Sync-v2 remains unsupported. Unsupported message types or unavailable attachments may still not render; no claim to restore every original message/media.
 
-Tests use synthetic SQLite, controls and HTTP responses. No real-account login, phone request, history download, PIN or send was used. Current-account v1 acceptance, temp-key timing, phone approval and positive decoding of real backup remain unverified. sync-v2 requires its shipped WASM crypto/codec/protobuf work and is not implemented. Other Zalo releases are unverified.
+## Verification
 
-Imported raw records are not equivalent to fully rendered messages: unsupported message types, missing stable server IDs, excluded service records and unavailable attachments may not appear. Success status says history was opened; it does not promise all original messages/media. An archive with no readable messages never produces success.
-
-## Checks
-
-- `node --test --test-isolation=none workers/zalo/normalize.test.mjs workers/zalo/history.test.mjs workers/zalo/phone-sync.test.mjs`: 24 passed, including installed isolated native helper smoke.
-- `cargo test --offline --locked`: 24 passed, one internal lifecycle fixture entry ignored directly.
-- `node --test --test-isolation=none tests/ui.test.cjs`: 14 passed in isolated headless Edge.
-- Full Messenger Go suite passed; no Messenger worker code changes in this task.
-
-Read-only review identified timestamp-tie pagination stall and raw-count-only false success. Both reproduced RED, fixed, and covered by passing regression suites. An existing UI test raced its render scroll-suppression animation frame; it now waits for render readiness before simulating user scroll.
+Final command results recorded in task response and implementation ledger. Messenger helper unchanged; its suite is checked for compatibility.

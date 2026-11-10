@@ -255,6 +255,7 @@ async function handle(command) {
       validateAccount(command,account);
       if(!api || !history)throw new Error('Offline');
       if(command.cmd==='fetch_history') {
+        await phoneSync?.openThread(command.thread_id,command.thread_type);
         if(command.thread_type===1)await history.openGroup(command.thread_id);
       } else await history.load(command);
     } catch {

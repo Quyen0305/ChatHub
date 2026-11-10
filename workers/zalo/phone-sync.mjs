@@ -1,12 +1,14 @@
 import {generateKeyPair} from 'node:crypto';
 import {promisify} from 'node:util';
 import {hostname} from 'node:os';
+import {writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
 import {preparePhoneImporter} from './phone-transfer.mjs';
 
 const generate=promisify(generateKeyPair);
 export function attachPhoneSync(api,receive,emit,{decodeEventData,dataRoot,prepare=()=>preparePhoneImporter(api,dataRoot),timeoutMs=10*60_000}={}) {
   const listener=api.listener,account=String(api.getOwnId()),pcName=hostname();
-  let attempted=false,closed=false,state='idle',key,importer,archive,timer,tempKey='',socket,chain=Promise.resolve();
+  let attempted=false,closed=false,state='idle',key,importer,archive,timer,tempKey='',socket,chain=Promise.resolve(),selected;
   const status=text=>emit({event:'status',text:'Zalo: '+text});
   api.custom('chatHubPullPhone',async({ctx,utils,props})=>{
     const params=utils.encodeAES(JSON.stringify({pc_name:pcName,public_key:props.publicKey,from_seq_id:0,is_retry:0,min_seq_id:0,temp_key:props.tempKey,imei:ctx.imei}));
@@ -20,14 +22,36 @@ export function attachPhoneSync(api,receive,emit,{decodeEventData,dataRoot,prepa
   function fail(text) {
     if(closed||state==='done')return;
     state='done';clearTimeout(timer);key=undefined;
-    status(text+' Không tự lặp yêu cầu trong phiên đăng nhập này.');
+    archive?.close();archive=undefined;
+    status(text+' Không tự lặp yêu cầu đồng bộ điện thoại.');
     void importer?.close().catch(()=>{});
+  }
+  async function publish(candidate) {
+    archive=candidate;
+    for(const thread of candidate.threads) {
+      if(closed)return;
+      const page=await candidate.page({thread_id:thread.id,thread_type:thread.type,before:Date.now(),limit:selected?.id===thread.id&&selected.type===thread.type?100:1});
+      if(closed)return;
+      for(const message of page.messages)receive(message);
+      emit({event:'history_available',thread_id:thread.id,thread_type:thread.type});
+    }
+    state='done';
+    status('đã mở lịch sử lưu trên máy. Cuộn lên để đọc tin cũ; một số loại tin, ảnh/tệp có thể chưa hiển thị đầy đủ.');
   }
   async function start() {
     if(attempted||closed)return;attempted=true;state='preparing';
     try {
       importer=await prepare();
       if(closed){await importer.close();return;}
+      state='restoring';
+      const cached=await importer.restore?.(account);
+      if(closed){cached?.close();return;}
+      if(cached){await publish(cached);return;}
+      if(dataRoot) {
+        if(!/^\d{1,40}$/.test(account))throw new Error('Invalid account');
+        try {await writeFile(join(dataRoot,`zalo-sync-${account}.json`),JSON.stringify({version:1,attempted:true}),{flag:'wx',mode:0o600});}
+        catch(e){if(e.code!=='EEXIST')throw e;fail('Lượt đồng bộ điện thoại trước chưa hoàn tất; chưa có bản lịch sử hợp lệ trên máy.');return;}
+      }
       const pair=await generate('rsa',{modulusLength:2048,publicKeyEncoding:{type:'spki',format:'der'},privateKeyEncoding:{type:'pkcs1',format:'pem'}});
       if(closed)return;
       key={publicKey:pair.publicKey.toString('base64'),privateKey:pair.privateKey};state='waiting';
@@ -37,10 +61,11 @@ export function attachPhoneSync(api,receive,emit,{decodeEventData,dataRoot,prepa
     } catch {
       if(state==='preparing')fail('Chưa khởi động được bộ đọc bản sao; cần Zalo PC tương thích cài trên máy.');
       else if(state==='waiting')fail('Máy chủ chưa chấp nhận yêu cầu đồng bộ điện thoại.');
+      else fail('Chưa mở được lịch sử lưu trên máy (CACHE_READ); bản lưu vẫn được giữ.');
     }
   }
   async function control(content) {
-    if(closed||!content||content.act_type!=='transfer_msg')return;
+    if(closed||!content||!['transfer_msg','syncmsgmb'].includes(content.act_type))return;
     let data=content.data;
     if(typeof data==='string'){try{data=JSON.parse(data);}catch{return;}}
     if(!data||typeof data!=='object')return;
@@ -62,17 +87,8 @@ export function attachPhoneSync(api,receive,emit,{decodeEventData,dataRoot,prepa
         status('đang tải và kiểm tra bản sao tin nhắn từ điện thoại…');
         const candidate=await importer.import(data,key.privateKey,account);key=undefined;
         if(closed){candidate.close();return;}
-        // Validate and publish after every initial page can be read. Empty/failed
-        // archive decoding is never represented as successful phone transfer.
-        for(const thread of candidate.threads) {
-          const page=await candidate.page({thread_id:thread.id,thread_type:thread.type,before:Date.now(),limit:100});
-          if(closed)return;
-          for(const message of page.messages)receive(message);
-          emit({event:'history_available',thread_id:thread.id,thread_type:thread.type});
-        }
-        archive=candidate;state='done';
-        status('đã mở lịch sử từ bản sao điện thoại. Cuộn lên để đọc tin cũ; một số loại tin, ảnh/tệp có thể chưa hiển thị đầy đủ.');
-      } catch {fail('Chưa nhập được bản sao điện thoại: dữ liệu, định dạng hoặc bộ giải mã chưa tương thích. Tin đang có vẫn được giữ.');}
+        await publish(candidate);
+      } catch(e) {const code=/^[A-Z_]{2,40}$/.test(e.code||'')?e.code:'ARCHIVE_READ';fail(`Chưa nhập được bản sao điện thoại (${code}). Tin đang có vẫn được giữ.`);}
     }
   }
   async function frame(buffer) {
@@ -82,7 +98,10 @@ export function attachPhoneSync(api,receive,emit,{decodeEventData,dataRoot,prepa
       for(const item of decoded?.data?.controls||[])await control(item?.content);
     } catch { /* Ignore unrelated or malformed transport events; existing listener stays in charge. */ }
   }
-  function enqueue(buffer){chain=chain.then(()=>frame(buffer)).catch(()=>{});}
+  function enqueue(buffer){
+    if(closed||['done','importing'].includes(state)||!Buffer.isBuffer(buffer)||buffer.length<5||buffer.length>8*1024*1024||buffer[0]!==1||![601,603].includes(buffer.readUInt16LE(1))||buffer[3]!==0)return;
+    chain=chain.then(()=>frame(buffer)).catch(()=>{});
+  }
   function observe() {
     if(socket===listener.ws)return;
     socket?.off('message',enqueue);socket=listener.ws;socket?.on('message',enqueue);
@@ -90,6 +109,11 @@ export function attachPhoneSync(api,receive,emit,{decodeEventData,dataRoot,prepa
   function onKey(){const work=start();chain=chain.then(()=>work);}
   listener.on('connected',observe);listener.on('cipher_key',onKey);observe();
   return {archive:()=>archive,pending:()=>!['idle','done'].includes(state),idle:()=>chain,
+    async openThread(id,type){
+      selected={id,type};
+      const page=await archive?.page({thread_id:id,thread_type:type,before:Date.now(),limit:100});
+      if(!closed)for(const message of page?.messages||[])receive(message);
+    },
     async close(){closed=true;state='done';clearTimeout(timer);key=undefined;listener.off('connected',observe);listener.off('cipher_key',onKey);socket?.off('message',enqueue);archive?.close();await importer?.close();}
   };
 }

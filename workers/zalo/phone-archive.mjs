@@ -15,7 +15,7 @@ async function database(path,validate=true) {
   try{if(validate&&db.prepare('PRAGMA quick_check').get()?.quick_check!=='ok')throw new Error('Corrupt archive database');return db;}catch(e){db.close();throw e;}
 }
 
-export async function openPhoneArchive(root,{format,rawUid,account,mapIds,parseBinNet,expectedMessages,expectedThreads}) {
+export async function openPhoneArchive(root,{format,rawUid,account,mapIds,parseBinNet,expectedMessages,expectedThreads,mappings}) {
   if(![0,1].includes(format))throw new Error('Unsupported archive format');
   rawUid=id(rawUid);account=id(account);
   const descriptors=[],friends=new Set([rawUid]),groups=new Set();
@@ -24,6 +24,7 @@ export async function openPhoneArchive(root,{format,rawUid,account,mapIds,parseB
   if(format===1) {
     for(const name of await readdir(root)) {
       const match=/^(group_)?(\d{1,40})\.db$/.exec(name);
+      if(name==='manifest.json')continue;
       if(!match)throw new Error('Unexpected archive database filename');
       const d={path:join(root,name),plain:match[2],type:match[1]?1:0};
       const db=await database(d.path);
@@ -63,7 +64,7 @@ export async function openPhoneArchive(root,{format,rawUid,account,mapIds,parseB
       const batch=list.slice(n,n+500);
       // Original IDs in this API are JSON numbers; never round a value to send it.
       if(batch.some(v=>BigInt(v)>BigInt(Number.MAX_SAFE_INTEGER)))throw new Error('Unsafe original ID mapping');
-      const result=await mapIds(key==='fids'?batch.map(Number):[],key==='gids'?batch.map(Number):[]);
+      const result=mappings?{[key]:batch.map(v=>mappings[key]?.[v])}:await mapIds(key==='fids'?batch.map(Number):[],key==='gids'?batch.map(Number):[]);
       if(!Array.isArray(result?.[key]) || result[key].length!==batch.length)throw new Error('Archive ID mapping mismatch');
       result[key].forEach((v,i)=>{if(typeof v==='number'&&!Number.isSafeInteger(v))throw new Error('Unsafe mapped identity');target.set(batch[i],id(key==='gids'?String(v).replace(/^g/,''):v));});
     }
@@ -104,5 +105,6 @@ export async function openPhoneArchive(root,{format,rawUid,account,mapIds,parseB
     });
     return {messages,has_more};
   }
-  return {messageCount,usableCount,threads:descriptors.map(d=>({id:d.thread,type:d.type})),page,close(){closed=true;}};
+  const metadata={version:1,format,rawUid,account,expectedMessages:messageCount,expectedThreads:descriptors.length,mappings:{fids:Object.fromEntries(fm),gids:Object.fromEntries(gm)}};
+  return {metadata,messageCount,usableCount,threads:descriptors.map(d=>({id:d.thread,type:d.type})),page,close(){closed=true;}};
 }

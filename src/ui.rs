@@ -1255,48 +1255,8 @@ impl App {
         let z_txt = self.statuses.get("zalo").map(String::as_str).unwrap_or("Zalo: chưa kết nối");
         let banner = format!("{m_txt}   ·   {z_txt}");
 
-        let threads_json: Vec<Value> = self.model.threads.iter().map(|t| {
-            let encode_messages = |messages: &[Message]| -> Vec<Value> { messages.iter().map(|m| {
-                let atts: Vec<Value> = m.attachments.iter().map(|a| json!({
-                    "kind": a.kind,
-                    "url": a.url,
-                    "preview_url": a.preview_url,
-                    "name": a.name,
-                })).collect();
-                let reacts: Vec<Value> = m.reactions.iter().map(|r| json!({
-                    "sender_id": r.sender_id,
-                    "emoji": r.emoji,
-                })).collect();
-                json!({
-                    "id": m.id,
-                    "sender_id": m.sender_id,
-                    "sender": m.sender,
-                    "sender_avatar": m.sender_avatar,
-                    "text": m.text,
-                    "own": m.own,
-                    "timestamp": m.timestamp,
-                    "status": m.status,
-                    "attachments": atts,
-                    "reactions": reacts,
-                })
-            }).collect() };
-            let msgs = encode_messages(&t.messages);
-            json!({
-                "platform": t.platform,
-                "account_id": t.account_id,
-                "id": t.id,
-                "kind": t.kind,
-                "title": t.title,
-                "avatar_url": t.avatar_url,
-                "snippet": t.snippet,
-                "timestamp": t.timestamp,
-                "draft": t.draft,
-                "messages": msgs,
-                "history": {"active":t.history.active,"loading":t.history.loading,"loaded":t.history.loaded,"before":t.history.before,
-                    "after":t.history.after,"cursor":t.history.cursor,"newer":t.history.newer,"newer_end":t.history.newer_end,"request_id":t.history.request_id,
-                    "has_more":t.history.has_more,"error":t.history.error,"messages":encode_messages(&t.history.messages)},
-            })
-        }).collect();
+        let threads_json: Vec<Value> = self.model.threads.iter().enumerate()
+            .map(|(i,t)|t.web_snapshot(self.selected == Some(i))).collect();
 
         let snap = json!({
             "threads": threads_json,
@@ -1697,6 +1657,12 @@ impl App {
                 }
                 self.sync_web_snapshot();
             }
+            "select" => {
+                if let Some(idx) = payload["index"].as_u64().map(|i| i as usize).filter(|i|*i < self.model.threads.len()) {
+                    self.selected = Some(idx);
+                    self.sync_web_snapshot();
+                }
+            }
             "fetch_history" => {
                 if let Some(idx) = payload["index"].as_u64().map(|i| i as usize) {
                     if let Some(t) = self.model.threads.get(idx) {
@@ -1986,6 +1952,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         app.save_draft();
                         let lb_index = SendMessageW(app.list, LB_GETCURSEL, 0, 0);
                         app.selected = if lb_index < 0 { None } else { app.visible_threads.get(lb_index as usize).copied() };
+                        if let Some(index)=app.selected { app.handle_ui_action(&json!({"action":"fetch_history","index":index})); }
                         app.render_chat(true);
                     }
                     _ => {}

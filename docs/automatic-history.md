@@ -1,3 +1,5 @@
+> Superseded for Zalo phone transfer persistence by `zalo-phone-sync.md`: verified phone cache now survives restarts and an account request marker prevents automatic repeats. Statements below about temporary phone archives describe the previous version. Messenger recent buffers still reload from the platform.
+
 # Automatic personal/group history — 2026-11-09
 
 User chose recent messages on open and older messages when scrolling upward, for Messenger and Zalo personal/group chats. This replaces manual history/date/latest navigation. The authentication PIN submit remains in the secure-storage dialog because Messenger requires user input; it is not a history paging control.

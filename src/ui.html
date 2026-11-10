@@ -1426,6 +1426,8 @@ let selectedKey = null;
 let lastMsgCount = 0;
 let lastAuthSeq = -1;
 let lastStateJson = '';
+let statePollPending = false;
+let lastBackendSelection = '';
 let lastListHtml = '';
 let lastHeaderHtml = '';
 let lastViewportHtml = '';
@@ -1899,6 +1901,10 @@ function renderUI(forceScrollBottom = false) {
 
   // Selected Thread Header & Chat Viewport
   const selectedThread = all.find(t => threadKey(t) === selectedKey) || null;
+  if(selectedThread && !demoMode && lastBackendSelection!==selectedKey) {
+    lastBackendSelection=selectedKey;
+    apiPost({action:'select',index:all.indexOf(selectedThread)});
+  }
   const history = selectedThread?.history;
   const browsing = history?.active && (history.loaded || history.before > 0 || history.messages?.length > 0);
   const historyToolbar = document.getElementById('historyToolbar');
@@ -2186,8 +2192,10 @@ window.addEventListener('keydown', (e) => {
 
 async function pollState() {
   if (!TOKEN) { renderUI(); return; }
+  if (statePollPending) return;
+  statePollPending = true;
   try {
-    const res = await fetch('/api/state?token=' + encodeURIComponent(TOKEN), { cache: 'no-store' });
+    const res = await fetch('/api/state?token=' + encodeURIComponent(TOKEN), { cache: 'no-store', signal:AbortSignal.timeout(10000) });
     if (res.ok) {
       const txt = await res.text();
       if (txt === lastStateJson) return;
@@ -2199,7 +2207,7 @@ async function pollState() {
       }
       renderUI();
     }
-  } catch (e) {}
+  } catch (e) {} finally { statePollPending=false; }
 }
 
 if (demoMode) {

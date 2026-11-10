@@ -1,4 +1,4 @@
-import {open,readdir,stat,mkdtemp,mkdir,rm} from 'node:fs/promises';
+import {open,readdir,stat,mkdtemp,mkdir,rm,readFile,writeFile,rename} from 'node:fs/promises';
 import {join,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawn} from 'node:child_process';
@@ -65,9 +65,12 @@ async function installedDecoder() {
 }
 
 export async function preparePhoneImporter(api,dataRoot,{fetch=globalThis.fetch}={}) {
-  const runtime=await installedDecoder(),root=await mkdtemp(join(dataRoot,'zalo-phone-'));
+  const accountId=String(api.getOwnId?.()||'');
+  if(accountId&&!/^\d{1,40}$/.test(accountId))throw new Error('Invalid account');
+  const runtime=await installedDecoder();let root=await mkdtemp(join(dataRoot,'zalo-phone-'));
+  const cache=accountId?join(dataRoot,`zalo-history-${accountId}`):undefined;
   const helper=fileURLToPath(new URL('./phone-native.cjs',import.meta.url)),controller=new AbortController(),children=new Set();
-  let archive,closed=false,imported=false;
+  let archive,closed=false,imported=false,published=false;
   function native(request) {
     if(closed)return Promise.reject(new Error('Phone importer closed'));
     const env={SystemRoot:process.env.SystemRoot,WINDIR:process.env.WINDIR,PATH:process.env.PATH,ELECTRON_RUN_AS_NODE:'1',USERPROFILE:root,APPDATA:root,LOCALAPPDATA:root,TEMP:root,TMP:root};
@@ -88,24 +91,50 @@ export async function preparePhoneImporter(api,dataRoot,{fetch=globalThis.fetch}
     });
   }
   const result={
+    async restore(account) {
+      if(!cache)return;
+      const path=join(cache,'manifest.json');
+      const info=await stat(path).catch(e=>{if(e.code==='ENOENT')return;throw e;});
+      if(!info)return;
+      if(info.size>16*1024*1024)throw new Error('Invalid cache manifest');
+      const metadata=JSON.parse(await readFile(path,'utf8'));
+      if(metadata.version!==1||metadata.account!==String(account)||!metadata.mappings)throw new Error('Archive account mismatch');
+      archive=await openPhoneArchive(join(cache,'decoded'),{...metadata,account,parseBinNet:blobs=>native({op:'parse',blobs})});
+      return archive;
+    },
     async import(data,privateKey,account) {
       if(imported||closed)throw new Error('Phone archive already attempted');imported=true;
+      let stage='BACKUP_METADATA';
+      try {
       const info=typeof data.db_info==='string'?JSON.parse(data.db_info):data.db_info;
       const format=info?.db_format??0;
       if(![0,1].includes(format))throw new Error('Định dạng bản sao Zalo chưa được hỗ trợ.');
-      const counts=info.backup_db||info.origin_db;
+      const counts=info.origin_db||info.backup_db;
       if(!counts||!Number.isSafeInteger(counts.msg_total)||!Number.isSafeInteger(counts.msg_thread)||counts.msg_total<=0||counts.msg_thread<=0)throw new Error('Thông tin bản sao Zalo rỗng hoặc chưa hợp lệ.');
       if(typeof data.encrypted_key!=='string'||data.encrypted_key.length>1024)throw new Error('Invalid backup encryption key');
       const input=join(root,'encrypted.bin'),decoded=join(root,'decoded');await mkdir(decoded);
+      stage='BACKUP_DOWNLOAD';
       await downloadPhoneBackup(data.url,input,String(data.checksum_code||data.checksum||''),{cookie:api.getContext().cookie,fetch,signal:controller.signal});
+      stage='BACKUP_DECODE';
       await native({op:'decode',format,input,output:format===1?decoded:join(decoded,'backup.db'),privateKey,encryptedKey:data.encrypted_key});
+      stage='ARCHIVE_VALIDATE';
       archive=await openPhoneArchive(decoded,{format,rawUid:data.uid,account,expectedMessages:counts.msg_total,expectedThreads:counts.msg_thread,
         mapIds:(fids,gids)=>api.chatHubMapPhoneIds({fids,gids}),parseBinNet:blobs=>native({op:'parse',blobs})});
       if(closed){archive.close();throw new Error('Phone importer closed');}
+      for(const thread of archive.threads)await archive.page({thread_id:thread.id,thread_type:thread.type,before:Date.now(),limit:1});
       // Encrypted transport file is no longer needed after verified import.
-      await rm(input);return archive;
+      await rm(input);
+      if(cache) {
+        stage='CACHE_SAVE';
+        const metadata=archive.metadata;
+        await writeFile(join(root,'manifest.json'),JSON.stringify(metadata),{flag:'wx',mode:0o600});
+        archive.close();await rename(root,cache);root=cache;published=true;
+        archive=await openPhoneArchive(join(cache,'decoded'),{...metadata,account,parseBinNet:blobs=>native({op:'parse',blobs})});
+      }
+      return archive;
+      }catch(e){e.code=stage;throw e;}
     },
-    async close(){closed=true;controller.abort();archive?.close();for(const child of children)child.kill();await Promise.allSettled([...children].map(child=>new Promise(resolve=>child.once('close',resolve))));await rm(root,{recursive:true,force:true}).catch(()=>{});}
+    async close(){closed=true;controller.abort();archive?.close();for(const child of children)child.kill();await Promise.allSettled([...children].map(child=>new Promise(resolve=>child.once('close',resolve))));if(!published)await rm(root,{recursive:true,force:true}).catch(()=>{});}
   };
   try{await native({op:'probe'});return result;}catch(e){await result.close();throw e;}
 }

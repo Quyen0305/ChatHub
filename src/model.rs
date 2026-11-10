@@ -89,6 +89,52 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub fn web_snapshot(&self, selected: bool) -> Value {
+        let encode_messages = |messages: &[Message]| -> Vec<Value> { messages.iter().map(|m| {
+            let atts: Vec<Value> = m.attachments.iter().map(|a| json!({
+                "kind": a.kind,
+                "url": a.url,
+                "preview_url": a.preview_url,
+                "name": a.name,
+            })).collect();
+            let reacts: Vec<Value> = m.reactions.iter().map(|r| json!({
+                "sender_id": r.sender_id,
+                "emoji": r.emoji,
+            })).collect();
+            json!({
+                "id": m.id,
+                "sender_id": m.sender_id,
+                "sender": m.sender,
+                "sender_avatar": m.sender_avatar,
+                "text": m.text,
+                "own": m.own,
+                "timestamp": m.timestamp,
+                "status": m.status,
+                "attachments": atts,
+                "reactions": reacts,
+            })
+        }).collect() };
+        let msgs = if selected { encode_messages(&self.messages) } else {
+            self.messages.last().map(|m|vec![json!({"id":m.id,"sender":m.sender,"own":m.own,
+                "text":m.text.chars().take(512).collect::<String>(),"timestamp":m.timestamp,"status":m.status})]).unwrap_or_default()
+        };
+        json!({
+            "platform": self.platform,
+            "account_id": self.account_id,
+            "id": self.id,
+            "kind": self.kind,
+            "title": self.title,
+            "avatar_url": self.avatar_url,
+            "snippet": self.snippet,
+            "timestamp": self.timestamp,
+            "draft": self.draft,
+            "messages": msgs,
+            "history": {"active":self.history.active,"loading":self.history.loading,"loaded":self.history.loaded,"before":self.history.before,
+                "after":self.history.after,"cursor":self.history.cursor,"newer":self.history.newer,"newer_end":self.history.newer_end,"request_id":self.history.request_id,
+                "has_more":self.history.has_more,"error":self.history.error,"messages":encode_messages(if selected { &self.history.messages } else { &[] })},
+        })
+    }
+
     pub fn activity_ts(&self) -> i64 {
         self.messages.iter().map(|m|m.timestamp).fold(self.timestamp, i64::max)
     }
@@ -448,6 +494,24 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inbox_snapshot_keeps_only_preview_for_unselected_conversations() {
+        let mut t = super::Thread {id:"42".into(),draft:"keep draft".into(),..Default::default()};
+        for n in 0..300 {t.messages.push(super::Message {id:n.to_string(),text:"x".repeat(1024),timestamp:n,..Default::default()});}
+        t.history.messages=t.messages.clone();
+        let preview=t.web_snapshot(false);
+        assert_eq!(preview["messages"].as_array().unwrap().len(),1);
+        assert_eq!(preview["messages"][0]["id"],"299");
+        assert_eq!(preview["history"]["messages"].as_array().unwrap().len(),0);
+        assert_eq!(preview["draft"],"keep draft");
+        let selected=t.web_snapshot(true);
+        assert_eq!(selected["messages"].as_array().unwrap().len(),300);
+        assert_eq!(selected["history"]["messages"].as_array().unwrap().len(),300);
+        assert!(preview.to_string().len()<2000);
+        t.messages.last_mut().unwrap().sender_avatar="data:image/jpeg;base64,".to_string()+&"A".repeat(500_000);
+        t.messages.last_mut().unwrap().attachments.push(super::Attachment {kind:"image".into(),url:"data:image/jpeg;base64,".to_string()+&"A".repeat(500_000),..Default::default()});
+        assert!(t.web_snapshot(false).to_string().len()<2000,"sidebar must not carry inline media bodies");
+    }
     use super::*;
     use serde_json::json;
 

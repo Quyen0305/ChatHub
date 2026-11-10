@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
-import {mkdtemp,rm,writeFile,mkdir} from 'node:fs/promises';
+import {mkdtemp,rm,writeFile,mkdir,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import * as archiveModule from './phone-archive.mjs';
@@ -109,14 +109,14 @@ test('installed isolated native helper rejects junk even when native format0 rep
 });
 function generatePublic(pair){return {key:pair.publicKey,format:'der',type:'spki'};}
 
-async function syncFixture(t,{rejectRequest=false,timeoutMs=5000,prepareError=false}={}) {
+async function syncFixture(t,{rejectRequest=false,timeoutMs=5000,prepareError=false,dataRoot,restored}={}) {
   const f=await fixture(t),listener=new EventEmitter(),requests=[],events=[],received=[];
   listener.ws=new EventEmitter();
   const api={listener,getOwnId:()=>mapping[11],getContext:()=>({imei:'fixture-device'}),zpwServiceMap:{file:['https://files.zalo.me']},
     custom(name,callback){api[name]=props=>callback({ctx:api.getContext(),props,utils:{encodeAES:s=>s,makeURL:(url,p)=>{const u=new URL(url);for(const[k,v]of Object.entries(p||{}))u.searchParams.set(k,v);return u;},request:async url=>{requests.push(new URL(url));if(rejectRequest)throw new Error('HTTP failed');return{};},resolve:async()=>({})}});}};
   let imports=0,prepared=0;
-  const sync=syncModule.attachPhoneSync(api,m=>received.push(m),e=>events.push(e),{decodeEventData:async parsed=>JSON.parse(parsed.data),timeoutMs,
-    prepare:async()=>{prepared++;if(prepareError)throw new Error('Unavailable native runtime');return {import:async(data,key,account)=>{imports++;assert.match(key,/PRIVATE KEY/);return archiveModule.openPhoneArchive(f.root,{...f.options,account});},close:async()=>{}};}});
+  const sync=syncModule.attachPhoneSync(api,m=>received.push(m),e=>events.push(e),{decodeEventData:async parsed=>JSON.parse(parsed.data),timeoutMs,dataRoot,
+    prepare:async()=>{prepared++;if(prepareError)throw new Error('Unavailable native runtime');return {restore:async()=>restored,import:async(data,key,account)=>{imports++;assert.match(key,/PRIVATE KEY/);return archiveModule.openPhoneArchive(f.root,{...f.options,account});},close:async()=>{}};}});
   t.after(()=>sync.close());
   const control=async content=>{const body=Buffer.from(JSON.stringify({encrypt:0,data:JSON.stringify({data:{controls:[{content}]}})}));listener.ws.emit('message',Buffer.concat([Buffer.from([1,89,2,0]),body]));await sync.idle();};
   return {sync,listener,requests,events,received,control,get imports(){return imports;},get prepared(){return prepared;}};
@@ -132,10 +132,76 @@ test('phone sync requests once, ignores foreign keys, imports personal/group arc
   await f.control({act_type:'transfer_msg',act:'user_confirm',data:{public_key:params.public_key,pc_name:params.pc_name,user_action:1}});
   const success={act_type:'transfer_msg',act:'syncmsg_info',data:{public_key:params.public_key,uid:'11',url:'https://files.zalo.me/backup',db_info:'{}',encrypted_key:'synthetic'}};
   await f.control(success);await f.control(success);
-  assert.equal(f.imports,1);assert.equal(f.received.length,6);assert.ok(f.sync.archive());
+  assert.equal(f.imports,1);assert.equal(f.received.length,2);assert.ok(f.sync.archive());
   assert.ok(f.events.some(e=>e.event==='history_available'&&e.thread_type===1));
   f.listener.emit('disconnected');f.listener.ws=new EventEmitter();f.listener.emit('connected');f.listener.emit('cipher_key','new-key');await f.sync.idle();
   assert.equal(f.requests.length,1);assert.equal(f.prepared,1);
+});
+
+test('legacy syncmsgmb backup controls import after phone confirmation',async t=>{
+  const f=await syncFixture(t);f.listener.emit('cipher_key','key');await f.sync.idle();
+  const p=JSON.parse(f.requests[0].searchParams.get('params'));
+  await f.control({act_type:'syncmsgmb',act:'user_confirm',data:{public_key:p.public_key,pc_name:p.pc_name,user_action:1}});
+  await f.control({act_type:'syncmsgmb',act:'syncmsg_info',data:{public_key:p.public_key}});
+  assert.equal(f.imports,1);assert.equal(f.received.length,2);
+});
+
+test('restarting after a phone request never automatically requests again',async t=>{
+  const f=await fixture(t);
+  const first=await syncFixture(t,{dataRoot:f.root});first.listener.emit('cipher_key','key');await first.sync.idle();
+  assert.equal(first.requests.length,1);await first.sync.close();
+  const second=await syncFixture(t,{dataRoot:f.root});second.listener.emit('cipher_key','key');await second.sync.idle();
+  assert.equal(second.requests.length,0);assert.equal(second.sync.pending(),false);
+  assert.ok(second.events.some(e=>/chưa hoàn tất/i.test(e.text)));
+});
+
+test('restored phone history seeds previews without sending a phone request',async t=>{
+  const data=await fixture(t),archive=await archiveModule.openPhoneArchive(data.root,data.options);
+  const f=await syncFixture(t,{restored:archive});f.listener.emit('cipher_key','key');await f.sync.idle();
+  assert.equal(f.requests.length,0);assert.equal(f.received.length,2);assert.ok(f.sync.archive());
+  await f.sync.openThread(mapping[22],0);
+  assert.deepEqual(f.received.slice(2).map(m=>m.data.content),['same time','own','older']);
+});
+
+test('unreadable restored pages do not poison server history with a closed archive',async t=>{
+  const f=await syncFixture(t,{restored:{threads:[{id:mapping[22],type:0}],page:async()=>{throw new Error('Unreadable archive');},close(){}}});
+  f.listener.emit('cipher_key','key');await f.sync.idle();
+  assert.equal(f.sync.archive(),undefined);assert.equal(f.sync.pending(),false);assert.equal(f.requests.length,0);
+});
+
+test('closing during cached page read never emits messages or success afterward',async t=>{
+  let release,entered;
+  const gate=new Promise(r=>{release=r;}),reading=new Promise(r=>{entered=r;});
+  const f=await syncFixture(t,{restored:{threads:[{id:mapping[22],type:0}],page:async()=>{entered();await gate;return{messages:[{data:{content:'stale'}}]};},close(){}}});
+  f.listener.emit('cipher_key','key');await reading;await f.sync.close();const before=f.events.length;
+  release();await f.sync.idle();
+  assert.equal(f.received.length,0);assert.equal(f.events.length,before);
+});
+
+test('installed importer reopens durable cache and preserves it on close',async t=>{
+  const f=await fixture(t),a=await archiveModule.openPhoneArchive(f.root,f.options),cache=join(f.root,`zalo-history-${mapping[11]}`);
+  await mkdir(join(cache,'decoded'),{recursive:true});
+  const {copyFile}=await import('node:fs/promises');
+  for(const file of ['22.db','group_44.db'])await copyFile(join(f.root,file),join(cache,'decoded',file));
+  await writeFile(join(cache,'manifest.json'),JSON.stringify(a.metadata));a.close();
+  const api={getOwnId:()=>mapping[11],getContext:()=>({cookie:null}),chatHubMapPhoneIds:()=>{throw new Error('cache must not map over network');}};
+  for(let n=0;n<2;n++) {
+    const importer=await transfer.preparePhoneImporter(api,f.root);
+    try {
+      const restored=await importer.restore(mapping[11]);
+      assert.equal((await restored.page({thread_id:mapping[44],thread_type:1,before:3000})).messages.length,3);
+      await assert.rejects(importer.restore('999'),/account/i);
+    }finally{await importer.close();}
+  }
+});
+
+test('verified archive mapping persists and reopens without mapping network access',async t=>{
+  const f=await fixture(t),archive=await archiveModule.openPhoneArchive(f.root,f.options);
+  await writeFile(join(f.root,'manifest.json'),JSON.stringify(archive.metadata));archive.close();
+  const metadata=JSON.parse(await readFile(join(f.root,'manifest.json'),'utf8'));
+  const restored=await archiveModule.openPhoneArchive(f.root,{...metadata,account:mapping[11],mapIds:()=>{throw new Error('must use saved mappings');}});
+  assert.equal((await restored.page({thread_id:mapping[22],thread_type:0,before:3000})).messages.length,3);restored.close();
+  await assert.rejects(archiveModule.openPhoneArchive(f.root,{...metadata,account:'999'}),/account/i);
 });
 
 test('rejection and failed preparation do not loop on socket reconnect',async t=>{
