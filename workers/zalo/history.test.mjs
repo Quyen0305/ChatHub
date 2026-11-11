@@ -95,3 +95,25 @@ test('phone history remains readable when server page times out without declarin
   assert.equal(f.messages.filter(x=>x.page?.request_id==='phone-only').length,1);
   assert.equal(f.results.at(-1).has_more,true);assert.ok(!f.results.at(-1).error);f.history.close();
 });
+
+test('durable cache merges with phone and server pages; cache survives failed phone read',async()=>{
+  for(const broken of [false,true]) {
+    const cache={page:()=>({messages:[msg('g',85,850),msg('g',75,750)],has_more:false})};
+    const archive={page:async()=>{if(broken)throw new Error('Unreadable archive');return {messages:[msg('g',75,750),msg('g',65,650)],has_more:false};}};
+    const f=fixture(()=>[msg('g',80,800)],{cache:()=>cache,archive:()=>archive});
+    f.listener.emit('cipher_key','fixture');await f.history.ready();
+    await f.history.load({thread_id:'g',thread_type:1,before:900,request_id:'cached'});
+    assert.deepEqual(f.messages.filter(x=>x.page?.request_id==='cached').map(x=>x.m.data.msgId),broken?['85','80','75']:['85','80','75','65']);
+    assert.ok(!f.results.at(-1).error);f.history.close();
+  }
+});
+
+test('failed optional cache cannot block verified phone or server history',async()=>{
+  let archiveReads=0;
+  const f=fixture(()=>[msg('g',80,800)],{cache:()=>{throw new Error('SQLITE_CORRUPT');},archive:()=>({page:async()=>{archiveReads++;return {messages:[msg('g',75,750)],has_more:false};}})});
+  f.listener.emit('cipher_key','fixture');await f.history.ready();
+  await f.history.load({thread_id:'g',thread_type:1,before:900,request_id:'fallback'});
+  assert.equal(archiveReads,1);
+  assert.deepEqual(f.messages.filter(x=>x.page?.request_id==='fallback').map(x=>x.m.data.msgId),['80','75']);
+  assert.ok(!f.results.at(-1).error);f.history.close();
+});

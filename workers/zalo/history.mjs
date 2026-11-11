@@ -1,6 +1,6 @@
 // Zalo's listener history cursor is a message ID across all chats of one type.
 // Keep requests serial per stream; never treat a page from another group as end.
-export function attachHistory(api, receive, emit, {timeoutMs=20_000,archive=()=>undefined,phonePending=()=>false}={}) {
+export function attachHistory(api, receive, emit, {timeoutMs=20_000,archive=()=>undefined,cache=()=>undefined,phonePending=()=>false}={}) {
   const pending=new Map(), opened=new Set(), abandoned=new Set();
   let forwardScan;
   let started=false, startup=Promise.resolve(), busy=false, closed=false;
@@ -76,7 +76,16 @@ export function attachHistory(api, receive, emit, {timeoutMs=20_000,archive=()=>
     if(busy){finish({error:'Zalo đang tải lịch sử. Chờ một chút để tải tiếp.'});return;}
     busy=true;
     try {
-      local=await archive()?.page(c);
+      let cached,phone;
+      try {cached=cache()?.page(c);} catch {emit({event:'status',text:'Zalo: chưa đọc được bộ lưu bổ sung; đang dùng lịch sử điện thoại và máy chủ.'});}
+      local=cached;
+      try {phone=await archive()?.page(c);} catch {emit({event:'status',text:'Zalo: chưa đọc được bản sao điện thoại; đang dùng tin đã lưu và lịch sử máy chủ.'});}
+      if(cached||phone) {
+        const rows=new Map([...(phone?.messages||[]),...(cached?.messages||[])].map(m=>[String(m.data.msgId),m]));
+        const messages=[...rows.values()].sort((a,b)=>Number(a.data.ts)-Number(b.data.ts)||(BigInt(a.data.msgId)<BigInt(b.data.msgId)?-1:1));
+        if(!c.newer)messages.reverse();
+        local={messages:messages.slice(0,100),has_more:Boolean(cached?.has_more||phone?.has_more||messages.length>100)};
+      }
       await startup;
       const resume=c.newer && forwardScan?.thread===c.thread_id && forwardScan?.before===c.before;
       let cursor=resume?forwardScan.cursor:c.newer?null:c.cursor || null, collected=resume?forwardScan.messages:[];

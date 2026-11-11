@@ -95,6 +95,17 @@ test('expired disappearing messages are excluded using Zalo millisecond TTL',asy
   assert.deepEqual(page.messages.map(m=>m.data.msgId),['9007199254740995','9007199254740994']);archive.close();
 });
 
+test('phone message expiry remains attached when copied to durable message cache',async t=>{
+  const f=await fixture(t),{openMessageStore}=await import('./message-store.mjs'),now=Date.now();
+  const db=new DatabaseSync(join(f.root,'22.db'));db.prepare('UPDATE ChatContent SET TimeStamp=?,TTL=10000 WHERE CliMsgId=1').run(now);db.close();
+  const archive=await archiveModule.openPhoneArchive(f.root,f.options),store=openMessageStore(f.root,mapping[11]);
+  try {
+    const page=await archive.page({thread_id:mapping[22],thread_type:0,before:now+1});
+    const expiring=page.messages.find(m=>m.data.msgId==='9007199254740993');assert.equal(expiring.data.ttl,10000);store.put(expiring);
+    const oldNow=Date.now;try{Date.now=()=>now+20000;assert.deepEqual(store.latest(),[]);}finally{Date.now=oldNow;}
+  }finally{archive.close();store.close();}
+});
+
 test('download checks every redirect and scopes cookies, validates checksum before using backup',async t=>{
   assert.equal(typeof transfer.downloadPhoneBackup,'function');
   const f=await fixture(t),body=Buffer.from('synthetic encrypted backup'),seen=[];

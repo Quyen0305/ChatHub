@@ -26,6 +26,32 @@ before(async()=>{
 after(async()=>{await browser?.close();await new Promise(resolve=>server?.close(resolve));});
 async function loadFixture(){await page.evaluate(f=>{demoMode=false;state=f;selectedKey='messenger:fixture:42';renderUI(true);},fixture);}
 
+test('connected channel never implies peer online; activity and receipts preserve draft and order',async()=>{
+  await loadFixture();
+  assert.match(await page.locator('#chatHeader').textContent(),/Chưa có trạng thái hoạt động/);
+  await page.locator('#composeInput').fill('Giữ bản nháp hoạt động');
+  await page.evaluate(()=>{state.threads[0].presence={state:'online',until:Date.now()+60000};state.threads[0].typing=['An'];state.threads[0].messages[0].status='Đã xem';renderUI();});
+  assert.match(await page.locator('#chatHeader').textContent(),/An đang nhập/);
+  assert.match(await page.locator('.bubble-meta').last().textContent(),/Đã xem/);
+  assert.doesNotMatch(await page.locator('.bubble-meta').last().textContent(),/⚠/);
+  assert.equal(await page.locator('#composeInput').inputValue(),'Giữ bản nháp hoạt động');
+  assert.deepEqual(await page.locator('.thread-title').allTextContents(),['An','Bình']);
+  await page.evaluate(()=>{state.threads[0].typing=[];renderUI();});
+  assert.match(await page.locator('#chatHeader').textContent(),/Đang hoạt động/);
+  await page.evaluate(()=>{selectedKey='zalo:fixture:43';renderUI();});
+  assert.doesNotMatch(await page.locator('#chatHeader').textContent(),/Đang hoạt động|An đang nhập/);
+});
+test('group receipt means some member and expired or disconnected presence never appears online',async()=>{
+  await loadFixture();
+  await page.evaluate(()=>{state.threads[0].kind=2;state.threads[0].presence={state:'online',until:Date.now()+60000};state.threads[0].messages[0].status='Đã nhận';renderUI();});
+  assert.match(await page.locator('#chatHeader').textContent(),/Nhóm trò chuyện/);
+  assert.match(await page.locator('.bubble-meta').last().textContent(),/Có thành viên đã nhận/);
+  await page.evaluate(()=>{state.threads[0].kind=15;state.threads[0].presence.until=Date.now()-1;renderUI();});
+  assert.doesNotMatch(await page.locator('#chatHeader').textContent(),/Đang hoạt động/);
+  await page.evaluate(()=>{state.threads[0].presence.until=Date.now()+60000;state.meta_state=0;renderUI();});
+  assert.doesNotMatch(await page.locator('#chatHeader').textContent(),/Đang hoạt động/);
+});
+
 test('slow state reads never overlap and resume after completion',async()=>{
   const isolated=await browser.newPage();
   let calls=0,active=0,maxActive=0,release;

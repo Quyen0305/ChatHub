@@ -3,14 +3,18 @@ import { createInterface } from 'node:readline';
 import { writeFile, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { normalizeMessage, normalizeReaction, validateSend, validateAccount, withDeadline } from './normalize.mjs';
+import { normalizeMessage, normalizeReaction, normalizeTyping, normalizeReceipts, normalizeOnlineFriends, validateSend, validateAccount, withDeadline } from './normalize.mjs';
 import { attachHistory } from './history.mjs';
 import { attachPhoneSync } from './phone-sync.mjs';
+import { openMessageStore } from './message-store.mjs';
 const {decodeEventData}=await import(new URL('./utils.js',import.meta.resolve('zca-js')));
 
 // Stdout is a private NDJSON protocol. Upstream debug output is never forwarded.
 let account = '';
-const emit = (event) => process.stdout.write(JSON.stringify({platform:'zalo', account_id:account, ...event}) + '\n');
+const emit = (event) => {
+  if (!replayingCache) saveCache(() => messageStore?.putEvent(event));
+  process.stdout.write(JSON.stringify({platform:'zalo', account_id:account, ...event}) + '\n');
+};
 console.log = console.info = console.warn = console.error = console.debug = () => {};
 const fetchDirect = globalThis.fetch.bind(globalThis);
 globalThis.fetch = (url, options = {}) => fetchDirect(url, {...options,
@@ -19,6 +23,45 @@ let api;
 let history;
 let phoneSync;
 let savedSession;
+let messageStore, replayingCache = false, cacheErrorReported = false;
+function reportCacheError() {
+  if (!cacheErrorReported) {
+      cacheErrorReported = true;
+      process.stdout.write(JSON.stringify({platform:'zalo',account_id:account,event:'status',text:'Zalo: chưa đọc/ghi được bộ lưu tin nhắn trên máy. Kiểm tra dung lượng và quyền ghi; bản lịch sử cũ vẫn được giữ.'})+'\n');
+  }
+}
+function saveCache(write) { try { write(); } catch { reportCacheError(); } }
+function closeCache() { const store=messageStore;messageStore=undefined;try {store?.close();} catch {} }
+function readCache(command) {
+  try {return messageStore?.page(command);} catch {closeCache();reportCacheError();}
+}
+let presenceTimer, presenceBusy = false, presenceGeneration = 0;
+let onlineFriends = new Set();
+function stopPresence() {
+  clearInterval(presenceTimer); presenceTimer = undefined;
+  presenceGeneration++; onlineFriends.clear();
+}
+function startPresence() {
+  if (presenceTimer || typeof api?.getFriendOnlines !== 'function') return;
+  const source = api, generation = presenceGeneration;
+  const refresh = async () => {
+    if (presenceBusy) return;
+    presenceBusy = true;
+    try {
+      const snapshot = await source.getFriendOnlines();
+      if (source !== api || generation !== presenceGeneration) return;
+      const ids = normalizeOnlineFriends(snapshot, account);
+      if (ids === null) return;
+      const next = new Set(ids), until = Date.now() + 90_000;
+      for (const id of next) emit({event:'presence',id,state:'online',until});
+      for (const id of onlineFriends) if (!next.has(id)) emit({event:'presence',id,state:'unknown'});
+      onlineFriends = next;
+    } catch { /* Existing presence expires if server fails or hides activity. */ }
+    finally { presenceBusy = false; }
+  };
+  presenceTimer = setInterval(refresh, 60_000); presenceTimer.unref();
+  void refresh();
+}
 const sessionSaves=new Map();
 async function savePending(pending) {
   if(!savedSession)throw new Error('No saved Zalo session');
@@ -115,6 +158,7 @@ async function resolveStickerIfNeeded(rawMsg, normalized) {
 function handleMessageEvent(message, historical = false, page = {}) {
   try {
     const normalized = normalizeMessage(message);
+    if (!replayingCache) saveCache(() => messageStore?.put(message));
     Object.assign(normalized, page);
     if (historical) normalized.historical = true;
     const senderId = normalized.sender_id;
@@ -197,9 +241,24 @@ async function connect(command) {
       });
     }
     account = String(api.getOwnId());
+    closeCache();cacheErrorReported=false;
+    try {
+      await mkdir(process.env.CHATHUB_DATA,{recursive:true});
+      messageStore=openMessageStore(process.env.CHATHUB_DATA,account);
+      replayingCache=true;
+      try {
+        for(const event of messageStore.events()) {
+          if(event.event==='contact')recordContact(event.id,event.name,event.avatar_url);else {recordContact(event.thread_id,event.title,event.avatar_url);emit(event);}
+        }
+        for(const message of messageStore.latest())handleMessageEvent(message,true);
+      } finally {replayingCache=false;}
+    } catch {closeCache();reportCacheError();}
     api.listener.on('message', (message) => handleMessageEvent(message, false));
+    api.listener.on('typing', typing => { const event = normalizeTyping(typing,account); if (event) emit(event); });
+    api.listener.on('seen_messages', receipts => { for (const event of normalizeReceipts(receipts,'read',account)) emit(event); });
+    api.listener.on('delivered_messages', receipts => { for (const event of normalizeReceipts(receipts,'delivered',account)) emit(event); });
     phoneSync=attachPhoneSync(api,message=>handleMessageEvent(message,true),emit,{decodeEventData,dataRoot:process.env.CHATHUB_DATA,pendingTransfer:savedSession?.chathub_phone_pending,savePending});
-    history=attachHistory(api,(message,page)=>handleMessageEvent(message,true,page),emit,{archive:phoneSync.archive,phonePending:phoneSync.pending});
+    history=attachHistory(api,(message,page)=>handleMessageEvent(message,true,page),emit,{archive:phoneSync.archive,cache:()=>({page:readCache}),phonePending:phoneSync.pending});
     api.listener.on('reaction', (reaction) => handleReactionEvent(reaction));
     api.listener.on('old_reactions', (reactions) => {
       if (!Array.isArray(reactions)) return;
@@ -208,9 +267,9 @@ async function connect(command) {
       }
     });
     api.listener.on('error', () => emit({event:'error', text:'Kết nối Zalo gặp lỗi. Bấm kết nối lại nếu đã ngắt.'}));
-    api.listener.on('disconnected', () => emit({event:'offline',text:'Zalo đang kết nối lại…'}));
-    api.listener.on('closed', () => { api = undefined; emit({event:'offline',text:'Zalo đã ngắt. Có thể do mở một phiên Zalo Web khác.'}); });
-    api.listener.on('connected', () => emit({event:'connected', text:'Zalo đã kết nối.'}));
+    api.listener.on('disconnected', () => { stopPresence(); emit({event:'offline',text:'Zalo đang kết nối lại…'}); });
+    api.listener.on('closed', () => { stopPresence(); api = undefined; emit({event:'offline',text:'Zalo đã ngắt. Có thể do mở một phiên Zalo Web khác.'}); });
+    api.listener.on('connected', () => { emit({event:'connected', text:'Zalo đã kết nối.'}); startPresence(); });
     api.listener.start();
     emit({event:'status',text:'Zalo đã đăng nhập; đang mở kênh nhận tin…'});
     try {
@@ -275,6 +334,7 @@ async function handle(command) {
       validateAccount(command,account);
       if(!api || !history)throw new Error('Offline');
       if(command.cmd==='fetch_history') {
+        for(const message of readCache({thread_id:command.thread_id,thread_type:command.thread_type,before:Date.now(),limit:100})?.messages||[])handleMessageEvent(message,true);
         await phoneSync?.openThread(command.thread_id,command.thread_type);
         if(command.thread_type===1)await history.openGroup(command.thread_id);
       } else await history.load(command);
@@ -291,14 +351,17 @@ async function handle(command) {
       const result = await withDeadline(() => api.sendMessage(command.text, command.thread_id, command.thread_type), 60_000);
       const id = result?.message?.msgId;
       if (!id || String(id) === '0') throw new Error('No confirmation');
+      saveCache(()=>messageStore?.put({type:command.thread_type,threadId:command.thread_id,isSelf:true,data:{msgId:String(id),uidFrom:account,ts:Date.now(),msgType:'webchat',content:command.text,dName:'Bạn'}},false));
       emit({event:'sent',request_id:command.request_id,id:String(id)});
     } catch {
       emit({event:'send_error',request_id:String(command.request_id ?? ''),text:'Chưa xác nhận gửi Zalo. Bản nháp được giữ; kiểm tra hội thoại trước khi gửi lại.'});
     }
   } else if (command.cmd === 'shutdown') {
+    stopPresence();
     history?.close();
     await phoneSync?.close();
     api?.listener.stop();
+    closeCache();
     process.exit(0);
   } else {
     emit({event:'error',text:'Lệnh Zalo không hợp lệ.'});
@@ -311,5 +374,5 @@ input.on('line', (line) => {
   try { void handle(JSON.parse(line)).catch(() => emit({event:'error',text:'Không xử lý được lệnh Zalo.'})); }
   catch { emit({event:'error',text:'Lệnh Zalo không hợp lệ.'}); }
 });
-input.on('close', async () => { history?.close(); api?.listener.stop(); await phoneSync?.close(); process.exit(0); });
+input.on('close', async () => { stopPresence(); history?.close(); api?.listener.stop(); await phoneSync?.close(); closeCache();process.exit(0); });
 emit({event:'ready'});

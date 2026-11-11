@@ -519,6 +519,8 @@ struct ChatViewState {
     title: String,
     account: String,
     online: bool,
+    activity: String,
+    direct: bool,
     meta_state: u8,
     zalo_state: u8,
     banner_status: String,
@@ -664,7 +666,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
             let dot_r = RECT { left: status_x, top: scale(46), right: status_x + scale(7), bottom: scale(53) };
             aa_circle(dc, dot_r, if st.online { ONLINE_GREEN } else { WARN_AMBER }, None);
             SelectObject(dc, fonts.small as HGDIOBJ);
-            let sub_info = format!("{}  ·  {} tin nhắn trong phiên", if st.online { "Đang kết nối trực tiếp" } else { "Chưa kết nối kênh này" }, st.messages.len());
+            let sub_info = format!("{}  ·  {} tin nhắn", st.activity, st.messages.len());
             draw_label(dc, &sub_info, RECT { left: status_x + scale(13), top: scale(39), right: width - scale(24), bottom: scale(60) }, MUTED, DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
             let icon_r = RECT { left: side + scale(22), top: scale(15), right: side + scale(64), bottom: scale(57) };
@@ -825,7 +827,12 @@ unsafe fn paint_chat_view(hwnd: HWND) {
                 let mut meta_parts = Vec::new();
                 if !time_s.is_empty() { meta_parts.push(time_s); }
                 if !m.status.is_empty() {
-                    let s_label = if m.status == "Đã gửi" { "✓ Đã gửi" } else if m.status == "Đang gửi" { "⏳ Đang gửi..." } else { "⚠ Chưa xác nhận gửi" };
+                    let s_label = match m.status.as_str() {
+                        "Đã gửi"=>"✓ Đã gửi", "Đang gửi"=>"⏳ Đang gửi...",
+                        "Đã nhận"=>if st.direct {"✓✓ Đã nhận"} else {"✓✓ Có thành viên đã nhận"},
+                        "Đã xem"=>if st.direct {"✓✓ Đã xem"} else {"✓✓ Có thành viên đã xem"},
+                        _=>"⚠ Chưa xác nhận gửi",
+                    };
                     meta_parts.push(s_label.to_string());
                 }
                 if st.copied_msg == Some(i) { meta_parts.push("✓ Đã sao chép".to_string()); }
@@ -1443,7 +1450,9 @@ impl App {
                 st.platform = thread.platform.clone();
                 st.title = thread.title.clone();
                 st.account = account;
-                st.online = online;
+                st.online = online && thread.is_direct() && thread.presence.state()=="online";
+                st.activity = if online {thread.activity_text()} else {"Chưa kết nối kênh này".into()};
+                st.direct = thread.is_direct();
                 st.messages = thread.messages.clone();
                 if thread_changed {
                     st.selected_msg = None;
@@ -1727,7 +1736,7 @@ impl App {
         let online = chat_hub::model::connection_state(self.online.get(&platform).copied().unwrap_or(false), event["event"].as_str().unwrap_or(""));
         self.online.insert(platform.clone(), online);
         match event["event"].as_str().unwrap_or("") {
-            "message" | "thread" | "contact" | "reaction" | "history_page" | "history_available" => {
+            "message" | "thread" | "contact" | "reaction" | "history_page" | "history_available" | "presence" | "typing" | "receipt" => {
                 if self.model.apply(&event).is_ok() { self.dirty = true; }
             }
             "session" => {
@@ -1752,6 +1761,7 @@ impl App {
                 self.render_chat(false);
             }
             "status" | "error" | "offline" => {
+                if event["event"]=="offline" || event["event"]=="error" {self.model.clear_activity(&platform);self.dirty=true;}
                 self.update_status(&platform, event["text"].as_str().unwrap_or("Lỗi kết nối."));
                 if platform == "messenger" && event["event"] == "error" { self.auth_view(&platform, &event); }
                 self.render_chat(false);
@@ -1967,6 +1977,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_TIMER if wp == TIMER => {
                 app.save_draft();
                 for _ in 0..250 { match app.rx.try_recv() { Ok(event) => app.event(event), Err(_) => break } }
+                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+                if app.model.expire_activity(now) {app.dirty=true;}
                 if app.dirty { app.dirty = false; app.render(); }
                 return 0
             }
@@ -2122,6 +2134,8 @@ unsafe fn run_native() {
         title: String::new(),
         account: String::new(),
         online: false,
+        activity: String::new(),
+        direct: true,
         meta_state: 0,
         zalo_state: 0,
         banner_status: "Messenger: chưa kết nối   ·   Zalo: chưa kết nối".into(),

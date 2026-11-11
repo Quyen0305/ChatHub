@@ -102,7 +102,8 @@ export async function openPhoneArchive(root,{format,rawUid,account,mapIds,parseB
       const content=msgType==='webchat'?String(format===1?row.MsgContent||'':row.msg||''):attach||'[Tin nhắn có nội dung chưa hỗ trợ]';
       const ts=Number(format===1?row.TimeStamp:row.ts);
       if(!Number.isSafeInteger(ts)||ts<=0)throw new Error('Invalid archive timestamp');
-      return {type:d.type,threadId:d.thread,isSelf:sender===account,data:{msgId:id(format===1?row.GlbMsgId:row.globalMsgId),uidFrom:sender,dName:format===0?String(row.fromName||''):'',ts,msgType,content}};
+      const ttl=Number((format===1?row.TTL:row.ttl)||0);
+      return {type:d.type,threadId:d.thread,isSelf:sender===account,data:{msgId:id(format===1?row.GlbMsgId:row.globalMsgId),uidFrom:sender,dName:format===0?String(row.fromName||''):'',ts,ttl,msgType,content}};
     });
     return {messages,has_more};
   }
