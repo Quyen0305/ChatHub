@@ -378,6 +378,7 @@ func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
 			"title":       title,
 			"avatar_url":  avatar,
 			"timestamp":   timestamp,
+			"peer_id":     firstNonempty(w.metadata[id].peerID, id),
 		}
 		if snippet := w.metadata[id].snippet; snippet != "" {
 			ev["snippet"] = snippet
@@ -385,6 +386,7 @@ func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
 		emit(ev)
 	}
 	w.mu.Unlock()
+	w.emitTableActivity(t, historical)
 
 	attachmentsByMsg := make(map[string][]map[string]any)
 	fallbackByMsg := make(map[string]string)
@@ -939,7 +941,7 @@ func (w *worker) emitE2EEMessageTo(ctx context.Context, e *events.FBMessage, his
 	if sID, err := strconv.ParseInt(senderID, 10, 64); err == nil && sID > 0 && (name == senderID || senderAvatar == "") && w.client != nil {
 		w.scheduleMetadataAndHistorySync([]int64{sID}, nil)
 	}
-	emit(map[string]any{"event": "thread", "thread_id": id, "thread_type": kind, "title": title, "avatar_url": avatar, "timestamp": timestamp})
+	emit(map[string]any{"event": "thread", "thread_id": id, "thread_type": kind, "title": title, "avatar_url": avatar, "timestamp": timestamp, "peer_id": firstNonempty(meta.peerID, id)})
 	event := map[string]any{
 		"event":       "message",
 		"thread_id":   id,
@@ -1000,6 +1002,40 @@ func (w *worker) mapThreadMetadata(threadKey, jid int64, dirty map[string]bool) 
 
 func (w *worker) handleE2EEEvent(event any) {
 	switch e := event.(type) {
+	case *events.ChatPresence:
+		w.mu.Lock()
+		historical := w.e2eeHistory
+		w.mu.Unlock()
+		if !historical && !e.IsFromMe && e.Sender.User != strconv.FormatInt(w.userID, 10) && validActivityChat(e.Chat) && e.Sender.User != "" {
+			emit(map[string]any{"event": "typing", "thread_id": e.Chat.User, "sender_id": e.Sender.User, "active": e.State == waTypes.ChatPresenceComposing})
+		}
+	case *events.Receipt:
+		if e.Sender.User == "" || e.Sender.User == strconv.FormatInt(w.userID, 10) || !validActivityChat(e.Chat) {
+			return
+		}
+		var state string
+		switch e.Type {
+		case waTypes.ReceiptTypeDelivered:
+			state = "delivered"
+		case waTypes.ReceiptTypeRead:
+			state = "read"
+		default:
+			return
+		}
+		emit(map[string]any{"event": "receipt", "thread_id": e.Chat.User, "sender_id": e.Sender.User, "status": state, "message_ids": e.MessageIDs})
+	case *events.Presence:
+		if e.From.Server != waTypes.MessengerServer || e.From.User == "" || e.From.User == strconv.FormatInt(w.userID, 10) {
+			return
+		}
+		state := "online"
+		if e.Unavailable {
+			state = "offline"
+		}
+		lastActive := int64(0)
+		if !e.LastSeen.IsZero() {
+			lastActive = e.LastSeen.UnixMilli()
+		}
+		emit(map[string]any{"event": "presence", "id": e.From.User, "state": state, "until": time.Now().Add(90 * time.Second).UnixMilli(), "last_active": lastActive})
 	case *events.Connected:
 		w.mu.Lock()
 		w.e2eeHistory = false
@@ -1025,5 +1061,45 @@ func (w *worker) handleE2EEEvent(event any) {
 		w.emitE2EE(e)
 	case *events.UndecryptableMessage:
 		status("Có tin Messenger chưa giải mã được; lịch sử cũ có thể cần khôi phục riêng.")
+	}
+}
+
+func validActivityChat(jid waTypes.JID) bool {
+	return jid.User != "" && (jid.Server == waTypes.MessengerServer || jid.Server == waTypes.GroupServer)
+}
+
+func (w *worker) emitTableActivity(t *table.LSTable, historical bool) {
+	// Hybrid LS keys and encrypted chat IDs refer to the same remote activity.
+	w.mu.Lock()
+	routes := make(map[string]string)
+	for id, meta := range w.metadata {
+		if meta.peerID != "" {
+			routes[id] = meta.peerID
+		}
+	}
+	w.mu.Unlock()
+	threadID := func(key int64) string {
+		id := strconv.FormatInt(key, 10)
+		if route := routes[id]; route != "" {
+			return route
+		}
+		return id
+	}
+	if !historical {
+		for _, typing := range t.LSUpdateTypingIndicator {
+			if typing.ThreadKey > 0 && typing.SenderId > 0 && typing.SenderId != w.userID {
+				emit(map[string]any{"event": "typing", "thread_id": threadID(typing.ThreadKey), "sender_id": strconv.FormatInt(typing.SenderId, 10), "active": typing.IsTyping})
+			}
+		}
+	}
+	for _, receipt := range t.LSUpdateReadReceipt {
+		if receipt.ThreadKey > 0 && receipt.ContactId > 0 && receipt.ContactId != w.userID && receipt.ReadWatermarkTimestampMs > 0 {
+			emit(map[string]any{"event": "receipt", "thread_id": threadID(receipt.ThreadKey), "sender_id": strconv.FormatInt(receipt.ContactId, 10), "status": "read", "before": receipt.ReadWatermarkTimestampMs})
+		}
+	}
+	for _, receipt := range t.LSUpdateDeliveryReceipt {
+		if receipt.ThreadKey > 0 && receipt.ContactId > 0 && receipt.ContactId != w.userID && receipt.DeliveredWatermarkTimestampMs > 0 {
+			emit(map[string]any{"event": "receipt", "thread_id": threadID(receipt.ThreadKey), "sender_id": strconv.FormatInt(receipt.ContactId, 10), "status": "delivered", "before": receipt.DeliveredWatermarkTimestampMs})
+		}
 	}
 }

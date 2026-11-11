@@ -62,6 +62,36 @@ export function mapZaloReactionIcon(icon) {
   return ZALO_REACTION_MAP[trimmed] || trimmed;
 }
 
+export function normalizeTyping(typing, ownId) {
+  const thread_id = String(typing?.threadId || '');
+  const sender_id = String(typing?.data?.uid || '');
+  if (!thread_id || !sender_id || sender_id === ownId || typing.isSelf) return null;
+  return {event:'typing',thread_id,sender_id,active:true};
+}
+
+export function normalizeReceipts(receipts, status, ownId) {
+  if (!Array.isArray(receipts) || !['read','delivered'].includes(status)) return [];
+  return receipts.flatMap(receipt => {
+    const d = receipt?.data;
+    const thread_id = String(receipt?.threadId || '');
+    // Same server msgId used by live messages and phone history; realMsgId is E2EE metadata.
+    const id = String(d?.msgId || '');
+    if (!thread_id || !id) return [];
+    const recipients = receipt.type === 1
+      ? d[status === 'read' ? 'seenUids' : 'deliveredUids']
+      : [status === 'read' ? d.idTo || thread_id : d.deliveredUids?.[0]];
+    const sender_id = Array.isArray(recipients) && recipients.map(String).find(uid => uid && uid !== ownId);
+    if (!sender_id) return [];
+    return [{event:'receipt',thread_id,sender_id,status,message_ids:[id]}];
+  });
+}
+
+export function normalizeOnlineFriends(snapshot, ownId) {
+  if (!Array.isArray(snapshot?.onlines)) return null;
+  // status contains custom text. Membership in onlines is online evidence.
+  return [...new Set(snapshot.onlines.map(friend => String(friend?.userId || '')).filter(id => id && id !== ownId))];
+}
+
 export function extractZaloContent(d) {
   const msgType = String(d?.msgType || '');
   const c = d?.content;

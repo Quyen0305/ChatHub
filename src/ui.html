@@ -1426,6 +1426,8 @@ let selectedKey = null;
 let lastMsgCount = 0;
 let lastAuthSeq = -1;
 let lastStateJson = '';
+let statePollPending = false;
+let lastBackendSelection = '';
 let lastListHtml = '';
 let lastHeaderHtml = '';
 let lastViewportHtml = '';
@@ -1899,6 +1901,10 @@ function renderUI(forceScrollBottom = false) {
 
   // Selected Thread Header & Chat Viewport
   const selectedThread = all.find(t => threadKey(t) === selectedKey) || null;
+  if(selectedThread && !demoMode && lastBackendSelection!==selectedKey) {
+    lastBackendSelection=selectedKey;
+    apiPost({action:'select',index:all.indexOf(selectedThread)});
+  }
   const history = selectedThread?.history;
   const browsing = history?.active && (history.loaded || history.before > 0 || history.messages?.length > 0);
   const historyToolbar = document.getElementById('historyToolbar');
@@ -1976,7 +1982,12 @@ function renderUI(forceScrollBottom = false) {
     hintLeft.textContent = 'Chọn một cuộc trò chuyện để mở khung soạn tin nhắn';
   } else {
     const isZalo = selectedThread.platform === 'zalo';
-    const isOnline = demoMode || (isZalo ? state.zalo_state === 2 : state.meta_state === 2);
+    const connected = demoMode || (isZalo ? state.zalo_state === 2 : state.meta_state === 2);
+    const direct = isZalo ? selectedThread.kind === 0 : [0,1,15].includes(selectedThread.kind);
+    const presence = selectedThread.presence;
+    const isOnline = connected && direct && presence?.state === 'online' && presence.until > Date.now();
+    const typing = connected && Array.isArray(selectedThread.typing) ? selectedThread.typing : [];
+    const activity = !connected ? 'Chưa kết nối kênh này' : typing.length ? `${typing.join(', ')} đang nhập…` : !direct ? 'Nhóm trò chuyện' : isOnline ? '● Đang hoạt động' : presence?.state === 'offline' && presence.until > Date.now() ? 'Không hoạt động' : 'Chưa có trạng thái hoạt động';
     const selTitle = displayThreadTitle(selectedThread);
     const nextHeader = `
       <div class="header-left" data-render-key="${escapeHtml(selectedKey)}">
@@ -1988,8 +1999,8 @@ function renderUI(forceScrollBottom = false) {
           <h2>${escapeHtml(selTitle)}</h2>
           <div class="header-sub">
             <span class="thread-tag ${isZalo ? 'zalo' : 'meta'}">${isZalo ? 'Zalo' : 'Messenger'}</span>
-            <span style="color:${isOnline ? 'var(--online-text)' : 'var(--warn-text)'};font-weight:600;">
-              ${isOnline ? '● Đang hoạt động' : '○ Chưa kết nối'}
+            <span role="status" aria-live="polite" style="color:${isOnline || typing.length ? 'var(--online-text)' : 'var(--text-secondary)'};font-weight:600;">
+              ${escapeHtml(activity)}
             </span>
             <span>· ${selectedThread.messages.length} tin nhắn</span>
           </div>
@@ -2030,7 +2041,7 @@ function renderUI(forceScrollBottom = false) {
         const sameGroup = prev && !startsDay && prev.own === m.own && prevSenderName === senderName;
         const senderAvatar = m.sender_avatar || (!m.own && (selectedThread.kind === 0 || selectedThread.kind === 1 || selectedThread.kind === 15) ? selectedThread.avatar_url : '');
         const timeStr = formatTime(m.timestamp);
-        const statusStr = m.status === 'Đã gửi' ? '✓ Đã gửi' : m.status === 'Đang gửi' ? '⏳ Đang gửi...' : m.status ? `⚠ ${m.status}` : '';
+        const statusStr = m.status === 'Đã xem' ? `✓✓ ${direct ? 'Đã xem' : 'Có thành viên đã xem'}` : m.status === 'Đã nhận' ? `✓✓ ${direct ? 'Đã nhận' : 'Có thành viên đã nhận'}` : m.status === 'Đã gửi' ? '✓ Đã gửi' : m.status === 'Đang gửi' ? '⏳ Đang gửi...' : m.status ? `⚠ ${m.status}` : '';
         const metaLine = [timeStr, statusStr].filter(Boolean).join(' · ');
         const isErr = m.status === 'Chưa xác nhận gửi';
         const encodedText = encodeURIComponent(m.text || '');
@@ -2186,8 +2197,10 @@ window.addEventListener('keydown', (e) => {
 
 async function pollState() {
   if (!TOKEN) { renderUI(); return; }
+  if (statePollPending) return;
+  statePollPending = true;
   try {
-    const res = await fetch('/api/state?token=' + encodeURIComponent(TOKEN), { cache: 'no-store' });
+    const res = await fetch('/api/state?token=' + encodeURIComponent(TOKEN), { cache: 'no-store', signal:AbortSignal.timeout(10000) });
     if (res.ok) {
       const txt = await res.text();
       if (txt === lastStateJson) return;
@@ -2199,7 +2212,7 @@ async function pollState() {
       }
       renderUI();
     }
-  } catch (e) {}
+  } catch (e) {} finally { statePollPending=false; }
 }
 
 if (demoMode) {

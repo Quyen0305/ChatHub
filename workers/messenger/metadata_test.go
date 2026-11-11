@@ -42,6 +42,51 @@ func metadataWorker() *worker {
 	return &worker{userID: 1, kinds: make(map[string]table.ThreadType), titles: make(map[string]string)}
 }
 
+func TestActivityTablesKeepRemoteReceiptsButNeverReplayHistoricalTyping(t *testing.T) {
+	w := metadataWorker()
+	tbl := &table.LSTable{
+		LSUpdateTypingIndicator: []*table.LSUpdateTypingIndicator{{ThreadKey: 42, SenderId: 42, IsTyping: true}, {ThreadKey: 42, SenderId: 1, IsTyping: true}},
+		LSUpdateReadReceipt:     []*table.LSUpdateReadReceipt{{ThreadKey: 42, ContactId: 42, ReadWatermarkTimestampMs: 5000}, {ThreadKey: 42, ContactId: 1, ReadWatermarkTimestampMs: 9000}},
+		LSUpdateDeliveryReceipt: []*table.LSUpdateDeliveryReceipt{{ThreadKey: 42, ContactId: 42, DeliveredWatermarkTimestampMs: 4000}},
+	}
+	live := captureMetadataEvents(t, func() { w.handleTable(tbl) })
+	if metadataEvent(t, live, "typing", "thread_id", "42")["active"] != true {
+		t.Fatal("lost typing")
+	}
+	if metadataEvent(t, live, "receipt", "status", "read")["before"] != float64(5000) {
+		t.Fatal("lost watermark")
+	}
+	for _, e := range live {
+		if e["sender_id"] == "1" {
+			t.Fatal("own activity leaked")
+		}
+	}
+	history := captureMetadataEvents(t, func() { w.handleTableHistory(tbl, true) })
+	for _, e := range history {
+		if e["event"] == "typing" {
+			t.Fatal("stale typing replayed")
+		}
+	}
+	metadataEvent(t, history, "receipt", "status", "delivered")
+}
+
+func TestEncryptedActivityScopesRemoteSenderAndReceiptType(t *testing.T) {
+	w := metadataWorker()
+	source := waTypes.MessageSource{Chat: waTypes.NewJID("42", waTypes.MessengerServer), Sender: waTypes.NewJID("42", waTypes.MessengerServer)}
+	eventsOut := captureMetadataEvents(t, func() {
+		w.handleE2EEEvent(&events.ChatPresence{MessageSource: source, State: waTypes.ChatPresenceComposing})
+		w.handleE2EEEvent(&events.Receipt{MessageSource: source, Type: waTypes.ReceiptTypeRead, MessageIDs: []waTypes.MessageID{"m"}})
+		w.handleE2EEEvent(&events.Receipt{MessageSource: source, Type: waTypes.ReceiptTypeReadSelf, MessageIDs: []waTypes.MessageID{"ignore"}})
+		w.handleE2EEEvent(&events.Presence{From: source.Sender})
+	})
+	if len(eventsOut) != 3 {
+		t.Fatalf("unexpected activity events: %v", eventsOut)
+	}
+	metadataEvent(t, eventsOut, "typing", "thread_id", "42")
+	metadataEvent(t, eventsOut, "receipt", "status", "read")
+	metadataEvent(t, eventsOut, "presence", "state", "online")
+}
+
 func TestExplicitAvatarRefreshFetchesCachedPhotoOnceAndDeduplicatesInFlight(t *testing.T) {
 	w := metadataWorker()
 	w.contacts = map[string]contactMetadata{"42": {name: "An", avatarURL: "https://example.test/stale.jpg"}}

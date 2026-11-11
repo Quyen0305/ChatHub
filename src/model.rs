@@ -1,6 +1,15 @@
 use std::collections::HashMap;
 use serde_json::{Value, json};
 
+fn now_ms() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64 }
+fn receipt_rank(status: &str) -> u8 { match status { "Đã xem" => 2, "Đã nhận" => 1, _ => 0 } }
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Presence { pub state: String, pub until: i64, pub last_active: i64 }
+impl Presence {
+    pub fn state(&self) -> &str { if self.until > now_ms() && matches!(self.state.as_str(),"online"|"offline") { &self.state } else { "unknown" } }
+}
+
 pub fn connection_state(current: bool, event: &str) -> bool {
     match event {
         "connected" => true,
@@ -31,6 +40,7 @@ pub struct Reaction {
 pub struct Contact {
     pub name: String,
     pub avatar_url: String,
+    pub presence: Presence,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -86,9 +96,83 @@ pub struct Thread {
     pub messages: Vec<Message>,
     pub draft: String,
     pub history: HistoryWindow,
+    pub peer_id: String,
+    pub presence: Presence,
+    pub typing: HashMap<String,(String,i64)>,
+    read_before: i64,
+    delivered_before: i64,
+    receipts: Vec<(String,u8)>,
 }
 
 impl Thread {
+    pub fn is_direct(&self) -> bool { if self.platform=="zalo" { self.kind==0 } else { matches!(self.kind,0|1|15) } }
+    pub fn activity_text(&self) -> String {
+        let typing=self.typing_names();
+        if !typing.is_empty() { format!("{} đang nhập…",typing.join(", ")) }
+        else if !self.is_direct() { "Nhóm trò chuyện".into() }
+        else { match self.presence.state() { "online"=>"Đang hoạt động", "offline"=>"Không hoạt động", _=>"Chưa có trạng thái hoạt động" }.into() }
+    }
+    fn typing_names(&self) -> Vec<String> {
+        let now=now_ms();let mut names:Vec<_>=self.typing.iter().filter(|(_,(_,until))|*until>now).collect();names.sort_by_key(|(id,_)|*id);
+        names.into_iter().take(3).map(|(_, (name,_))|if name.is_empty() {"Có người".into()} else {name.clone()}).collect()
+    }
+    fn apply_receipts(&mut self) {
+        for m in self.messages.iter_mut().chain(self.history.messages.iter_mut()).chain(self.history.pending.iter_mut()) {
+            if !m.own || m.status=="Đang gửi" { continue; }
+            let exact=self.receipts.iter().find(|(id,_)|id==&m.id).map(|(_,rank)|*rank).unwrap_or(0);
+            let watermark=if m.timestamp>0 && m.timestamp<=self.read_before {2} else if m.timestamp>0 && m.timestamp<=self.delivered_before {1} else {0};
+            let rank=exact.max(watermark).max(receipt_rank(&m.status));
+            if rank>0 { m.status=if rank==2 {"Đã xem"} else {"Đã nhận"}.into(); }
+        }
+    }
+    pub fn web_snapshot(&self, selected: bool) -> Value {
+        let encode_messages = |messages: &[Message]| -> Vec<Value> { messages.iter().map(|m| {
+            let atts: Vec<Value> = m.attachments.iter().map(|a| json!({
+                "kind": a.kind,
+                "url": a.url,
+                "preview_url": a.preview_url,
+                "name": a.name,
+            })).collect();
+            let reacts: Vec<Value> = m.reactions.iter().map(|r| json!({
+                "sender_id": r.sender_id,
+                "emoji": r.emoji,
+            })).collect();
+            json!({
+                "id": m.id,
+                "sender_id": m.sender_id,
+                "sender": m.sender,
+                "sender_avatar": m.sender_avatar,
+                "text": m.text,
+                "own": m.own,
+                "timestamp": m.timestamp,
+                "status": m.status,
+                "attachments": atts,
+                "reactions": reacts,
+            })
+        }).collect() };
+        let msgs = if selected { encode_messages(&self.messages) } else {
+            self.messages.last().map(|m|vec![json!({"id":m.id,"sender":m.sender,"own":m.own,
+                "text":m.text.chars().take(512).collect::<String>(),"timestamp":m.timestamp,"status":m.status})]).unwrap_or_default()
+        };
+        json!({
+            "platform": self.platform,
+            "account_id": self.account_id,
+            "id": self.id,
+            "kind": self.kind,
+            "title": self.title,
+            "avatar_url": self.avatar_url,
+            "snippet": self.snippet,
+            "timestamp": self.timestamp,
+            "draft": self.draft,
+            "presence": {"state":self.presence.state(),"until":self.presence.until,"last_active":self.presence.last_active},
+            "typing":self.typing_names(),
+            "messages": msgs,
+            "history": {"active":self.history.active,"loading":self.history.loading,"loaded":self.history.loaded,"before":self.history.before,
+                "after":self.history.after,"cursor":self.history.cursor,"newer":self.history.newer,"newer_end":self.history.newer_end,"request_id":self.history.request_id,
+                "has_more":self.history.has_more,"error":self.history.error,"messages":encode_messages(if selected { &self.history.messages } else { &[] })},
+        })
+    }
+
     pub fn activity_ts(&self) -> i64 {
         self.messages.iter().map(|m|m.timestamp).fold(self.timestamp, i64::max)
     }
@@ -105,15 +189,31 @@ impl Thread {
 pub struct Model {
     pub threads: Vec<Thread>,
     pub contacts: HashMap<(String, String, String), Contact>,
+    pending_receipts: Vec<Thread>,
 }
 
 impl Model {
+    pub fn expire_activity(&mut self, now:i64) -> bool {
+        let mut changed=false;
+        for t in &mut self.threads {
+            let old=t.typing.len();t.typing.retain(|_,(_,until)|*until>now);changed|=old!=t.typing.len();
+            if t.presence.until>0 && t.presence.until<=now { t.presence=Presence::default();changed=true; }
+        }
+        for c in self.contacts.values_mut() { if c.presence.until>0 && c.presence.until<=now { c.presence=Presence::default(); } }
+        changed
+    }
     pub fn inbox_order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.threads.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(self.threads[i].activity_ts()));
         order
     }
+    pub fn clear_activity(&mut self, platform: &str) {
+        for ((p,_,_),c) in &mut self.contacts { if p==platform {c.presence=Presence::default();} }
+        for thread in self.threads.iter_mut().filter(|t| t.platform==platform) {thread.presence=Presence::default();thread.typing.clear();}
+    }
     pub fn fail_pending(&mut self, platform: &str) {
+        self.clear_activity(platform);
+        self.pending_receipts.retain(|t|t.platform!=platform);
         for thread in self.threads.iter_mut().filter(|t| t.platform==platform) {
             for message in thread.messages.iter_mut().filter(|m| m.status=="Đang gửi") { message.status = "Chưa xác nhận gửi".into(); }
             if thread.history.loading {
@@ -159,6 +259,7 @@ impl Model {
                         thread.messages[index].id = remote_id.to_owned();
                         thread.messages[index].status = "Đã gửi".into();
                     }
+                    thread.apply_receipts();
                 } else {
                     thread.messages[index].status = "Chưa xác nhận gửi".into();
                 }
@@ -174,6 +275,43 @@ impl Model {
         let event_kind = get("event");
         if !matches!(platform.as_str(), "zalo" | "messenger") || account_id.is_empty() {
             return Err("Dữ liệu hội thoại không hợp lệ.");
+        }
+
+        if event_kind=="presence" {
+            let id=get("id");if id.is_empty() || id==account_id {return Ok(());}
+            let until=event["until"].as_i64().unwrap_or(0).min(now_ms()+120_000);
+            let state=get("state");
+            let presence=if until>now_ms() && matches!(state.as_str(),"online"|"offline") {Presence{state,until,last_active:event["last_active"].as_i64().unwrap_or(0).max(0)}} else {Presence::default()};
+            self.contacts.entry((platform.clone(),account_id.clone(),id.clone())).or_default().presence=presence.clone();
+            for t in self.threads.iter_mut().filter(|t|t.platform==platform&&t.account_id==account_id&&t.is_direct()&&(t.id==id||t.peer_id==id)) {t.presence=presence.clone();}
+            return Ok(());
+        }
+        if matches!(event_kind.as_str(),"typing"|"receipt") {
+            let id=get("thread_id");let sender=get("sender_id");
+            if id.is_empty() || id.len()>256 || sender.is_empty() || sender==account_id {return Ok(());}
+            let name=self.contacts.get(&(platform.clone(),account_id.clone(),sender.clone())).map(|c|c.name.clone()).unwrap_or_else(||get("sender"));
+            let t=if let Some(t)=self.threads.iter_mut().find(|t|t.platform==platform&&t.account_id==account_id&&t.id==id) {t}
+            else if event_kind=="receipt" && matches!(get("status").as_str(),"read"|"delivered") {
+                let index=self.pending_receipts.iter().position(|t|t.platform==platform&&t.account_id==account_id&&t.id==id).unwrap_or_else(||{
+                    if self.pending_receipts.len()>=100 {self.pending_receipts.remove(0);}
+                    self.pending_receipts.push(Thread{platform:platform.clone(),account_id:account_id.clone(),id:id.clone(),..Default::default()});self.pending_receipts.len()-1
+                });
+                &mut self.pending_receipts[index]
+            } else {return Ok(());};
+            if event_kind=="typing" {
+                if event["active"].as_bool()==Some(true) {if t.typing.len()<100||t.typing.contains_key(&sender) {t.typing.insert(sender,(name,now_ms()+5000));}}
+                else {t.typing.remove(&sender);}
+            } else {
+                let rank=match get("status").as_str(){"read"=>2,"delivered"=>1,_=>return Ok(())};
+                let before=event["before"].as_i64().unwrap_or(0);
+                if before>0&&before<=now_ms()+300_000 {if rank==2 {t.read_before=t.read_before.max(before);}else{t.delivered_before=t.delivered_before.max(before);}}
+                if let Some(ids)=event["message_ids"].as_array() {for id in ids.iter().take(100).filter_map(|v|v.as_str()).filter(|v|!v.is_empty()&&v.len()<=256) {
+                    if let Some((_,old))=t.receipts.iter_mut().find(|(key,_)|key==id){*old=(*old).max(rank);}else{t.receipts.push((id.into(),rank));}
+                }}
+                if t.receipts.len()>600 {t.receipts.drain(..t.receipts.len()-600);}
+                t.apply_receipts();
+            }
+            return Ok(());
         }
 
         if event_kind == "contact" {
@@ -196,6 +334,7 @@ impl Model {
             let resolved_name = entry.name.clone();
             let resolved_avatar = entry.avatar_url.clone();
             for t in self.threads.iter_mut().filter(|t| t.platform == platform && t.account_id == account_id) {
+                if let Some((name,_))=t.typing.get_mut(&cid) {if !resolved_name.is_empty(){*name=resolved_name.clone();}}
                 if t.id == cid {
                     if !resolved_name.is_empty() && (t.title.is_empty() || t.title == t.id || is_numeric_id(&t.title)) {
                         t.title = resolved_name.clone();
@@ -276,6 +415,7 @@ impl Model {
                     }
                     h.after=h.messages.last().map(|m|m.timestamp).unwrap_or(0).max(event["after"].as_i64().unwrap_or(0));
                     thread.history.loaded = true;
+                    thread.apply_receipts();
                 } else { thread.history.pending.clear(); }
             }
             return Ok(());
@@ -301,10 +441,16 @@ impl Model {
                 messages: vec![],
                 draft: String::new(),
                 history: HistoryWindow::default(),
+                ..Default::default()
             });
             self.threads.len() - 1
         });
         let thread = &mut self.threads[index];
+        if let Some(pending)=self.pending_receipts.iter().position(|t|t.platform==platform&&t.account_id==account_id&&t.id==id) {
+            let pending=self.pending_receipts.remove(pending);
+            thread.read_before=pending.read_before;thread.delivered_before=pending.delivered_before;thread.receipts=pending.receipts;
+            thread.apply_receipts();
+        }
         if event_kind == "history_available" {
             thread.history.has_more = true;
             thread.history.newer_end = false;
@@ -344,6 +490,9 @@ impl Model {
         if event["thread_type"].is_u64() {
             thread.kind = kind;
         }
+        if let Some(peer)=event["peer_id"].as_str().filter(|s|!s.is_empty()) {thread.peer_id=peer.into();}
+        let peer=if thread.peer_id.is_empty(){&id}else{&thread.peer_id};
+        if thread.is_direct() {if let Some(c)=self.contacts.get(&(platform.clone(),account_id.clone(),peer.clone())) {thread.presence=c.presence.clone();}}
         if let Some(c) = self.contacts.get(&(platform.clone(), account_id.clone(), id.clone())) {
             if !c.name.is_empty() && (thread.title.is_empty() || thread.title == thread.id || is_numeric_id(&thread.title)) {
                 thread.title = c.name.clone();
@@ -354,6 +503,7 @@ impl Model {
         }
         if event_kind == "message" {
             let sender_id = get("sender_id");
+            if event["historical"].as_bool()!=Some(true) {thread.typing.remove(&sender_id);}
             let mut sender = get("sender");
             let mut sender_avatar = get("sender_avatar");
             let lookup_id = if !sender_id.is_empty() { sender_id.clone() } else { sender.clone() };
@@ -423,6 +573,7 @@ impl Model {
                 attachments,
                 reactions: Vec::new(),
             };
+            if own {if let Some(existing)=thread.messages.iter().chain(thread.history.messages.iter()).chain(thread.history.pending.iter()).filter(|m|m.own&&m.id==message.id).max_by_key(|m|receipt_rank(&m.status)) {message.status=existing.status.clone();}}
             let messages = if paged { &mut thread.history.pending } else { &mut thread.messages };
             if let Some(existing) = messages.iter_mut().find(|m| m.id == message.id) {
                 if message.sender_avatar.is_empty() {
@@ -441,6 +592,7 @@ impl Model {
             messages.sort_by(message_order);
             let limit = if paged { 100 } else { 300 };
             if messages.len() > limit { messages.remove(0); }
+            thread.apply_receipts();
         }
         Ok(())
     }
@@ -448,6 +600,103 @@ impl Model {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn receipts_before_thread_are_retained_without_creating_inbox_entries() {
+        let mut model=super::Model::default();
+        for account in ["self","other"] {model.apply(&serde_json::json!({"event":"receipt","platform":"zalo","account_id":account,"thread_id":"42","sender_id":"42","status":"read","message_ids":["m"]})).unwrap();}
+        assert!(model.threads.is_empty());
+        model.apply(&serde_json::json!({"event":"message","platform":"zalo","account_id":"self","thread_id":"42","id":"m","own":true,"timestamp":100})).unwrap();
+        assert_eq!(model.threads.len(),1);
+        assert_eq!(model.threads[0].messages[0].status,"Đã xem");
+    }
+
+    #[test]
+    fn history_receipt_never_regresses_after_exact_receipt_cache_eviction() {
+        let mut model=super::Model::default();
+        let message=serde_json::json!({"event":"message","platform":"zalo","account_id":"self","thread_id":"42","id":"m","own":true,"timestamp":100});
+        model.apply(&message).unwrap();
+        model.apply(&serde_json::json!({"event":"receipt","platform":"zalo","account_id":"self","thread_id":"42","sender_id":"42","status":"read","message_ids":["m"]})).unwrap();
+        model.threads[0].history.messages=model.threads[0].messages.clone();
+        for n in 0..600 {model.apply(&serde_json::json!({"event":"receipt","platform":"zalo","account_id":"self","thread_id":"42","sender_id":"42","status":"delivered","message_ids":[format!("other{n}")]})).unwrap();}
+        model.apply(&serde_json::json!({"event":"history_page_start","platform":"zalo","account_id":"self","thread_id":"42","request_id":"page"})).unwrap();
+        let mut duplicate=message;duplicate["history_page"]=serde_json::json!(true);duplicate["request_id"]=serde_json::json!("page");model.apply(&duplicate).unwrap();
+        model.apply(&serde_json::json!({"event":"history_page","platform":"zalo","account_id":"self","thread_id":"42","request_id":"page","has_more":false})).unwrap();
+        assert_eq!(model.threads[0].history.messages[0].status,"Đã xem");
+    }
+
+    #[test]
+    fn presence_and_typing_are_remote_account_scoped_and_expire_without_inbox_activity() {
+        let mut model=super::Model::default();
+        for platform in ["messenger","zalo"] {
+            model.apply(&serde_json::json!({"event":"thread","platform":platform,"account_id":"self","thread_id":"42","thread_type":0,"timestamp":100})).unwrap();
+        }
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+        model.apply(&serde_json::json!({"event":"presence","platform":"zalo","account_id":"self","id":"42","state":"online","until":now+5000})).unwrap();
+        model.apply(&serde_json::json!({"event":"typing","platform":"zalo","account_id":"self","thread_id":"42","sender_id":"42","active":true})).unwrap();
+        assert_eq!(model.threads.len(),2);
+        assert_eq!(model.threads[0].web_snapshot(true)["presence"]["state"],"unknown");
+        assert_eq!(model.threads[1].web_snapshot(true)["presence"]["state"],"online");
+        assert_eq!(model.threads[1].web_snapshot(true)["typing"].as_array().unwrap().len(),1);
+        assert_eq!(model.threads[1].activity_ts(),100);
+        model.fail_pending("zalo");
+        assert_eq!(model.threads[1].web_snapshot(true)["presence"]["state"],"unknown");
+        assert_eq!(model.threads[1].web_snapshot(true)["typing"],serde_json::json!([]));
+        model.apply(&serde_json::json!({"event":"presence","platform":"zalo","account_id":"self","id":"42","state":"online","until":now-1})).unwrap();
+        assert_eq!(model.threads[1].web_snapshot(true)["presence"]["state"],"unknown");
+    }
+
+    #[test]
+    fn receipts_survive_ack_and_duplicate_messages_without_regressing_or_marking_incoming_read() {
+        let mut model=super::Model::default();
+        model.apply(&serde_json::json!({"event":"thread","platform":"zalo","account_id":"self","thread_id":"42"})).unwrap();
+        model.queue(0,"pending","hello").unwrap();
+        model.apply(&serde_json::json!({"event":"receipt","platform":"zalo","account_id":"self","thread_id":"42","sender_id":"42","status":"read","message_ids":["remote"]})).unwrap();
+        assert_eq!(model.threads[0].messages[0].status,"Đang gửi");
+        model.ack("pending",Some("remote"));
+        assert_eq!(model.threads[0].messages[0].status,"Đã xem");
+        let message=serde_json::json!({"event":"message","platform":"zalo","account_id":"self","thread_id":"42","id":"remote","sender_id":"self","own":true,"timestamp":100,"text":"hello"});
+        model.apply(&message).unwrap();
+        model.apply(&serde_json::json!({"event":"receipt","platform":"zalo","account_id":"self","thread_id":"42","sender_id":"42","status":"delivered","message_ids":["remote"]})).unwrap();
+        assert_eq!(model.threads[0].messages[0].status,"Đã xem");
+        model.apply(&serde_json::json!({"event":"message","platform":"zalo","account_id":"self","thread_id":"42","id":"incoming","own":false,"timestamp":200})).unwrap();
+        model.apply(&serde_json::json!({"event":"receipt","platform":"zalo","account_id":"self","thread_id":"42","sender_id":"42","status":"read","before":300})).unwrap();
+        assert_eq!(model.threads[0].messages[1].status,"");
+        assert_eq!(model.threads[0].draft,"");
+    }
+
+    #[test]
+    fn receipt_watermarks_apply_to_late_history_and_ignore_own_and_other_account_receipts() {
+        let mut model=super::Model::default();
+        model.apply(&serde_json::json!({"event":"thread","platform":"messenger","account_id":"self","thread_id":"42"})).unwrap();
+        for (account,sender,before) in [("other","42",999),("self","self",999),("self","42",200)] {
+            model.apply(&serde_json::json!({"event":"receipt","platform":"messenger","account_id":account,"thread_id":"42","sender_id":sender,"status":"delivered","before":before})).unwrap();
+        }
+        for (id,ts) in [("old",100),("new",300)] {
+            model.apply(&serde_json::json!({"event":"message","platform":"messenger","account_id":"self","thread_id":"42","id":id,"own":true,"timestamp":ts})).unwrap();
+        }
+        assert_eq!(model.threads.len(),1);
+        assert_eq!(model.threads[0].messages[0].status,"Đã nhận");
+        assert_eq!(model.threads[0].messages[1].status,"");
+    }
+
+    #[test]
+    fn inbox_snapshot_keeps_only_preview_for_unselected_conversations() {
+        let mut t = super::Thread {id:"42".into(),draft:"keep draft".into(),..Default::default()};
+        for n in 0..300 {t.messages.push(super::Message {id:n.to_string(),text:"x".repeat(1024),timestamp:n,..Default::default()});}
+        t.history.messages=t.messages.clone();
+        let preview=t.web_snapshot(false);
+        assert_eq!(preview["messages"].as_array().unwrap().len(),1);
+        assert_eq!(preview["messages"][0]["id"],"299");
+        assert_eq!(preview["history"]["messages"].as_array().unwrap().len(),0);
+        assert_eq!(preview["draft"],"keep draft");
+        let selected=t.web_snapshot(true);
+        assert_eq!(selected["messages"].as_array().unwrap().len(),300);
+        assert_eq!(selected["history"]["messages"].as_array().unwrap().len(),300);
+        assert!(preview.to_string().len()<2000);
+        t.messages.last_mut().unwrap().sender_avatar="data:image/jpeg;base64,".to_string()+&"A".repeat(500_000);
+        t.messages.last_mut().unwrap().attachments.push(super::Attachment {kind:"image".into(),url:"data:image/jpeg;base64,".to_string()+&"A".repeat(500_000),..Default::default()});
+        assert!(t.web_snapshot(false).to_string().len()<2000,"sidebar must not carry inline media bodies");
+    }
     use super::*;
     use serde_json::json;
 

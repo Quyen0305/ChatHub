@@ -26,10 +26,82 @@ before(async()=>{
 after(async()=>{await browser?.close();await new Promise(resolve=>server?.close(resolve));});
 async function loadFixture(){await page.evaluate(f=>{demoMode=false;state=f;selectedKey='messenger:fixture:42';renderUI(true);},fixture);}
 
+test('connected channel never implies peer online; activity and receipts preserve draft and order',async()=>{
+  await loadFixture();
+  assert.match(await page.locator('#chatHeader').textContent(),/Chưa có trạng thái hoạt động/);
+  await page.locator('#composeInput').fill('Giữ bản nháp hoạt động');
+  await page.evaluate(()=>{state.threads[0].presence={state:'online',until:Date.now()+60000};state.threads[0].typing=['An'];state.threads[0].messages[0].status='Đã xem';renderUI();});
+  assert.match(await page.locator('#chatHeader').textContent(),/An đang nhập/);
+  assert.match(await page.locator('.bubble-meta').last().textContent(),/Đã xem/);
+  assert.doesNotMatch(await page.locator('.bubble-meta').last().textContent(),/⚠/);
+  assert.equal(await page.locator('#composeInput').inputValue(),'Giữ bản nháp hoạt động');
+  assert.deepEqual(await page.locator('.thread-title').allTextContents(),['An','Bình']);
+  await page.evaluate(()=>{state.threads[0].typing=[];renderUI();});
+  assert.match(await page.locator('#chatHeader').textContent(),/Đang hoạt động/);
+  await page.evaluate(()=>{selectedKey='zalo:fixture:43';renderUI();});
+  assert.doesNotMatch(await page.locator('#chatHeader').textContent(),/Đang hoạt động|An đang nhập/);
+});
+test('group receipt means some member and expired or disconnected presence never appears online',async()=>{
+  await loadFixture();
+  await page.evaluate(()=>{state.threads[0].kind=2;state.threads[0].presence={state:'online',until:Date.now()+60000};state.threads[0].messages[0].status='Đã nhận';renderUI();});
+  assert.match(await page.locator('#chatHeader').textContent(),/Nhóm trò chuyện/);
+  assert.match(await page.locator('.bubble-meta').last().textContent(),/Có thành viên đã nhận/);
+  await page.evaluate(()=>{state.threads[0].kind=15;state.threads[0].presence.until=Date.now()-1;renderUI();});
+  assert.doesNotMatch(await page.locator('#chatHeader').textContent(),/Đang hoạt động/);
+  await page.evaluate(()=>{state.threads[0].presence.until=Date.now()+60000;state.meta_state=0;renderUI();});
+  assert.doesNotMatch(await page.locator('#chatHeader').textContent(),/Đang hoạt động/);
+});
+
+test('slow state reads never overlap and resume after completion',async()=>{
+  const isolated=await browser.newPage();
+  let calls=0,active=0,maxActive=0,release;
+  const held=new Promise(resolve=>{release=resolve;});
+  await isolated.route('**/api/state?*',async route=>{calls++;active++;maxActive=Math.max(maxActive,active);await held;active--;await route.fulfill({json:fixture});});
+  try {
+    await isolated.goto(base+'?token=fixture');
+    await isolated.waitForTimeout(1100);
+    assert.equal(maxActive,1);
+    release();await isolated.waitForTimeout(500);
+    assert.ok(calls>=2);
+  }finally{release();await isolated.close();}
+});
+
+test('revisiting conversations requests the selected message buffer without losing draft',async()=>{
+  await page.reload();await loadFixture();
+  await page.locator('#composeInput').fill('Bản nháp giữ lại');
+  await page.waitForTimeout(50);const start=actions.length;
+  await page.evaluate(()=>{selectThread('zalo:fixture:43');selectThread('messenger:fixture:42');});
+  await page.waitForTimeout(100);
+  assert.deepEqual(actions.slice(start).filter(a=>a.action==='select').map(a=>a.index),[1,0]);
+  assert.equal(await page.locator('#composeInput').inputValue(),'Bản nháp giữ lại');
+});
+
 test('inbox places most recent outgoing or incoming message first even after out of order history',async()=>{
   await loadFixture();
   assert.deepEqual(await page.locator('.thread-title').allTextContents(),['An','Bình']);
   assert.match(await page.locator('.thread-preview').first().textContent(),/Bạn: Tin mới nhất từ bạn/);
+});
+test('All and Zalo filters move latest sent or received conversation to top and preserve draft',async()=>{
+  await loadFixture();
+  await page.locator('#composeInput').fill('Giữ bản nháp');
+  await page.evaluate(()=>{
+    state.threads.push({platform:'zalo',account_id:'fixture',id:'44',kind:1,title:'Nhóm',messages:[{id:'group',sender:'Chi',text:'Tin nhóm',timestamp:Date.parse('2026-11-09T09:45:00+07:00')}]});
+    setFilter('all');
+  });
+  assert.deepEqual(await page.locator('.thread-title').allTextContents(),['An','Nhóm','Bình']);
+  await page.locator('#tabZalo').click();
+  assert.deepEqual(await page.locator('.thread-title').allTextContents(),['Nhóm','Bình']);
+  await page.evaluate(()=>{
+    state.threads[1].messages.push({id:'sent',sender:'Bạn',text:'Tin gửi mới',own:true,timestamp:Date.parse('2026-11-09T10:30:00+07:00')});renderUI();
+  });
+  assert.deepEqual(await page.locator('.thread-title').allTextContents(),['Bình','Nhóm']);
+  await page.locator('#tabAll').click();
+  assert.deepEqual(await page.locator('.thread-title').allTextContents(),['Bình','An','Nhóm']);
+  await page.evaluate(()=>{
+    state.threads[2].messages.push({id:'received',sender:'Chi',text:'Tin nhận mới',own:false,timestamp:Date.parse('2026-11-09T11:00:00+07:00')});renderUI();
+  });
+  assert.deepEqual(await page.locator('.thread-title').allTextContents(),['Nhóm','Bình','An']);
+  assert.equal(await page.locator('#composeInput').inputValue(),'Giữ bản nháp');
 });
 test('transcript sorts both directions chronologically and separates calendar days',async()=>{
   await loadFixture();

@@ -519,6 +519,8 @@ struct ChatViewState {
     title: String,
     account: String,
     online: bool,
+    activity: String,
+    direct: bool,
     meta_state: u8,
     zalo_state: u8,
     banner_status: String,
@@ -664,7 +666,7 @@ unsafe fn paint_main_window(hwnd: HWND) {
             let dot_r = RECT { left: status_x, top: scale(46), right: status_x + scale(7), bottom: scale(53) };
             aa_circle(dc, dot_r, if st.online { ONLINE_GREEN } else { WARN_AMBER }, None);
             SelectObject(dc, fonts.small as HGDIOBJ);
-            let sub_info = format!("{}  ·  {} tin nhắn trong phiên", if st.online { "Đang kết nối trực tiếp" } else { "Chưa kết nối kênh này" }, st.messages.len());
+            let sub_info = format!("{}  ·  {} tin nhắn", st.activity, st.messages.len());
             draw_label(dc, &sub_info, RECT { left: status_x + scale(13), top: scale(39), right: width - scale(24), bottom: scale(60) }, MUTED, DT_SINGLELINE | DT_END_ELLIPSIS);
         } else {
             let icon_r = RECT { left: side + scale(22), top: scale(15), right: side + scale(64), bottom: scale(57) };
@@ -825,7 +827,12 @@ unsafe fn paint_chat_view(hwnd: HWND) {
                 let mut meta_parts = Vec::new();
                 if !time_s.is_empty() { meta_parts.push(time_s); }
                 if !m.status.is_empty() {
-                    let s_label = if m.status == "Đã gửi" { "✓ Đã gửi" } else if m.status == "Đang gửi" { "⏳ Đang gửi..." } else { "⚠ Chưa xác nhận gửi" };
+                    let s_label = match m.status.as_str() {
+                        "Đã gửi"=>"✓ Đã gửi", "Đang gửi"=>"⏳ Đang gửi...",
+                        "Đã nhận"=>if st.direct {"✓✓ Đã nhận"} else {"✓✓ Có thành viên đã nhận"},
+                        "Đã xem"=>if st.direct {"✓✓ Đã xem"} else {"✓✓ Có thành viên đã xem"},
+                        _=>"⚠ Chưa xác nhận gửi",
+                    };
                     meta_parts.push(s_label.to_string());
                 }
                 if st.copied_msg == Some(i) { meta_parts.push("✓ Đã sao chép".to_string()); }
@@ -1255,48 +1262,8 @@ impl App {
         let z_txt = self.statuses.get("zalo").map(String::as_str).unwrap_or("Zalo: chưa kết nối");
         let banner = format!("{m_txt}   ·   {z_txt}");
 
-        let threads_json: Vec<Value> = self.model.threads.iter().map(|t| {
-            let encode_messages = |messages: &[Message]| -> Vec<Value> { messages.iter().map(|m| {
-                let atts: Vec<Value> = m.attachments.iter().map(|a| json!({
-                    "kind": a.kind,
-                    "url": a.url,
-                    "preview_url": a.preview_url,
-                    "name": a.name,
-                })).collect();
-                let reacts: Vec<Value> = m.reactions.iter().map(|r| json!({
-                    "sender_id": r.sender_id,
-                    "emoji": r.emoji,
-                })).collect();
-                json!({
-                    "id": m.id,
-                    "sender_id": m.sender_id,
-                    "sender": m.sender,
-                    "sender_avatar": m.sender_avatar,
-                    "text": m.text,
-                    "own": m.own,
-                    "timestamp": m.timestamp,
-                    "status": m.status,
-                    "attachments": atts,
-                    "reactions": reacts,
-                })
-            }).collect() };
-            let msgs = encode_messages(&t.messages);
-            json!({
-                "platform": t.platform,
-                "account_id": t.account_id,
-                "id": t.id,
-                "kind": t.kind,
-                "title": t.title,
-                "avatar_url": t.avatar_url,
-                "snippet": t.snippet,
-                "timestamp": t.timestamp,
-                "draft": t.draft,
-                "messages": msgs,
-                "history": {"active":t.history.active,"loading":t.history.loading,"loaded":t.history.loaded,"before":t.history.before,
-                    "after":t.history.after,"cursor":t.history.cursor,"newer":t.history.newer,"newer_end":t.history.newer_end,"request_id":t.history.request_id,
-                    "has_more":t.history.has_more,"error":t.history.error,"messages":encode_messages(&t.history.messages)},
-            })
-        }).collect();
+        let threads_json: Vec<Value> = self.model.threads.iter().enumerate()
+            .map(|(i,t)|t.web_snapshot(self.selected == Some(i))).collect();
 
         let snap = json!({
             "threads": threads_json,
@@ -1483,7 +1450,9 @@ impl App {
                 st.platform = thread.platform.clone();
                 st.title = thread.title.clone();
                 st.account = account;
-                st.online = online;
+                st.online = online && thread.is_direct() && thread.presence.state()=="online";
+                st.activity = if online {thread.activity_text()} else {"Chưa kết nối kênh này".into()};
+                st.direct = thread.is_direct();
                 st.messages = thread.messages.clone();
                 if thread_changed {
                     st.selected_msg = None;
@@ -1666,6 +1635,11 @@ impl App {
     unsafe fn handle_ui_action(&mut self, payload: &Value) {
         match payload["action"].as_str().unwrap_or("") {
             "restore_history" => {let _ = self.write("messenger", &json!({"cmd":"history"}));}
+            "retry_zalo_sync" => {
+                if let Some(t)=self.model.threads.iter().find(|t|t.platform=="zalo") {
+                    let cmd=json!({"cmd":"retry_phone_sync","account_id":t.account_id});let _=self.write("zalo",&cmd);
+                }
+            }
             "refresh_avatars" => {let _ = self.write("messenger", &json!({"cmd":"refresh_metadata"}));}
             "fetch_older" | "history_latest" => {
                 let platform = payload["platform"].as_str().unwrap_or("messenger");
@@ -1696,6 +1670,12 @@ impl App {
                     }
                 }
                 self.sync_web_snapshot();
+            }
+            "select" => {
+                if let Some(idx) = payload["index"].as_u64().map(|i| i as usize).filter(|i|*i < self.model.threads.len()) {
+                    self.selected = Some(idx);
+                    self.sync_web_snapshot();
+                }
             }
             "fetch_history" => {
                 if let Some(idx) = payload["index"].as_u64().map(|i| i as usize) {
@@ -1756,7 +1736,7 @@ impl App {
         let online = chat_hub::model::connection_state(self.online.get(&platform).copied().unwrap_or(false), event["event"].as_str().unwrap_or(""));
         self.online.insert(platform.clone(), online);
         match event["event"].as_str().unwrap_or("") {
-            "message" | "thread" | "contact" | "reaction" | "history_page" | "history_available" => {
+            "message" | "thread" | "contact" | "reaction" | "history_page" | "history_available" | "presence" | "typing" | "receipt" => {
                 if self.model.apply(&event).is_ok() { self.dirty = true; }
             }
             "session" => {
@@ -1781,6 +1761,7 @@ impl App {
                 self.render_chat(false);
             }
             "status" | "error" | "offline" => {
+                if event["event"]=="offline" || event["event"]=="error" {self.model.clear_activity(&platform);self.dirty=true;}
                 self.update_status(&platform, event["text"].as_str().unwrap_or("Lỗi kết nối."));
                 if platform == "messenger" && event["event"] == "error" { self.auth_view(&platform, &event); }
                 self.render_chat(false);
@@ -1986,6 +1967,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         app.save_draft();
                         let lb_index = SendMessageW(app.list, LB_GETCURSEL, 0, 0);
                         app.selected = if lb_index < 0 { None } else { app.visible_threads.get(lb_index as usize).copied() };
+                        if let Some(index)=app.selected { app.handle_ui_action(&json!({"action":"fetch_history","index":index})); }
                         app.render_chat(true);
                     }
                     _ => {}
@@ -1995,6 +1977,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_TIMER if wp == TIMER => {
                 app.save_draft();
                 for _ in 0..250 { match app.rx.try_recv() { Ok(event) => app.event(event), Err(_) => break } }
+                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
+                if app.model.expire_activity(now) {app.dirty=true;}
                 if app.dirty { app.dirty = false; app.render(); }
                 return 0
             }
@@ -2150,6 +2134,8 @@ unsafe fn run_native() {
         title: String::new(),
         account: String::new(),
         online: false,
+        activity: String::new(),
+        direct: true,
         meta_state: 0,
         zalo_state: 0,
         banner_status: "Messenger: chưa kết nối   ·   Zalo: chưa kết nối".into(),
