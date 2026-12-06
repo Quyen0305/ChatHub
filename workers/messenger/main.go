@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Uses messagix/whatsmeow directly. Browser is used only for user sign-in.
+// Uses messagix/whatsmeow directly, with a hidden browser bridge for calls.
 package main
 
 import (
@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -37,18 +39,31 @@ import (
 )
 
 type command struct {
+	Muted       *bool             `json:"muted"`
+	Enabled     *bool             `json:"enabled"`
 	Cmd         string            `json:"cmd"`
 	RequestID   string            `json:"request_id"`
 	ThreadID    string            `json:"thread_id"`
 	AccountID   string            `json:"account_id"`
 	Text        string            `json:"text"`
 	Fields      map[string]string `json:"fields"`
+	Cookies     []browserCookie   `json:"cookies"`
 	Session     *session          `json:"session"`
 	Success     bool              `json:"success"`
 	Before      int64             `json:"before"`
 	Newer       bool              `json:"newer"`
 	ReferenceID string            `json:"reference_id"`
+	Cursor      string            `json:"cursor"`
+	ThreadType  int64             `json:"thread_type"`
+	Mode        string            `json:"mode"`
+	CallID      string            `json:"call_id"`
+	CallURL     string            `json:"call_url"`
+	FilePath    string            `json:"file_path"`
+	Filename    string            `json:"filename"`
+	Mime        string            `json:"mime"`
+	ClientID    string            `json:"client_id"`
 }
+
 type session struct {
 	Cookies *cookies.Cookies         `json:"cookies"`
 	Native  *metaTypes.NativeSession `json:"native"`
@@ -68,6 +83,7 @@ func (s session) MarshalJSON() ([]byte, error) {
 		History  *historyState            `json:"history,omitempty"`
 	}{s.Cookies, s.Native, platform, s.History})
 }
+
 func (s *session) UnmarshalJSON(data []byte) error {
 	var value struct {
 		Cookies  *cookies.Cookies         `json:"cookies"`
@@ -101,33 +117,96 @@ func (s *session) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+const (
+	maxEmitBytes     = 1_900_000
+	hardMaxEmitBytes = 1_950_000
+)
+
 var outputMu sync.Mutex
 var activeAccount atomic.Value
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		if maxBytes <= 0 {
+			return ""
+		}
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func emit(v map[string]any) {
-	v["platform"] = "messenger"
+	payload := maps.Clone(v)
+	payload["platform"] = "messenger"
 	if account := activeAccount.Load(); account != nil {
-		v["account_id"] = account
+		payload["account_id"] = account
 	}
 	outputMu.Lock()
 	defer outputMu.Unlock()
-	data, err := json.Marshal(v)
+	data, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	if len(data) > 1_900_000 && v["event"] == "message" {
-		delete(v, "attachments")
-		body, _ := v["text"].(string)
-		v["text"] = body + "\n[Đính kèm vượt giới hạn hiển thị; mở trong Messenger để xem đầy đủ]"
-		data, err = json.Marshal(v)
-		if err != nil {
-			return
+	if len(data) > maxEmitBytes {
+		switch payload["event"] {
+		case "message":
+			_, hadAttachments := payload["attachments"]
+			delete(payload, "attachments")
+			body, _ := payload["text"].(string)
+			const suffix = "\n[Đính kèm vượt giới hạn hiển thị; mở trong Messenger để xem đầy đủ]"
+			truncated := false
+			if len(body) > maxEmitBytes/2 {
+				body = truncateUTF8Bytes(body, maxEmitBytes/2)
+				truncated = true
+			}
+			if hadAttachments || truncated {
+				payload["text"] = body + suffix
+			}
+			data, err = json.Marshal(payload)
+			if err != nil {
+				return
+			}
+			if len(data) > maxEmitBytes {
+				delete(payload, "avatar_url")
+				delete(payload, "sender_avatar")
+				data, err = json.Marshal(payload)
+				if err != nil {
+					return
+				}
+			}
+		case "thread", "contact":
+			delete(payload, "avatar_url")
+			data, err = json.Marshal(payload)
+			if err != nil {
+				return
+			}
 		}
+	}
+	if len(data) > hardMaxEmitBytes {
+		if payload["event"] == "session" {
+			// Never crash the host IPC pipe with an oversized frame.
+			fallback, fErr := json.Marshal(map[string]any{
+				"platform":   "messenger",
+				"account_id": payload["account_id"],
+				"event":      "status",
+				"text":       "Phiên Messenger vượt giới hạn lưu trữ an toàn.",
+			})
+			if fErr == nil {
+				_, _ = os.Stdout.Write(append(fallback, '\n'))
+			}
+		}
+		return
 	}
 	_, _ = os.Stdout.Write(append(data, '\n'))
 }
+
 func status(text string) { emit(map[string]any{"event": "status", "text": text}) }
 func fail(text string)   { emit(map[string]any{"event": "error", "text": text}) }
+
 func loginFailure(err error) string {
 	switch {
 	case errors.Is(err, httpclient.ErrChallengeRequired), errors.Is(err, httpclient.ErrCheckpointRequired):
@@ -152,9 +231,11 @@ func validateSend(c command) error {
 	}
 	return nil
 }
+
 func accountMatches(expected string, actual int64) bool {
 	return actual > 0 && expected == strconv.FormatInt(actual, 10)
 }
+
 func makeTextMessage(text string) *waConsumerApplication.ConsumerApplication {
 	return &waConsumerApplication.ConsumerApplication{
 		Payload: &waConsumerApplication.ConsumerApplication_Payload{
@@ -168,6 +249,7 @@ func makeTextMessage(text string) *waConsumerApplication.ConsumerApplication {
 		},
 	}
 }
+
 func textFromMessage(message any) string {
 	if consumer, ok := message.(*waConsumerApplication.ConsumerApplication); ok {
 		content := consumer.GetPayload().GetContent()
@@ -181,135 +263,844 @@ func textFromMessage(message any) string {
 	return "[Tin nhắn không phải văn bản hoặc chưa hỗ trợ]"
 }
 
+func sqliteKeysDSN(dataDir string) string {
+	dbPath := filepath.ToSlash(filepath.Join(dataDir, "messenger-keys.db"))
+	u := &url.URL{
+		Scheme:   "file",
+		Opaque:   escapeSQLiteURIPath(dbPath),
+		RawQuery: "_foreign_keys=on&_busy_timeout=5000&_journal_mode=WAL",
+	}
+	return u.String()
+}
+
+func escapeSQLiteURIPath(path string) string {
+	var b strings.Builder
+	b.Grow(len(path))
+	for i := 0; i < len(path); i++ {
+		switch path[i] {
+		case '%':
+			b.WriteString("%25")
+		case '?':
+			b.WriteString("%3F")
+		case '#':
+			b.WriteString("%23")
+		default:
+			b.WriteByte(path[i])
+		}
+	}
+	return b.String()
+}
+
+type tableWork struct {
+	tbl               *table.LSTable
+	historical        bool
+	postHandle        bool
+	allowPlainHistory bool
+	done              chan struct{}
+}
+
+type msgOrigin struct {
+	threadID  string
+	senderID  string
+	timestamp int64
+	own       bool
+}
+
+type metadataWork struct {
+	contacts     []int64
+	threads      []int64
+	metadataOnly bool
+}
+
 type worker struct {
-	browser             *browserLogin
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	browser *browserLogin
+
+	mu                  sync.RWMutex
 	client              *messagix.Client
 	e2ee                *whatsmeow.Client
 	store               *sqlstore.Container
 	userID              int64
-	mu                  sync.RWMutex
+	sessionCookies      *cookies.Cookies
+	sessionNative       *metaTypes.NativeSession
 	kinds               map[string]table.ThreadType
 	titles              map[string]string
 	contacts            map[string]contactMetadata
 	metadata            map[string]threadMetadata
 	participants        map[string][]string
+	participantRoles    map[string]map[string]string
+	pendingMappings     map[string]string
+	cutoverOpen         map[string]int64
+	reactionV2Literals  map[int64]string
+	msgMeta             map[string]msgOrigin
+	msgMetaOrder        []string
+	stickerURLCache     map[string]string
 	fetchedContacts     map[int64]bool
 	fetchedThreads      map[int64]bool
+	inFlightContacts    map[int64]bool
+	inFlightThreads     map[int64]bool
+	deferredContacts    []int64
+	deferredThreads     []int64
 	lastMetadataRefresh time.Time
 	e2eeHistory         bool
-	historyMu           sync.Mutex
-	history             *historyState
-	historyBusy         atomic.Bool
-	sendBusy            atomic.Bool
-	historyLocked       atomic.Bool
-	historySaveID       atomic.Uint64
-	historyAck          chan command
-	historyPrompted     atomic.Bool
-	historyPending      atomic.Bool
 	historyRequested    map[string]bool
 	plainHistory        *plainHistoryPage
+	threadBackfillRun   uint64
+	activeCalls         map[string]activeCall
+	ongoingCalls        map[string]string
+	ongoingCallURLs     map[string]string
+
+	// Serializes Lightspeed cursor & table mutations.
+	lsMu         sync.Mutex
+	tableMu      sync.Mutex
+	tableQueue   []tableWork
+	tableWake    chan struct{}
+	tableRunning atomic.Bool
+
+	// Bounded single-worker metadata queue.
+	metaMu      sync.Mutex
+	metaQueue   []metadataWork
+	metaWake    chan struct{}
+	metaRunning atomic.Bool
+
+	// Connection & reconnect state.
+	connectMu          sync.Mutex
+	e2eeMu             sync.Mutex
+	fullReconnectMu    sync.Mutex
+	fullReconnectTimer *time.Timer
+	fullReconnectTries atomic.Int32
+	reconnectCooldown  time.Duration
+	loadMessagesPage   func(context.Context, *messagix.Client) (metaTypes.UserInfo, *table.LSTable, error)
+	reconnecting       atomic.Bool
+	lastFullReconnect  time.Time
+	e2eeReconnectTimer *time.Timer
+	e2eeReconnectTries atomic.Int32
+	e2eeLogoutRetried  atomic.Bool
+	socketLive         atomic.Bool
+	dgwConnected       atomic.Bool
+	e2eeConnected      atomic.Bool
+	pinPromptOpen      atomic.Bool
+
+	// History & backup upload state.
+	historyMu          sync.Mutex
+	history            *historyState
+	historyDirty       atomic.Bool
+	historyBusy        atomic.Bool
+	plainHistoryBusy   atomic.Bool
+	interactiveWaiting atomic.Int32
+	sendBusy           atomic.Bool
+	historyLocked      atomic.Bool
+	historySaveID      atomic.Uint64
+	historyAck         chan command
+	historyAckMu       sync.Mutex
+	historyWaiters     map[string]chan bool
+	historyPrompted    atomic.Bool
+	historyPending     atomic.Bool
+	historyPriorityID  atomic.Value
+
+	historyUploadMu        sync.Mutex
+	historyBackupID        string
+	historyBackupCheckedAt time.Time
+
+	callBridgeMu     sync.Mutex
+	callBridge       *messengerCallBridge
+	embeddedCallID   string
+	embeddedThreadID string
+	callLaunchMu     sync.Mutex
+	callLauncher func(context.Context, string, string, *cookies.Cookies, string) error
+	attachSendMu sync.Mutex
+}
+
+func newWorker() *worker {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &worker{
+		ctx:              ctx,
+		cancel:           cancel,
+		kinds:            make(map[string]table.ThreadType),
+		titles:           make(map[string]string),
+		contacts:         make(map[string]contactMetadata),
+		metadata:         make(map[string]threadMetadata),
+		participants:     make(map[string][]string),
+		participantRoles: make(map[string]map[string]string),
+		pendingMappings:  make(map[string]string),
+		cutoverOpen:      make(map[string]int64),
+		stickerURLCache:  make(map[string]string),
+		historyRequested: make(map[string]bool),
+		activeCalls:      make(map[string]activeCall),
+		ongoingCalls:     make(map[string]string),
+		ongoingCallURLs:  make(map[string]string),
+		tableWake:        make(chan struct{}, 1),
+		metaWake:         make(chan struct{}, 1),
+		historyAck:       make(chan command, 8),
+		historyWaiters:   make(map[string]chan bool),
+	}
+}
+
+func (w *worker) baseContext() context.Context {
+	if w != nil && w.ctx != nil {
+		return w.ctx
+	}
+	return context.Background()
+}
+
+func (w *worker) getClient() *messagix.Client {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.client
+}
+
+func (w *worker) getE2EE() *whatsmeow.Client {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.e2ee
+}
+
+func (w *worker) getUserID() int64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	return w.userID
+}
+
+func (w *worker) postHandlePublish(tbl *table.LSTable) {
+	if tbl == nil {
+		return
+	}
+	cli := w.getClient()
+	if cli == nil {
+		return
+	}
+	w.lsMu.Lock()
+	cli.PostHandlePublishResponse(tbl)
+	w.lsMu.Unlock()
+}
+
+func (w *worker) getCursor(syncGroup int64) string {
+	cli := w.getClient()
+	if cli == nil {
+		return ""
+	}
+	w.lsMu.Lock()
+	defer w.lsMu.Unlock()
+	return cli.GetCursor(syncGroup)
+}
+
+func (w *worker) startTableLoop() {
+	if !w.tableRunning.CompareAndSwap(false, true) {
+		return
+	}
+	if w.tableWake == nil {
+		w.tableWake = make(chan struct{}, 1)
+	}
+	go func() {
+		defer w.tableRunning.Store(false)
+		ctx := w.baseContext()
+		for {
+			w.tableMu.Lock()
+			var item tableWork
+			var hasItem bool
+			if len(w.tableQueue) > 0 {
+				item = w.tableQueue[0]
+				w.tableQueue[0] = tableWork{}
+				w.tableQueue = w.tableQueue[1:]
+				hasItem = true
+			}
+			w.tableMu.Unlock()
+			if !hasItem {
+				select {
+				case <-w.tableWake:
+					continue
+				case <-ctx.Done():
+					return
+				}
+			}
+			if ctx.Err() == nil && item.tbl != nil {
+				w.handleTableInternal(item.tbl, item.historical, item.allowPlainHistory)
+				if item.postHandle {
+					w.postHandlePublish(item.tbl)
+				}
+			}
+			if item.done != nil {
+				close(item.done)
+			}
+		}
+	}()
+}
+
+func (w *worker) enqueueTable(tbl *table.LSTable, historical, postHandle, allowPlainHistory bool) {
+	if tbl == nil {
+		return
+	}
+	if !w.tableRunning.Load() {
+		w.handleTableInternal(tbl, historical, allowPlainHistory)
+		if postHandle {
+			w.postHandlePublish(tbl)
+		}
+		return
+	}
+	w.tableMu.Lock()
+	w.tableQueue = append(w.tableQueue, tableWork{
+		tbl:               tbl,
+		historical:        historical,
+		postHandle:        postHandle,
+		allowPlainHistory: allowPlainHistory,
+	})
+	w.tableMu.Unlock()
+	select {
+	case w.tableWake <- struct{}{}:
+	default:
+	}
+}
+
+func (w *worker) syncTable(ctx context.Context, tbl *table.LSTable, historical, postHandle, allowPlainHistory bool) {
+	if tbl == nil {
+		return
+	}
+	if !w.tableRunning.Load() {
+		w.handleTableInternal(tbl, historical, allowPlainHistory)
+		if postHandle {
+			w.postHandlePublish(tbl)
+		}
+		return
+	}
+	done := make(chan struct{})
+	w.tableMu.Lock()
+	w.tableQueue = append(w.tableQueue, tableWork{
+		tbl:               tbl,
+		historical:        historical,
+		postHandle:        postHandle,
+		allowPlainHistory: allowPlainHistory,
+		done:              done,
+	})
+	w.tableMu.Unlock()
+	select {
+	case w.tableWake <- struct{}{}:
+	default:
+	}
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-w.baseContext().Done():
+	}
+}
+
+func (w *worker) close() {
+	if w.cancel != nil {
+		w.cancel()
+	}
+	w.stopCallBridge("shutdown")
+	if w.browser != nil {
+		w.browser.Close()
+		w.browser = nil
+	}
+	w.fullReconnectMu.Lock()
+	if w.fullReconnectTimer != nil {
+		w.fullReconnectTimer.Stop()
+		w.fullReconnectTimer = nil
+	}
+	w.fullReconnectMu.Unlock()
+	w.e2eeMu.Lock()
+	if w.e2eeReconnectTimer != nil {
+		w.e2eeReconnectTimer.Stop()
+		w.e2eeReconnectTimer = nil
+	}
+	w.e2eeMu.Unlock()
+
+	w.mu.Lock()
+	e2ee := w.e2ee
+	client := w.client
+	store := w.store
+	w.e2ee = nil
+	w.client = nil
+	w.store = nil
+	w.mu.Unlock()
+
+	if e2ee != nil {
+		e2ee.Disconnect()
+	}
+	if client != nil {
+		client.SetEventHandler(nil)
+		client.Disconnect()
+	}
+	if store != nil {
+		_ = store.Close()
+	}
 }
 
 func newClient(c *cookies.Cookies) *messagix.Client {
 	return messagix.NewClient(c, zerolog.Nop(), &messagix.Config{})
 }
+
+func (w *worker) startConnect(s *session) {
+	w.stopCallBridge("account_switch")
+	go w.connect(s)
+}
+
 func (w *worker) connect(s *session) {
-	if w.client != nil {
+	w.connectMu.Lock()
+	defer w.connectMu.Unlock()
+	if w.getClient() != nil {
 		return
 	}
 	if s == nil || s.Cookies == nil || s.Cookies.GetUserID() <= 0 {
 		fail("Phiên Messenger không hợp lệ.")
 		return
 	}
+	if w.baseContext().Err() != nil {
+		return
+	}
+	w.startTableLoop()
 	status("Messenger: đang tải thông tin kết nối trực tiếp…")
 	c := newClient(s.Cookies)
 	c.MessengerLite.SetNativeSession(s.Native)
-	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(w.baseContext(), 120*time.Second)
 	defer cancel()
 	expectedAccount := s.Cookies.GetUserID()
 	user, initial, err := c.LoadMessagesPage(ctx)
 	if err != nil {
-		fail(loginFailure(err))
+		if w.baseContext().Err() == nil {
+			fail(loginFailure(err))
+		}
 		return
 	}
 	if user.GetFBID() != expectedAccount {
 		fail("Tài khoản trả về không khớp phiên đăng nhập. Đã dừng kết nối.")
 		return
 	}
-	w.client, w.userID = c, user.GetFBID()
+
+	w.historyMu.Lock()
 	w.history = s.History
-	activeAccount.Store(strconv.FormatInt(w.userID, 10))
-	emit(map[string]any{"event": "session", "session": session{Cookies: c.GetCookies(), Native: c.MessengerLite.GetNativeSession(), History: w.history}})
-	w.handleTableHistory(initial, true)
+	hist := w.history
+	w.historyMu.Unlock()
+
+	w.mu.Lock()
+	w.client = c
+	w.userID = user.GetFBID()
+	w.sessionCookies = c.GetCookies()
+	w.sessionNative = c.MessengerLite.GetNativeSession()
+	w.mu.Unlock()
+
+	w.socketLive.Store(false)
+	activeAccount.Store(strconv.FormatInt(user.GetFBID(), 10))
+	wipeCallProfileIfAccountChanged(os.Getenv("CHATHUB_DATA"), strconv.FormatInt(user.GetFBID(), 10))
+	emit(map[string]any{"event": "session", "session": session{Cookies: c.GetCookies(), Native: c.MessengerLite.GetNativeSession(), History: hist}})
+
+	w.installClientEventHandler(c)
+	w.syncTable(ctx, initial, true, false, false)
+
+	if err = c.Connect(w.baseContext()); err != nil {
+		w.mu.Lock()
+		if w.client == c {
+			w.client = nil
+		}
+		w.mu.Unlock()
+		if w.baseContext().Err() == nil {
+			fail("Không mở được kênh nhận tin Messenger.")
+		}
+		return
+	}
+	if err = w.connectE2EE(false); err != nil {
+		if w.baseContext().Err() != nil {
+			return
+		}
+		if errors.Is(err, messagix.ErrICDCUnauthorized) {
+			status("Messenger: kênh mã hóa cần làm mới phiên; đang thử kết nối lại…")
+			go w.fullReconnect()
+			return
+		}
+		status("Messenger: chưa kết nối được kênh mã hóa ngay lập tức; đang tự thử lại…")
+		w.scheduleE2EEReconnect(false)
+	}
+}
+
+func (w *worker) installClientEventHandler(c *messagix.Client) {
 	c.SetEventHandler(func(ctx context.Context, event any) {
+		if w.getClient() != c {
+			return
+		}
 		switch e := event.(type) {
 		case *table.LSTable:
-			w.handleTable(e)
-			c.PostHandlePublishResponse(e)
-		case *messagix.ConnectedEvent, *messagix.ReconnectedEvent:
-			status("Messenger: đã kết nối kênh hội thoại.")
+			historical := !w.socketLive.Load()
+			w.enqueueTable(e, historical, true, true)
+		case *messagix.ConnectedEvent:
+			w.socketLive.Store(true)
+			w.dgwConnected.Store(true)
+			if !w.pinPromptOpen.Load() {
+				msg := "Messenger: đã kết nối kênh hội thoại."
+				if w.e2eeConnected.Load() {
+					msg = "Messenger đã kết nối, có kênh mã hóa."
+				}
+				emit(map[string]any{"event": "connected", "text": msg})
+			} else {
+				status("Messenger: đã kết nối kênh hội thoại.")
+			}
+			w.drainDeferredMetadata()
+			go w.backfillInboxThreads(c)
+		case *messagix.ReconnectedEvent:
+			w.socketLive.Store(true)
+			w.dgwConnected.Store(true)
+			if !w.pinPromptOpen.Load() {
+				emit(map[string]any{"event": "connected", "text": "Messenger: đã kết nối lại kênh hội thoại."})
+			} else {
+				status("Messenger: đã kết nối lại kênh hội thoại.")
+			}
+			w.drainDeferredMetadata()
 		case *messagix.TransientDisconnectEvent:
+			w.socketLive.Store(false)
+			w.dgwConnected.Store(false)
 			emit(map[string]any{"event": "offline", "text": "Messenger đang kết nối lại…"})
+			if errors.Is(e.Err, messagix.ErrFatalSocketSyncError) {
+				go w.fullReconnect()
+			}
 		case *messagix.PermanentErrorEvent:
+			w.socketLive.Store(false)
+			w.dgwConnected.Store(false)
 			emit(map[string]any{"event": "offline", "text": "Phiên Messenger bị ngắt. Cần khởi động lại hoặc đăng nhập lại."})
 		}
 	})
-	if err = c.Connect(context.Background()); err != nil {
-		fail("Không mở được kênh nhận tin Messenger.")
+}
+
+const (
+	defaultFullReconnectCooldown = 30 * time.Second
+	maxFullReconnectAttempts     = 6
+)
+
+func (w *worker) getReconnectCooldown() time.Duration {
+	if w != nil && w.reconnectCooldown > 0 {
+		return w.reconnectCooldown
+	}
+	return defaultFullReconnectCooldown
+}
+
+func isFatalSessionError(err error) bool {
+	return errors.Is(err, httpclient.ErrChallengeRequired) ||
+		errors.Is(err, httpclient.ErrCheckpointRequired) ||
+		errors.Is(err, httpclient.ErrConsentRequired) ||
+		errors.Is(err, httpclient.ErrTokenInvalidated)
+}
+
+func (w *worker) scheduleFullReconnect(delay time.Duration) bool {
+	if w.baseContext().Err() != nil {
+		return false
+	}
+	w.fullReconnectMu.Lock()
+	if w.baseContext().Err() != nil {
+		w.fullReconnectMu.Unlock()
+		return false
+	}
+	if w.fullReconnectTimer != nil {
+		w.fullReconnectMu.Unlock()
+		return true
+	}
+	attempt := w.fullReconnectTries.Add(1)
+	if attempt > maxFullReconnectAttempts {
+		w.fullReconnectMu.Unlock()
+		emit(map[string]any{"event": "offline", "text": "Messenger không tự kết nối lại được sau nhiều lần thử. Hãy khởi động lại hoặc đăng nhập lại."})
+		return false
+	}
+	if delay <= 0 {
+		cooldown := w.getReconnectCooldown()
+		pad := min(cooldown/10, time.Second)
+		if pad < time.Millisecond {
+			pad = time.Millisecond
+		}
+		if cooldown < defaultFullReconnectCooldown {
+			delay = cooldown + pad
+		} else {
+			backoff := min(time.Duration(1<<min(attempt+4, 9))*time.Second, 5*time.Minute)
+			delay = max(backoff, cooldown+pad)
+		}
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		w.fullReconnectMu.Lock()
+		if w.fullReconnectTimer == timer {
+			w.fullReconnectTimer = nil
+		}
+		w.fullReconnectMu.Unlock()
+		if w.baseContext().Err() != nil {
+			return
+		}
+		w.fullReconnect()
+	})
+	w.fullReconnectTimer = timer
+	w.fullReconnectMu.Unlock()
+	return true
+}
+
+func (w *worker) fullReconnect() {
+	if w.baseContext().Err() != nil {
 		return
 	}
-	if err = w.connectE2EE(); err != nil {
-		fail("Messenger chưa kết nối được tin mã hóa. Không coi bản thử đã hoạt động đầy đủ.")
+	if !w.reconnecting.CompareAndSwap(false, true) {
 		return
+	}
+	shouldRetry, retryDelay := w.runFullReconnect()
+	w.reconnecting.Store(false)
+	if shouldRetry {
+		w.scheduleFullReconnect(retryDelay)
 	}
 }
-func (w *worker) connectE2EE() error {
-	data := os.Getenv("CHATHUB_DATA")
-	if data == "" {
-		return errors.New("missing private data directory")
+
+func (w *worker) runFullReconnect() (bool, time.Duration) {
+	w.connectMu.Lock()
+	defer w.connectMu.Unlock()
+	if w.baseContext().Err() != nil {
+		return false, 0
 	}
-	var err error
-	w.store, err = sqlstore.New(context.Background(), "sqlite3", "file:"+filepath.ToSlash(filepath.Join(data, "messenger-keys.db"))+"?_foreign_keys=on&_busy_timeout=5000", waLog.Noop)
+	cooldown := w.getReconnectCooldown()
+	pad := min(cooldown/10, time.Second)
+	if pad < time.Millisecond {
+		pad = time.Millisecond
+	}
+	if !w.lastFullReconnect.IsZero() {
+		since := time.Since(w.lastFullReconnect)
+		if since < cooldown {
+			return true, cooldown - since + pad
+		}
+		if since > 5*time.Minute {
+			w.fullReconnectTries.Store(0)
+		}
+	}
+	w.fullReconnectMu.Lock()
+	if w.fullReconnectTimer != nil {
+		w.fullReconnectTimer.Stop()
+		w.fullReconnectTimer = nil
+	}
+	w.fullReconnectMu.Unlock()
+	w.lastFullReconnect = time.Now()
+
+	w.mu.Lock()
+	savedCookies := w.sessionCookies
+	savedNative := w.sessionNative
+	expectedUser := w.userID
+	if savedCookies == nil || expectedUser <= 0 {
+		w.mu.Unlock()
+		return false, 0
+	}
+	oldClient := w.client
+	oldE2EE := w.e2ee
+	w.client = nil
+	w.e2ee = nil
+	w.mu.Unlock()
+
+	w.e2eeMu.Lock()
+	if w.e2eeReconnectTimer != nil {
+		w.e2eeReconnectTimer.Stop()
+		w.e2eeReconnectTimer = nil
+	}
+	w.e2eeMu.Unlock()
+
+	status("Messenger: đang làm mới kết nối và đồng bộ lại…")
+	w.socketLive.Store(false)
+	w.dgwConnected.Store(false)
+	w.e2eeConnected.Store(false)
+
+	if oldE2EE != nil {
+		oldE2EE.Disconnect()
+	}
+	if oldClient != nil {
+		oldClient.SetEventHandler(nil)
+		oldClient.Disconnect()
+	}
+
+	c := newClient(savedCookies)
+	c.MessengerLite.SetNativeSession(savedNative)
+	ctx, cancel := context.WithTimeout(w.baseContext(), 90*time.Second)
+	defer cancel()
+	var (
+		user    metaTypes.UserInfo
+		initial *table.LSTable
+		err     error
+	)
+	if w.loadMessagesPage != nil {
+		user, initial, err = w.loadMessagesPage(ctx, c)
+	} else {
+		user, initial, err = c.LoadMessagesPage(ctx)
+	}
+	if err != nil {
+		if w.baseContext().Err() != nil {
+			return false, 0
+		}
+		emit(map[string]any{"event": "offline", "text": loginFailure(err)})
+		if isFatalSessionError(err) {
+			return false, 0
+		}
+		if errors.Is(err, httpclient.ErrRateLimited) {
+			return true, max(cooldown+pad, 60*time.Second)
+		}
+		return true, 0
+	}
+	if user.GetFBID() != expectedUser {
+		emit(map[string]any{"event": "offline", "text": "Tài khoản trả về không khớp phiên hiện tại. Cần đăng nhập lại."})
+		return false, 0
+	}
+
+	w.mu.Lock()
+	w.client = c
+	w.e2ee = nil
+	w.sessionCookies = c.GetCookies()
+	w.sessionNative = c.MessengerLite.GetNativeSession()
+	w.mu.Unlock()
+
+	w.installClientEventHandler(c)
+	w.syncTable(ctx, initial, true, false, false)
+
+	if err = c.Connect(w.baseContext()); err != nil {
+		w.mu.Lock()
+		if w.client == c {
+			w.client = nil
+		}
+		w.mu.Unlock()
+		c.SetEventHandler(nil)
+		c.Disconnect()
+		if w.baseContext().Err() == nil {
+			emit(map[string]any{"event": "offline", "text": "Không mở lại được kênh nhận tin Messenger."})
+			return true, 0
+		}
+		return false, 0
+	}
+	if err = w.connectE2EE(false); err != nil && w.baseContext().Err() == nil {
+		if errors.Is(err, messagix.ErrICDCUnauthorized) {
+			return true, 0
+		}
+		w.scheduleE2EEReconnect(false)
+	}
+	return false, 0
+}
+
+func (w *worker) scheduleE2EEReconnect(resetDevice bool) {
+	if w.baseContext().Err() != nil {
+		return
+	}
+	attempt := w.e2eeReconnectTries.Add(1)
+	if attempt > 8 {
+		emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger không tự kết nối lại được. Hãy khởi động lại hoặc đăng nhập lại."})
+		return
+	}
+	backoff := min(time.Duration(1<<min(attempt, 8))*time.Second, 5*time.Minute)
+	w.e2eeMu.Lock()
+	if w.e2eeReconnectTimer != nil {
+		w.e2eeReconnectTimer.Stop()
+	}
+	w.e2eeReconnectTimer = time.AfterFunc(backoff, func() {
+		if w.baseContext().Err() != nil || w.reconnecting.Load() {
+			return
+		}
+		if err := w.connectE2EE(resetDevice); err != nil && w.baseContext().Err() == nil {
+			if errors.Is(err, messagix.ErrICDCUnauthorized) {
+				go w.fullReconnect()
+				return
+			}
+			w.scheduleE2EEReconnect(false)
+		}
+	})
+	w.e2eeMu.Unlock()
+}
+
+func (w *worker) connectE2EE(resetDevice bool) error {
+	w.e2eeMu.Lock()
+	defer w.e2eeMu.Unlock()
+
+	if w.baseContext().Err() != nil {
+		return w.baseContext().Err()
+	}
+	client := w.getClient()
+	userID := w.getUserID()
+	if client == nil || userID <= 0 {
+		return errors.New("missing Messenger client")
+	}
+
+	w.mu.Lock()
+	oldE2EE := w.e2ee
+	store := w.store
+	w.e2ee = nil
+	w.mu.Unlock()
+	if oldE2EE != nil {
+		oldE2EE.Disconnect()
+	}
+
+	if store == nil {
+		data := os.Getenv("CHATHUB_DATA")
+		if data == "" {
+			return errors.New("missing private data directory")
+		}
+		dbCtx, dbCancel := context.WithTimeout(w.baseContext(), 15*time.Second)
+		var err error
+		store, err = sqlstore.New(dbCtx, "sqlite3", sqliteKeysDSN(data), waLog.Noop)
+		dbCancel()
+		if err != nil {
+			return err
+		}
+		w.mu.Lock()
+		w.store = store
+		w.mu.Unlock()
+	}
+
+	opCtx, opCancel := context.WithTimeout(w.baseContext(), 45*time.Second)
+	defer opCancel()
+
+	devices, err := store.GetAllDevices(opCtx)
 	if err != nil {
 		return err
 	}
-	devices, err := w.store.GetAllDevices(context.Background())
-	if err != nil {
-		return err
-	}
-	device := w.store.NewDevice()
+	userStr := strconv.FormatInt(userID, 10)
+	device := store.NewDevice()
 	isNew := true
 	for _, d := range devices {
-		if d.ID != nil && d.ID.User == strconv.FormatInt(w.userID, 10) {
+		if d.ID != nil && d.ID.User == userStr {
+			if resetDevice {
+				_ = d.Delete(opCtx)
+				continue
+			}
 			device, isNew = d, false
 			break
 		}
 	}
 	if isNew {
-		if s := w.client.MessengerLite.GetNativeSession(); s != nil {
+		if s := client.MessengerLite.GetNativeSession(); s != nil {
 			device.FacebookUUID = s.DeviceID
 		}
 	}
-	w.client.SetDevice(device)
+	client.SetDevice(device)
 	if isNew {
-		if err = w.client.RegisterE2EE(context.Background(), w.userID); err != nil {
+		if err = client.RegisterE2EE(opCtx, userID); err != nil {
 			return err
 		}
-		if err = device.Save(context.Background()); err != nil {
+		if err = device.Save(opCtx); err != nil {
 			return err
 		}
 	}
-	w.e2ee, err = w.client.PrepareE2EEClient()
+	e2ee, err := client.PrepareE2EEClient()
 	if err != nil {
 		return err
 	}
-	w.e2ee.AddEventHandler(w.handleE2EEEvent)
-	return w.e2ee.Connect()
+	e2ee.SynchronousAck = true
+	e2ee.EnableDecryptedEventBuffer = true
+	e2ee.AddEventHandler(w.handleE2EEEvent)
+
+	w.mu.Lock()
+	w.e2ee = e2ee
+	w.mu.Unlock()
+
+	if err = e2ee.Connect(); err != nil {
+		w.mu.Lock()
+		if w.e2ee == e2ee {
+			w.e2ee = nil
+		}
+		w.mu.Unlock()
+		return err
+	}
+	return nil
 }
+
 func (w *worker) send(c command) {
 	errorEvent := map[string]any{"event": "send_error", "request_id": c.RequestID,
 		"text": "Chưa xác nhận gửi Messenger. Giữ bản nháp và kiểm tra hội thoại trước khi gửi lại."}
-	if validateSend(c) != nil || w.client == nil || !accountMatches(c.AccountID, w.userID) {
+	client := w.getClient()
+	userID := w.getUserID()
+	if validateSend(c) != nil || client == nil || !accountMatches(c.AccountID, userID) {
 		emit(errorEvent)
 		return
 	}
@@ -323,11 +1114,12 @@ func (w *worker) send(c command) {
 		emit(errorEvent)
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(w.baseContext(), 45*time.Second)
 	defer cancel()
 	var id string
 	if kind.IsWhatsApp() {
-		if w.e2ee == nil || !w.e2ee.IsConnected() {
+		e2ee := w.getE2EE()
+		if e2ee == nil || !e2ee.IsConnected() {
 			emit(errorEvent)
 			return
 		}
@@ -335,31 +1127,40 @@ func (w *worker) send(c command) {
 		if kind == table.ENCRYPTED_OVER_WA_GROUP {
 			server = waTypes.GroupServer
 		}
-		resp, err := w.e2ee.SendFBMessage(ctx, waTypes.JID{User: c.ThreadID, Server: server}, makeTextMessage(c.Text), &waMsgApplication.MessageApplication_Metadata{})
+		otid := methods.GenerateEpochID()
+		messageID := strconv.FormatInt(otid, 10)
+		waMsg := makeTextMessage(c.Text)
+		waMeta := &waMsgApplication.MessageApplication_Metadata{}
+		chatJID := waTypes.JID{User: c.ThreadID, Server: server}
+		resp, err := e2ee.SendFBMessage(ctx, chatJID, waMsg, waMeta, whatsmeow.SendRequestExtra{ID: messageID})
 		if err != nil {
 			emit(errorEvent)
 			return
 		}
 		id = resp.ID
+		if id != "" && kind == table.ENCRYPTED_OVER_WA_ONE_TO_ONE && len(waMeta.GetFrankingKey()) > 0 {
+			w.uploadSentE2EEToHistory(chatJID, id, waMsg, waMeta)
+		}
 	} else {
-		if !w.client.IsConnected() {
+		if !client.IsConnected() {
 			emit(errorEvent)
 			return
 		}
 		thread, _ := strconv.ParseInt(c.ThreadID, 10, 64)
 		otid := methods.GenerateEpochID()
-		response, err := w.client.ExecuteTasks(ctx, &socket.SendMessageTask{ThreadId: thread, Otid: otid, Text: c.Text, SendType: 1, Source: 65536, SyncGroup: 1})
+		response, err := client.ExecuteTasks(ctx, &socket.SendMessageTask{ThreadId: thread, Otid: otid, Text: c.Text, SendType: 1, Source: 65536, SyncGroup: 1})
 		if err != nil {
 			emit(errorEvent)
 			return
 		}
-		for _, replacement := range response.LSReplaceOptimsiticMessage {
-			if replacement.OfflineThreadingId == strconv.FormatInt(otid, 10) {
-				id = replacement.MessageId
+		if response != nil {
+			for _, replacement := range response.LSReplaceOptimsiticMessage {
+				if replacement.OfflineThreadingId == strconv.FormatInt(otid, 10) {
+					id = replacement.MessageId
+				}
 			}
+			w.syncTable(ctx, response, false, true, false)
 		}
-		w.handleTable(response)
-		w.client.PostHandlePublishResponse(response)
 	}
 	if id == "" {
 		emit(errorEvent)
@@ -367,26 +1168,14 @@ func (w *worker) send(c command) {
 	}
 	emit(map[string]any{"event": "sent", "request_id": c.RequestID, "id": id})
 }
+
 func main() {
 	globalLog.Logger = zerolog.Nop()
-	w := &worker{kinds: make(map[string]table.ThreadType), titles: make(map[string]string), historyAck: make(chan command, 8)}
-	defer func() {
-		if w.browser != nil {
-			w.browser.Close()
-		}
-		if w.e2ee != nil {
-			w.e2ee.Disconnect()
-		}
-		if w.client != nil {
-			w.client.Disconnect()
-		}
-		if w.store != nil {
-			_ = w.store.Close()
-		}
-	}()
+	w := newWorker()
+	defer w.close()
 	emit(map[string]any{"event": "ready"})
 	input := bufio.NewScanner(os.Stdin)
-	input.Buffer(make([]byte, 4096), 2_000_000)
+	input.Buffer(make([]byte, 4096), 8_000_000)
 	for input.Scan() {
 		var c command
 		if json.Unmarshal(input.Bytes(), &c) != nil {
@@ -395,50 +1184,77 @@ func main() {
 		}
 		switch c.Cmd {
 		case "login":
+			w.stopCallBridge("account_switch")
 			if !w.beginBrowserLogin() {
+				return
+			}
+		case "login_webview":
+			w.stopCallBridge("account_switch")
+			if !w.beginWebViewLogin() {
 				return
 			}
 		case "auth":
 			if !w.finishBrowserLogin() {
 				return
 			}
+		case "auth_cookies":
+			if !w.finishWebViewLogin(c.Cookies) {
+				return
+			}
 		case "cancel_login":
 			return // Rust closes the worker's job, including any handed-off browser child.
 		case "resume":
-			w.connect(c.Session)
+			w.startConnect(c.Session)
 		case "send":
 			if !w.sendBusy.CompareAndSwap(false, true) {
 				emit(map[string]any{"event": "send_error", "request_id": c.RequestID, "text": "Đang chờ xác nhận tin Messenger trước. Giữ bản nháp và kiểm tra hội thoại."})
 			} else {
 				go func(c command) { defer w.sendBusy.Store(false); w.send(c) }(c)
 			}
+		case "send_attachment":
+			go w.sendAttachment(c)
 		case "history":
-			w.beginHistory()
+			go w.beginHistory()
 		case "refresh_metadata":
 			w.refreshMetadata()
 		case "restore_history":
 			w.submitHistory(c)
 		case "fetch_history":
-			if accountMatches(c.AccountID, w.userID) {
+			if accountMatches(c.AccountID, w.getUserID()) {
 				w.mu.RLock()
 				kind, known := w.kinds[c.ThreadID]
 				w.mu.RUnlock()
+				if !known && c.ThreadType != 0 {
+					kind = table.ThreadType(c.ThreadType)
+					known = true
+				}
 				if known && !kind.IsWhatsApp() {
 					if id, err := strconv.ParseInt(c.ThreadID, 10, 64); err == nil && id > 0 {
 						w.scheduleMetadataSync(nil, []int64{id}, true)
 					}
 				} else {
-					w.startHistory()
+					w.startHistoryFor(c.ThreadID)
 				}
 			}
 		case "fetch_older":
 			w.startOlderHistory(c)
+		case "open_call":
+			go w.openCall(c)
+		case "end_call":
+			go w.endCall(c)
+		case "set_call_mute":
+			go w.setCallMute(c)
+		case "set_call_camera":
+			go w.setCallCamera(c)
+		case "set_call_screen_share":
+			go w.setCallScreenShare(c)
+		case "logout":
+			return
+		case "reject_call":
+			go w.rejectCall(c)
 		case "session_saved":
-			if accountMatches(c.AccountID, w.userID) {
-				select {
-				case w.historyAck <- c:
-				default:
-				}
+			if accountMatches(c.AccountID, w.getUserID()) {
+				w.deliverHistoryAck(c)
 			}
 		case "shutdown":
 			return

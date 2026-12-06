@@ -13,12 +13,20 @@ try {
     New-Item -ItemType Directory -Path 'bin' -Force | Out-Null
     npm.cmd ci --prefix workers/zalo --ignore-scripts --no-audit --no-fund
     if ($LASTEXITCODE) { throw 'Zalo dependency install failed' }
-    node --test workers/zalo/normalize.test.mjs workers/zalo/history.test.mjs workers/zalo/phone-sync.test.mjs
+    node --test workers/zalo/normalize.test.mjs workers/zalo/history.test.mjs workers/zalo/phone-sync.test.mjs workers/zalo/call-signaling.test.mjs
     if ($LASTEXITCODE) { throw 'Zalo tests failed' }
     cargo test --locked
     if ($LASTEXITCODE) { throw 'Rust tests failed' }
     cargo build --release --locked
     if ($LASTEXITCODE) { throw 'Rust build failed' }
+    Push-Location workers/zalo-call
+    try {
+        cargo test
+        if ($LASTEXITCODE) { throw 'Zalo call engine tests failed' }
+        cargo build --release
+        if ($LASTEXITCODE) { throw 'Zalo call engine build failed' }
+        Copy-Item -LiteralPath 'target/release/chathub-zcall.exe' -Destination '../../bin/chathub-zcall.exe' -Force
+    } finally { Pop-Location }
     Push-Location workers/messenger
     try {
         go test ./...

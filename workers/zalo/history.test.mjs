@@ -95,3 +95,132 @@ test('phone history remains readable when server page times out without declarin
   assert.equal(f.messages.filter(x=>x.page?.request_id==='phone-only').length,1);
   assert.equal(f.results.at(-1).has_more,true);assert.ok(!f.results.at(-1).error);f.history.close();
 });
+
+
+test('local-first fast path serves 100 cached/phone messages without stalling on server round-trips and preserves cursor', async () => {
+  const archive = {
+    page: async () => ({
+      messages: Array.from({ length: 100 }, (_, i) => msg('g', 300 - i, 3000 - i)),
+      has_more: true,
+    }),
+  };
+  const f = fixture(() => [msg('other', 90, 900)], { archive: () => archive });
+  f.listener.emit('cipher_key', 'fixture');
+  await f.history.ready();
+  const reqsBefore = f.requests.length;
+  await f.history.load({ thread_id: 'g', thread_type: 1, before: 4000, cursor: '500', request_id: 'local-fast' });
+  assert.equal(f.requests.length, reqsBefore, 'full local page must not trigger server scan');
+  assert.equal(f.messages.filter((x) => x.page?.request_id === 'local-fast').length, 100);
+  assert.equal(f.results.at(-1).cursor, '500');
+  assert.equal(f.results.at(-1).before, 2901);
+  assert.equal(f.results.at(-1).has_more, true);
+  f.history.close();
+});
+
+test('abandoned stream recovers after cooldown instead of permanently breaking paging', async () => {
+  let dropNext = false;
+  const f = fixture((type, cursor) => (cursor === null ? [msg('g', 80, 800)] : []), {
+    timeoutMs: 25,
+    abandonCooldownMs: 45,
+  });
+  const origReq = f.listener.requestOldMessages;
+  f.listener.requestOldMessages = (type, cursor) => {
+    if (dropNext) return;
+    origReq(type, cursor);
+  };
+  f.listener.emit('cipher_key', 'fixture');
+  await f.history.ready();
+  dropNext = true;
+  await f.history.load({ thread_id: 'g', thread_type: 1, before: 750, request_id: 't1' });
+  assert.ok(f.results.at(-1).error);
+  dropNext = false;
+  // Immediate retry during cooldown is rejected.
+  await f.history.load({ thread_id: 'g', thread_type: 1, before: 750, request_id: 't2' });
+  assert.ok(f.results.at(-1).error);
+  // After cooldown expires, paging succeeds cleanly.
+  await new Promise((r) => setTimeout(r, 55));
+  await f.history.load({ thread_id: 'g', thread_type: 1, before: 850, request_id: 't3' });
+  assert.ok(!f.results.at(-1).error);
+  assert.equal(f.messages.find((x) => x.page?.request_id === 't3').m.data.msgId, '80');
+  f.history.close();
+});
+
+test('forward scan (newer: true) preserves same-timestamp ties, deduplicates, and marks has_more false when exhausted', async () => {
+  const f = fixture((type, cursor) => {
+    if (cursor === null) return [msg('g', 96, 900), msg('g', 95, 900)];
+    if (cursor === '95') return [msg('g', 95, 900), msg('g', 94, 900), msg('g', 90, 800)];
+    return [];
+  });
+  f.listener.emit('cipher_key', 'fixture');
+  await f.history.ready();
+  await f.history.load({ thread_id: 'g', thread_type: 1, before: 900, reference_id: '94', newer: true, request_id: 'fwd' });
+  const delivered = f.messages.filter((x) => x.page?.request_id === 'fwd').map((x) => x.m.data.msgId);
+  assert.deepEqual(delivered, ['95', '96']);
+  assert.equal(f.results.at(-1).has_more, false);
+  f.history.close();
+});
+
+test('failed openGroup retries on subsequent open and safely handles null groupMsgs', async () => {
+  let calls = 0;
+  const listener = new EventEmitter();
+  listener.requestOldMessages = (type) => queueMicrotask(() => listener.emit('old_messages', [], type));
+  listener.requestOldReactions = () => {};
+  const received = [];
+  const api = {
+    listener,
+    getGroupChatHistory: async (id) => {
+      calls++;
+      if (calls === 1) throw new Error('temporary network error');
+      if (calls === 2) return { groupMsgs: null };
+      return { groupMsgs: [msg(id, 101, 1000)] };
+    },
+  };
+  const { attachHistory } = await import('./history.mjs');
+  const h = attachHistory(api, (m) => received.push(m), () => {});
+  await h.openGroup('g1'); // fails -> NOT locked in opened
+  assert.equal(calls, 1);
+  await h.openGroup('g1'); // retries -> handles null groupMsgs safely and marks opened
+  assert.equal(calls, 2);
+  await h.openGroup('g1'); // already opened -> skipped
+  assert.equal(calls, 2);
+  await h.openGroup('g2'); // succeeds with real message
+  assert.equal(calls, 3);
+  assert.equal(received[0].data.msgId, '101');
+  h.close();
+});
+
+test('bounded reconnect catch-up backfill runs after disconnect gap', async () => {
+  let batch = 0;
+  const f = fixture(
+    (type) => {
+      batch++;
+      return [msg(type === 1 ? 'g' : 'u', 100 + batch, 1000 + batch, type)];
+    },
+    { reconnectBackfillMs: 15, reconnectBackfillCooldownMs: 15 }
+  );
+  f.listener.emit('cipher_key', 'k1');
+  await f.history.ready();
+  assert.equal(f.requests.length, 2);
+  f.listener.emit('disconnected');
+  await new Promise((r) => setTimeout(r, 25));
+  f.listener.emit('cipher_key', 'k2');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(f.requests.length, 4, 'reconnect after real gap should fetch 1 catch-up page per stream');
+  f.history.close();
+});
+
+
+test('forward scan (newer: true) keeps scanning across multiple pages of same-timestamp ties until reference_id is passed', async () => {
+  const f = fixture((type, cursor) => {
+    if (cursor === null) return [msg('g', 14, 900), msg('g', 13, 900)];
+    if (cursor === '13') return [msg('g', 12, 900), msg('g', 11, 900), msg('g', 10, 900)];
+    return [];
+  });
+  f.listener.emit('cipher_key', 'fixture');
+  await f.history.ready();
+  await f.history.load({ thread_id: 'g', thread_type: 1, before: 900, reference_id: '10', newer: true, request_id: 'tie-span' });
+  const delivered = f.messages.filter((x) => x.page?.request_id === 'tie-span').map((x) => x.m.data.msgId);
+  assert.deepEqual(delivered, ['11', '12', '13', '14']);
+  assert.equal(f.results.at(-1).has_more, false);
+  f.history.close();
+});

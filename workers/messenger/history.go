@@ -3,17 +3,23 @@ package main
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/securehistory"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
 	"go.mau.fi/whatsmeow"
+	armadillo "go.mau.fi/whatsmeow/proto"
+	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
 	"go.mau.fi/whatsmeow/proto/waArmadilloBackupMessage"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 	"go.mau.fi/whatsmeow/proto/waMsgApplication"
 	waTypes "go.mau.fi/whatsmeow/types"
@@ -26,6 +32,32 @@ import (
 type historyState struct {
 	AccountID string                `json:"account_id"`
 	Device    *securehistory.Device `json:"device"`
+}
+
+type archiveMediaPathsKey struct{}
+
+func withArchiveMediaPaths(ctx context.Context, attachments []securehistory.ArchiveAttachment) context.Context {
+	if len(attachments) == 0 {
+		return ctx
+	}
+	paths := make(map[string]string, len(attachments))
+	for _, att := range attachments {
+		if att.ObjectID != "" && att.URL != "" {
+			paths[att.ObjectID] = att.URL
+		}
+	}
+	if len(paths) == 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, archiveMediaPathsKey{}, paths)
+}
+
+func archiveMediaPaths(ctx context.Context) map[string]string {
+	if ctx == nil {
+		return nil
+	}
+	paths, _ := ctx.Value(archiveMediaPathsKey{}).(map[string]string)
+	return paths
 }
 
 func validHistoryPIN(pin []byte) bool {
@@ -66,8 +98,34 @@ func historyFailure(err error) (string, bool) {
 	return "Chưa khôi phục được lịch sử mã hóa. Kiểm tra kết nối và PIN bộ nhớ an toàn. Tin nhắn mới vẫn tiếp tục được nhận.", false
 }
 
+func (w *worker) emitHistoryStep(message string, notice bool) {
+	w.pinPromptOpen.Store(!notice)
+	emit(historyStep(message, notice))
+}
+
+func (w *worker) deliverHistoryAck(c command) {
+	w.historyAckMu.Lock()
+	ch := w.historyWaiters[c.RequestID]
+	w.historyAckMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- c.Success:
+		default:
+		}
+		return
+	}
+	if w.historyAck != nil {
+		select {
+		case w.historyAck <- c:
+		default:
+		}
+	}
+}
+
 func (w *worker) beginHistory() {
-	if w.client == nil || w.e2ee == nil || !w.e2ee.IsConnected() {
+	client := w.getClient()
+	e2ee := w.getE2EE()
+	if client == nil || e2ee == nil || !e2ee.IsConnected() {
 		status("Đang chờ kênh mã hóa Messenger để mở bộ nhớ an toàn.")
 		return
 	}
@@ -76,7 +134,7 @@ func (w *worker) beginHistory() {
 		return
 	}
 	if w.historyLocked.Load() {
-		emit(historyStep("Messenger báo đã hết lượt thử PIN. Kiểm tra bộ nhớ an toàn trong ứng dụng chính thức.", true))
+		w.emitHistoryStep("Messenger báo đã hết lượt thử PIN. Kiểm tra bộ nhớ an toàn trong ứng dụng chính thức.", true)
 		return
 	}
 	w.historyMu.Lock()
@@ -84,31 +142,42 @@ func (w *worker) beginHistory() {
 	w.historyMu.Unlock()
 	if state != nil && state.Device != nil {
 		if state.Device.ID == "" {
-			emit(historyStep("Lượt đăng ký bộ nhớ an toàn trước chưa được Messenger xác nhận. ChatHub đã dừng để tránh đăng ký lặp; kiểm tra các thiết bị trong bộ nhớ an toàn Messenger trước khi xử lý lại.", true))
+			w.emitHistoryStep("Lượt đăng ký bộ nhớ an toàn trước chưa được Messenger xác nhận. ChatHub đã dừng để tránh đăng ký lặp; kiểm tra các thiết bị trong bộ nhớ an toàn Messenger trước khi xử lý lại.", true)
 			return
+		}
+		if w.historyDirty.Load() {
+			saveCtx, cancel := context.WithTimeout(w.baseContext(), 15*time.Second)
+			if err := w.saveHistory(saveCtx); err == nil {
+				w.historyDirty.Store(false)
+			}
+			cancel()
 		}
 		w.startHistory()
 		return
 	}
-	emit(historyStep("Khôi phục lịch sử Messenger trên thiết bị này.", false))
+	w.emitHistoryStep("Khôi phục lịch sử Messenger trên thiết bị này.", false)
 }
 
 func (w *worker) submitHistory(c command) {
 	pin := []byte(c.Fields["pin"])
 	delete(c.Fields, "pin")
-	if !accountMatches(c.AccountID, w.userID) || w.client == nil || w.e2ee == nil || !w.e2ee.IsConnected() {
+	w.pinPromptOpen.Store(false)
+	client := w.getClient()
+	e2ee := w.getE2EE()
+	userID := w.getUserID()
+	if !accountMatches(c.AccountID, userID) || client == nil || e2ee == nil || !e2ee.IsConnected() {
 		clear(pin)
 		status("Phiên khôi phục không còn hợp lệ. Chọn Khôi phục lịch sử lại.")
 		return
 	}
 	if w.historyLocked.Load() {
 		clear(pin)
-		emit(historyStep("Messenger báo đã hết lượt thử PIN.", true))
+		w.emitHistoryStep("Messenger báo đã hết lượt thử PIN.", true)
 		return
 	}
 	if !validHistoryPIN(pin) {
 		clear(pin)
-		emit(historyStep("PIN phải gồm đúng 6 chữ số.", false))
+		w.emitHistoryStep("PIN phải gồm đúng 6 chữ số.", false)
 		return
 	}
 	if !w.historyBusy.CompareAndSwap(false, true) {
@@ -118,7 +187,7 @@ func (w *worker) submitHistory(c command) {
 	go func() {
 		defer w.finishHistory()
 		defer clear(pin)
-		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		ctx, cancel := context.WithTimeout(w.baseContext(), 90*time.Second)
 		defer cancel()
 		if err := w.restoreHistory(ctx, pin); err != nil {
 			message, notice := historyFailure(err)
@@ -135,24 +204,56 @@ func (w *worker) submitHistory(c command) {
 				message = "Messenger chưa xác nhận đăng ký bộ nhớ an toàn. Đã giữ trạng thái chờ và dừng thử lại tự động để tránh đăng ký lặp."
 				notice = true
 			}
-			emit(historyStep(message, notice))
+			w.emitHistoryStep(message, notice)
 			return
 		}
+		w.pinPromptOpen.Store(false)
 		emit(map[string]any{"event": "history_done", "text": "Đã mở bộ nhớ an toàn. Đang tải lịch sử Messenger…"})
 		w.fetchKnownHistory("")
 	}()
 }
 
 func (w *worker) saveHistory(ctx context.Context) error {
+	client := w.getClient()
+	if client == nil {
+		return errors.New("missing Messenger client")
+	}
 	id := fmt.Sprintf("history-%d", w.historySaveID.Add(1))
+	waiter := make(chan bool, 1)
+	w.historyAckMu.Lock()
+	if w.historyWaiters == nil {
+		w.historyWaiters = make(map[string]chan bool)
+	}
+	w.historyWaiters[id] = waiter
+	w.historyAckMu.Unlock()
+	defer func() {
+		w.historyAckMu.Lock()
+		delete(w.historyWaiters, id)
+		w.historyAckMu.Unlock()
+	}()
+
 	w.historyMu.Lock()
 	state := w.history
-	emit(map[string]any{"event": "session", "request_id": id, "session": session{Cookies: w.client.GetCookies(), Native: w.client.MessengerLite.GetNativeSession(), History: state}})
 	w.historyMu.Unlock()
-	timeout := time.NewTimer(10 * time.Second)
+
+	emit(map[string]any{
+		"event":      "session",
+		"request_id": id,
+		"session": session{
+			Cookies: client.GetCookies(),
+			Native:  client.MessengerLite.GetNativeSession(),
+			History: state,
+		},
+	})
+	timeout := time.NewTimer(15 * time.Second)
 	defer timeout.Stop()
 	for {
 		select {
+		case ok := <-waiter:
+			if !ok {
+				return errors.New("protected history save failed")
+			}
+			return nil
 		case ack := <-w.historyAck:
 			if ack.RequestID != id {
 				continue
@@ -169,17 +270,62 @@ func (w *worker) saveHistory(ctx context.Context) error {
 	}
 }
 
+func (w *worker) applyHistoryEpochs(ctx context.Context, accountID string, epochs *securehistory.EpochDerivationSet) (*securehistory.Device, error) {
+	w.historyMu.Lock()
+	previous := w.history
+	w.historyMu.Unlock()
+	if previous == nil || previous.Device == nil {
+		return nil, errors.New("missing history enrollment")
+	}
+	if epochs == nil || len(epochs.Edges) == 0 {
+		return previous.Device, nil
+	}
+	updated, err := previous.Device.WithEpochs(epochs)
+	if err != nil {
+		return nil, err
+	}
+	w.historyMu.Lock()
+	if w.history == nil || w.history.Device == nil || w.history.Device.ID != previous.Device.ID {
+		w.historyMu.Unlock()
+		return nil, errors.New("history enrollment changed while updating epochs")
+	}
+	w.history = &historyState{AccountID: accountID, Device: updated}
+	w.historyMu.Unlock()
+
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	err = w.saveHistory(saveCtx)
+	saveCancel()
+	if err != nil {
+		w.historyMu.Lock()
+		w.history = previous
+		w.historyMu.Unlock()
+		return nil, err
+	}
+	return updated, nil
+}
+
 func (w *worker) restoreHistory(ctx context.Context, pin []byte) error {
+	client := w.getClient()
+	e2ee := w.getE2EE()
+	userID := w.getUserID()
+	if client == nil || e2ee == nil || userID <= 0 {
+		return errors.New("Messenger client not ready")
+	}
+	userStr := strconv.FormatInt(userID, 10)
 	w.historyMu.Lock()
 	state := w.history
 	w.historyMu.Unlock()
 	if state != nil && state.Device != nil {
-		if state.AccountID != strconv.FormatInt(w.userID, 10) || state.Device.ID == "" {
+		if state.AccountID != userStr || state.Device.ID == "" {
 			return errors.New("unconfirmed history enrollment")
 		}
-		return w.saveHistory(ctx)
+		err := w.saveHistory(ctx)
+		if err == nil {
+			w.historyDirty.Store(false)
+		}
+		return err
 	}
-	history := w.client.GetSecureHistoryClient()
+	history := client.GetSecureHistoryClient()
 	backup, err := history.GetBackup(ctx)
 	if err != nil {
 		return err
@@ -189,7 +335,7 @@ func (w *worker) restoreHistory(ctx context.Context, pin []byte) error {
 		return err
 	}
 	defer clear(recovered.Code)
-	virtual, err := history.GetVirtualDevice(ctx, backup, w.userID, recovered.Code)
+	virtual, err := history.GetVirtualDevice(ctx, backup, userID, recovered.Code)
 	if err != nil {
 		return err
 	}
@@ -197,13 +343,13 @@ func (w *worker) restoreHistory(ctx context.Context, pin []byte) error {
 	if err != nil {
 		return err
 	}
-	enrollment, err := virtual.PrepareDevice(backup.ID, history.RegistrationID, w.e2ee.Store.IdentityKey, epochs)
+	enrollment, err := virtual.PrepareDevice(backup.ID, history.RegistrationID, e2ee.Store.IdentityKey, epochs)
 	if err != nil {
 		return err
 	}
 	// Persist the pending state before the one non-idempotent enrollment request.
 	w.historyMu.Lock()
-	w.history = &historyState{AccountID: strconv.FormatInt(w.userID, 10), Device: enrollment.Device}
+	w.history = &historyState{AccountID: userStr, Device: enrollment.Device}
 	w.historyMu.Unlock()
 	if err = w.saveHistory(ctx); err != nil {
 		w.historyMu.Lock()
@@ -218,24 +364,49 @@ func (w *worker) restoreHistory(ctx context.Context, pin []byte) error {
 			w.historyMu.Lock()
 			w.history = nil
 			w.historyMu.Unlock()
-			_ = w.saveHistory(ctx)
+			rollbackCtx, rollbackCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = w.saveHistory(rollbackCtx)
+			rollbackCancel()
 		}
 		return err
 	}
 	w.historyMu.Lock()
-	w.history = &historyState{AccountID: strconv.FormatInt(w.userID, 10), Device: device}
+	w.history = &historyState{AccountID: userStr, Device: device}
 	w.historyMu.Unlock()
-	return w.saveHistory(ctx)
+	w.historyDirty.Store(true)
+	// Use a detached context so an almost-expired 90s recovery deadline cannot leave
+	// a confirmed server enrollment stuck as pending on disk.
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer saveCancel()
+	if err = w.saveHistory(saveCtx); err != nil {
+		return err
+	}
+	w.historyDirty.Store(false)
+	return nil
+}
+
+func (w *worker) historyReady() bool {
+	userStr := strconv.FormatInt(w.getUserID(), 10)
+	w.historyMu.Lock()
+	ready := w.history != nil && w.history.AccountID == userStr && w.history.Device != nil && w.history.Device.ID != ""
+	w.historyMu.Unlock()
+	return ready
+}
+
+func (w *worker) startHistoryFor(threadID string) {
+	if threadID != "" {
+		w.historyPriorityID.Store(threadID)
+	}
+	w.startHistory()
 }
 
 func (w *worker) startHistory() {
-	if w.client == nil || w.e2ee == nil || !w.e2ee.IsConnected() {
+	client := w.getClient()
+	e2ee := w.getE2EE()
+	if client == nil || e2ee == nil || !e2ee.IsConnected() {
 		return
 	}
-	w.historyMu.Lock()
-	ready := w.history != nil && w.history.AccountID == strconv.FormatInt(w.userID, 10) && w.history.Device != nil && w.history.Device.ID != ""
-	w.historyMu.Unlock()
-	if !ready {
+	if !w.historyReady() {
 		return
 	}
 	w.scheduleHistory()
@@ -254,6 +425,9 @@ func (w *worker) scheduleHistory() {
 
 func (w *worker) finishHistory() {
 	w.historyBusy.Store(false)
+	if w.interactiveWaiting.Load() > 0 {
+		return
+	}
 	if w.historyPending.Load() {
 		w.scheduleHistory()
 	}
@@ -302,9 +476,21 @@ func readArchivePages(ctx context.Context, fetch func(context.Context, int64) (*
 	return nil
 }
 
-// Claim initial batches once per login. Scroll paging uses archiveTargets directly.
+// Claim initial batches once per login. Failed or timed-out attempts are released
+// so clicking the conversation or reconnecting can retry them cleanly.
 func (w *worker) initialHistoryTargets(threadID string) []archiveTarget {
 	targets := w.archiveTargets(threadID)
+	priority, _ := w.historyPriorityID.Load().(string)
+	if threadID == "" && priority != "" {
+		w.historyPriorityID.Store("")
+		for i, target := range targets {
+			if target.id == priority && i > 0 {
+				copy(targets[1:i+1], targets[0:i])
+				targets[0] = target
+				break
+			}
+		}
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.historyRequested == nil {
@@ -320,44 +506,75 @@ func (w *worker) initialHistoryTargets(threadID string) []archiveTarget {
 	return claimed
 }
 
+func (w *worker) releaseHistoryTargets(targets []archiveTarget) {
+	if len(targets) == 0 {
+		return
+	}
+	w.mu.Lock()
+	for _, t := range targets {
+		delete(w.historyRequested, t.id)
+	}
+	w.mu.Unlock()
+}
+
 func (w *worker) fetchKnownHistory(threadID string) {
 	targets := w.initialHistoryTargets(threadID)
 	if len(targets) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	client := w.getClient()
+	userID := w.getUserID()
+	if client == nil || userID <= 0 || !w.historyReady() {
+		w.releaseHistoryTargets(targets)
+		return
+	}
+	if w.historyDirty.Load() {
+		saveCtx, saveCancel := context.WithTimeout(w.baseContext(), 15*time.Second)
+		if err := w.saveHistory(saveCtx); err == nil {
+			w.historyDirty.Store(false)
+		}
+		saveCancel()
+	}
+	userStr := strconv.FormatInt(userID, 10)
+	ctx, cancel := context.WithTimeout(w.baseContext(), 5*time.Minute)
 	defer cancel()
-	failed, skipped := 0, 0
+	failed, skipped, completed := 0, 0, 0
 	for i, target := range targets {
+		if w.interactiveWaiting.Load() > 0 {
+			// Yield promptly to an interactive scroll request and resume remaining threads afterward.
+			w.releaseHistoryTargets(targets[i:])
+			w.historyPending.Store(true)
+			return
+		}
 		if ctx.Err() != nil {
+			w.releaseHistoryTargets(targets[i:])
 			failed += len(targets) - i
 			break
 		}
 		status(fmt.Sprintf("Messenger: đang tải lịch sử mã hóa %d/%d…", i+1, len(targets)))
-		history := w.client.GetSecureHistoryClient()
+		history := client.GetSecureHistoryClient()
 		err := readArchivePages(ctx, func(ctx context.Context, before int64) (*securehistory.MessageRange, error) {
+			if w.interactiveWaiting.Load() > 0 {
+				return nil, errInteractiveYield
+			}
 			w.historyMu.Lock()
-			device := w.history.Device
+			var device *securehistory.Device
+			if w.history != nil {
+				device = w.history.Device
+			}
 			w.historyMu.Unlock()
+			if device == nil {
+				return nil, errors.New("missing history device")
+			}
 			pageCtx, pageCancel := context.WithTimeout(ctx, 20*time.Second)
 			defer pageCancel()
 			return history.FetchMessages(pageCtx, device, target.id, true, before, 100)
 		}, func(page *securehistory.MessageRange) error {
-			w.historyMu.Lock()
-			device := w.history.Device
-			w.historyMu.Unlock()
-			updated, err := device.WithEpochs(page.Epochs)
+			updated, err := w.applyHistoryEpochs(ctx, userStr, page.Epochs)
 			if err != nil {
 				return err
 			}
-			w.historyMu.Lock()
-			w.history = &historyState{AccountID: strconv.FormatInt(w.userID, 10), Device: updated}
-			w.historyMu.Unlock()
-			if err = w.saveHistory(ctx); err != nil {
-				return err
-			}
-			messages := page.Decrypt(ctx, updated, target.id, w.userID, target.kind == table.ENCRYPTED_OVER_WA_GROUP)
-			// Missing/unsupported ciphertext remains visible as an incomplete result.
+			messages := page.Decrypt(ctx, updated, target.id, userID, target.kind == table.ENCRYPTED_OVER_WA_GROUP)
 			if len(messages) < len(page.Messages) {
 				skipped += len(page.Messages) - len(messages)
 			}
@@ -365,23 +582,43 @@ func (w *worker) fetchKnownHistory(threadID string) {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				decoded, err := decodeArchiveMessage(message, target.id, target.kind, w.userID)
+				decoded, reactions, err := decodeArchiveMessageWithReactions(message, target.id, target.kind, userID)
 				if err != nil {
 					skipped++
 					continue
 				}
 				if decoded != nil {
-					w.emitE2EEMessageContext(ctx, decoded, true)
+					msgCtx := withArchiveMediaPaths(ctx, message.Attachments)
+					w.emitE2EEMessageContext(msgCtx, decoded, true)
+					for _, rx := range reactions {
+						emit(map[string]any{
+							"event":      "reaction",
+							"thread_id":  target.id,
+							"message_id": decoded.Info.ID,
+							"sender_id":  rx.senderID,
+							"emoji":      rx.emoji,
+						})
+					}
 				}
 			}
 			return nil
 		})
+		if errors.Is(err, errInteractiveYield) {
+			w.releaseHistoryTargets(targets[i:])
+			w.historyPending.Store(true)
+			return
+		}
 		if err != nil {
+			w.releaseHistoryTargets([]archiveTarget{target})
 			failed++
+		} else {
+			completed++
 		}
 	}
-	status(fmt.Sprintf("Messenger: đã tải phần gần đây của %d/%d hội thoại; %d tin chưa giải mã/hỗ trợ. Cuộn lên để tự lấy tin cũ hơn.", len(targets)-failed, len(targets), skipped))
+	status(fmt.Sprintf("Messenger: đã tải phần gần đây của %d/%d hội thoại; %d tin chưa giải mã/hỗ trợ. Cuộn lên để tự lấy tin cũ hơn.", completed, len(targets), skipped))
 }
+
+var errInteractiveYield = errors.New("yielding background backfill to interactive scroll")
 
 func readOlderArchivePage(ctx context.Context, before int64, fetch func(context.Context, int64) (*securehistory.MessageRange, error), consume func(*securehistory.MessageRange) error) (int64, bool, error) {
 	return readDirectionalArchivePage(ctx, before, false, fetch, consume)
@@ -415,105 +652,200 @@ func readDirectionalArchivePage(ctx context.Context, before int64, newer bool, f
 	return next, more, nil
 }
 
+func parseOpenCutoverCursor(cursor string) (openThreadID int64, isSubsequent bool, ok bool) {
+	if !strings.HasPrefix(cursor, "open:") {
+		return 0, false, false
+	}
+	rest := strings.TrimPrefix(cursor, "open:")
+	if strings.HasSuffix(rest, ":fb") {
+		isSubsequent = true
+		rest = strings.TrimSuffix(rest, ":fb")
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false, false
+	}
+	return id, isSubsequent, true
+}
+
+func (w *worker) getCutoverOpenThread(threadID string) int64 {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	if id := w.cutoverOpen[threadID]; id > 0 {
+		return id
+	}
+	if src := w.metadata[threadID].sourceID; src != "" {
+		return w.cutoverOpen[src]
+	}
+	return 0
+}
+
 func (w *worker) startOlderHistory(c command) {
-	done := func(before int64, more bool, message string) {
+	done := func(before int64, more bool, cursor, message string) {
 		result := map[string]any{"event": "history_page", "thread_id": c.ThreadID, "request_id": c.RequestID, "before": before, "has_more": more, "error": message}
 		if c.Newer {
 			result["after"] = before
 		}
+		if cursor != "" {
+			result["cursor"] = cursor
+		}
 		emit(result)
 	}
-	if !accountMatches(c.AccountID, w.userID) || c.ThreadID == "" || c.RequestID == "" || len(c.RequestID) > 100 || c.Before <= 0 || c.Before > time.Now().Add(24*time.Hour).UnixMilli() {
-		done(0, false, "Yêu cầu lịch sử không hợp lệ.")
+	userID := w.getUserID()
+	if !accountMatches(c.AccountID, userID) || c.ThreadID == "" || c.RequestID == "" || len(c.RequestID) > 100 || c.Before <= 0 || c.Before > time.Now().Add(24*time.Hour).UnixMilli() {
+		done(0, false, "", "Yêu cầu lịch sử không hợp lệ.")
 		return
+	}
+	// Pre-cutover open thread continuation for an E2EE thread.
+	if !c.Newer {
+		if openID, subsequent, ok := parseOpenCutoverCursor(c.Cursor); ok {
+			refID := ""
+			if subsequent {
+				refID = c.ReferenceID
+			}
+			w.startPlainHistoryFor(c, openID, refID, fmt.Sprintf("open:%d:fb", openID))
+			return
+		}
 	}
 	w.mu.RLock()
 	kind, known := w.kinds[c.ThreadID]
 	w.mu.RUnlock()
+	if !known && c.ThreadType != 0 {
+		kind = table.ThreadType(c.ThreadType)
+		known = true
+	}
 	if known && !kind.IsWhatsApp() {
 		w.startPlainHistory(c)
 		return
 	}
-	if w.client == nil || w.e2ee == nil || !w.e2ee.IsConnected() {
-		done(0, false, "Chờ Messenger kết nối rồi thử lại.")
+	client := w.getClient()
+	e2ee := w.getE2EE()
+	if client == nil || e2ee == nil || !e2ee.IsConnected() {
+		done(0, false, "", "Chờ Messenger kết nối rồi thử lại.")
 		return
 	}
 	w.historyMu.Lock()
 	ready := w.history != nil && w.history.AccountID == c.AccountID && w.history.Device != nil && w.history.Device.ID != ""
 	w.historyMu.Unlock()
 	if !ready {
-		done(0, false, "Cần mở bộ nhớ an toàn Messenger bằng PIN để xem lịch sử mã hóa.")
+		done(0, false, "", "Cần mở bộ nhớ an toàn Messenger bằng PIN để xem lịch sử mã hóa.")
 		if !w.historyLocked.Load() && w.historyPrompted.CompareAndSwap(false, true) {
-			w.beginHistory()
+			go w.beginHistory()
 		}
 		return
 	}
 	targets := w.archiveTargets(c.ThreadID)
 	if len(targets) != 1 {
-		done(0, false, "Chưa có định danh mã hóa đã xác nhận cho hội thoại này.")
+		done(0, false, "", "Chưa có định danh mã hóa đã xác nhận cho hội thoại này.")
 		return
 	}
-	if !w.historyBusy.CompareAndSwap(false, true) {
-		done(0, false, "Messenger đang tải lịch sử khác. Chờ hoàn tất rồi thử lại.")
-		return
-	}
+
+	// Acquire E2EE history lock, allowing background backfill a brief window to yield.
 	go func() {
+		w.interactiveWaiting.Add(1)
+		acquired := w.historyBusy.CompareAndSwap(false, true)
+		if !acquired {
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) && w.baseContext().Err() == nil {
+				time.Sleep(50 * time.Millisecond)
+				if w.historyBusy.CompareAndSwap(false, true) {
+					acquired = true
+					break
+				}
+			}
+		}
+		remainingWaiters := w.interactiveWaiting.Add(-1)
+		if !acquired {
+			if remainingWaiters == 0 && w.historyPending.Load() && !w.historyBusy.Load() {
+				w.scheduleHistory()
+			}
+			done(0, false, "", "Messenger đang tải lịch sử khác. Chờ hoàn tất rồi thử lại.")
+			return
+		}
 		defer w.finishHistory()
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+
+		ctx, cancel := context.WithTimeout(w.baseContext(), 2*time.Minute)
 		defer cancel()
 		target := targets[0]
 		skipped := 0
 		next, more, err := readDirectionalArchivePage(ctx, c.Before, c.Newer, func(ctx context.Context, before int64) (*securehistory.MessageRange, error) {
 			w.historyMu.Lock()
-			device := w.history.Device
+			var device *securehistory.Device
+			if w.history != nil {
+				device = w.history.Device
+			}
 			w.historyMu.Unlock()
+			if device == nil {
+				return nil, errors.New("missing history device")
+			}
 			fetchCtx, fetchCancel := context.WithTimeout(ctx, 20*time.Second)
 			defer fetchCancel()
-			return w.client.GetSecureHistoryClient().FetchMessages(fetchCtx, device, target.id, !c.Newer, before, 100)
+			return client.GetSecureHistoryClient().FetchMessages(fetchCtx, device, target.id, !c.Newer, before, 100)
 		}, func(page *securehistory.MessageRange) error {
-			w.historyMu.Lock()
-			device := w.history.Device
-			w.historyMu.Unlock()
-			updated, err := device.WithEpochs(page.Epochs)
+			updated, err := w.applyHistoryEpochs(ctx, c.AccountID, page.Epochs)
 			if err != nil {
 				return err
 			}
-			w.historyMu.Lock()
-			w.history = &historyState{AccountID: c.AccountID, Device: updated}
-			w.historyMu.Unlock()
-			if err = w.saveHistory(ctx); err != nil {
-				return err
-			}
-			messages := page.Decrypt(ctx, updated, target.id, w.userID, target.kind == table.ENCRYPTED_OVER_WA_GROUP)
-			skipped = len(page.Messages) - len(messages)
+			messages := page.Decrypt(ctx, updated, target.id, userID, target.kind == table.ENCRYPTED_OVER_WA_GROUP)
+			skipped = max(len(page.Messages)-len(messages), 0)
 			for _, message := range messages {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				decoded, err := decodeArchiveMessage(message, target.id, target.kind, w.userID)
-				if err != nil || decoded == nil {
+				decoded, reactions, err := decodeArchiveMessageWithReactions(message, target.id, target.kind, userID)
+				if err != nil {
 					skipped++
 					continue
 				}
-				w.emitE2EEMessageTo(ctx, decoded, true, func(event map[string]any) {
+				if decoded == nil {
+					continue
+				}
+				msgCtx := withArchiveMediaPaths(ctx, message.Attachments)
+				w.emitE2EEMessageTo(msgCtx, decoded, true, func(event map[string]any) {
 					event["history_page"] = true
 					event["request_id"] = c.RequestID
 					emit(event)
 				})
+				for _, rx := range reactions {
+					emit(map[string]any{
+						"event":      "reaction",
+						"thread_id":  target.id,
+						"message_id": decoded.Info.ID,
+						"sender_id":  rx.senderID,
+						"emoji":      rx.emoji,
+					})
+				}
 			}
 			return ctx.Err()
 		})
 		if err != nil {
-			done(0, false, "Chưa tải được trang lịch sử. Kiểm tra kết nối rồi thử lại; phần đang xem được giữ nguyên.")
+			done(0, false, "", "Chưa tải được trang lịch sử. Kiểm tra kết nối rồi thử lại; phần đang xem được giữ nguyên.")
 			return
 		}
-		done(next, more, "")
-		status(fmt.Sprintf("Messenger: đã tải trang lịch sử cũ; %d tin chưa giải mã/hỗ trợ trên trang này.", skipped))
+		outCursor := ""
+		if !c.Newer && !more {
+			if openID := w.getCutoverOpenThread(c.ThreadID); openID > 0 {
+				more = true
+				outCursor = fmt.Sprintf("open:%d", openID)
+				if next <= 0 {
+					next = c.Before
+				}
+			}
+		}
+		done(next, more, outCursor, "")
+		label := "lịch sử cũ"
+		if c.Newer {
+			label = "lịch sử mới hơn"
+		}
+		status(fmt.Sprintf("Messenger: đã tải trang %s; %d tin chưa giải mã/hỗ trợ trên trang này.", label, skipped))
 	}()
 }
 
 type plainHistoryPage struct {
 	command          command
+	sourceThreadID   string
+	targetThreadID   string
+	outCursor        string
 	done             chan struct{}
 	minimum, maximum int64
 	count            int
@@ -521,22 +853,57 @@ type plainHistoryPage struct {
 	hasMore          bool
 	rangeSeen        bool
 	rangeMin         int64
+	rangeMax         int64
 	messages         []map[string]any
 }
 
 func newPlainHistoryPage(c command) *plainHistoryPage {
-	return &plainHistoryPage{command: c, done: make(chan struct{}, 1), rangeSeen: c.ReferenceID != "", rangeMin: c.Before, hasMore: true}
+	return &plainHistoryPage{
+		command:        c,
+		sourceThreadID: c.ThreadID,
+		targetThreadID: c.ThreadID,
+		done:           make(chan struct{}, 1),
+		rangeSeen:      c.ReferenceID != "",
+		rangeMin:       c.Before,
+		rangeMax:       c.Before,
+		hasMore:        true,
+	}
+}
+
+func (p *plainHistoryPage) sourceID() string {
+	if p.sourceThreadID != "" {
+		return p.sourceThreadID
+	}
+	return p.command.ThreadID
+}
+
+func (p *plainHistoryPage) targetID() string {
+	if p.targetThreadID != "" {
+		return p.targetThreadID
+	}
+	return p.command.ThreadID
+}
+
+func plainMessageLess(a, b map[string]any) bool {
+	tsA, _ := a["timestamp"].(int64)
+	tsB, _ := b["timestamp"].(int64)
+	if tsA != tsB {
+		return tsA < tsB
+	}
+	idA, _ := a["id"].(string)
+	idB, _ := b["id"].(string)
+	return idA < idB
 }
 
 func (w *worker) tagPlainHistory(event map[string]any) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	p := w.plainHistory
-	if p == nil || event["thread_id"] != p.command.ThreadID {
+	if p == nil || event["thread_id"] != p.sourceID() {
 		return false
 	}
 	ts, _ := event["timestamp"].(int64)
-	if (!p.command.Newer && ts > p.command.Before) || (p.command.Newer && ts <= p.command.Before) {
+	if (!p.command.Newer && ts > p.command.Before) || (p.command.Newer && ts < p.command.Before) {
 		return false
 	}
 	if p.seen == nil {
@@ -550,6 +917,7 @@ func (w *worker) tagPlainHistory(event map[string]any) bool {
 		p.count++
 		p.seen[id] = true
 	}
+	event["thread_id"] = p.targetID()
 	event["history_page"] = true
 	event["request_id"] = p.command.RequestID
 	for i, existing := range p.messages {
@@ -558,8 +926,13 @@ func (w *worker) tagPlainHistory(event map[string]any) bool {
 			return true
 		}
 	}
-	p.messages = append(p.messages, event)
-	sort.Slice(p.messages, func(i, j int) bool { return p.messages[i]["timestamp"].(int64) < p.messages[j]["timestamp"].(int64) })
+	// Ordered insertion avoids O(N^2 log N) re-sorting on large batches and breaks timestamp ties deterministically.
+	idx := sort.Search(len(p.messages), func(i int) bool {
+		return !plainMessageLess(p.messages[i], event)
+	})
+	p.messages = append(p.messages, nil)
+	copy(p.messages[idx+1:], p.messages[idx:])
+	p.messages[idx] = event
 	if len(p.messages) > 100 {
 		if p.command.Newer {
 			p.messages[100] = nil
@@ -582,18 +955,25 @@ func (w *worker) completePlainHistory(t *table.LSTable) {
 	if p == nil {
 		return
 	}
+	sourceID := p.sourceID()
 	for _, r := range t.LSInsertNewMessageRange {
-		if strconv.FormatInt(r.ThreadKey, 10) != p.command.ThreadID {
+		if strconv.FormatInt(r.ThreadKey, 10) != sourceID {
 			continue
 		}
 		if (!p.command.Newer && r.MinTimestampMs > p.command.Before) || (p.command.Newer && r.MaxTimestampMs < p.command.Before) {
 			continue
 		}
-		if p.count == 0 && p.command.ReferenceID != "" && (r.MinTimestampMs != p.command.Before || r.MinMessageId != p.command.ReferenceID) {
-			continue
+		if p.count == 0 && p.command.ReferenceID != "" {
+			if !p.command.Newer && (r.MinTimestampMs != p.command.Before || r.MinMessageId != p.command.ReferenceID) {
+				continue
+			}
+			if p.command.Newer && (r.MaxTimestampMs != p.command.Before || r.MaxMessageId != p.command.ReferenceID) {
+				continue
+			}
 		}
 		p.rangeSeen = true
 		p.rangeMin = r.MinTimestampMs
+		p.rangeMax = r.MaxTimestampMs
 		p.hasMore = r.HasMoreBefore
 		if p.command.Newer {
 			p.hasMore = r.HasMoreAfter
@@ -610,7 +990,11 @@ func (w *worker) completePlainHistory(t *table.LSTable) {
 		}
 	}
 	for _, r := range t.LSUpdateExistingMessageRange {
-		if strconv.FormatInt(r.ThreadKey, 10) != p.command.ThreadID || !p.rangeSeen || r.TimestampMS != p.rangeMin {
+		targetTS := p.rangeMin
+		if p.command.Newer {
+			targetTS = p.rangeMax
+		}
+		if strconv.FormatInt(r.ThreadKey, 10) != sourceID || !p.rangeSeen || r.TimestampMS != targetTS {
 			continue
 		}
 		endsBefore := r.UnknownBool2 && !r.UnknownBool3
@@ -626,44 +1010,87 @@ func (w *worker) completePlainHistory(t *table.LSTable) {
 }
 
 func (w *worker) startPlainHistory(c command) {
-	done := func(before, after int64, more bool, message string) {
-		emit(map[string]any{"event": "history_page", "thread_id": c.ThreadID, "request_id": c.RequestID, "before": before, "after": after, "has_more": more, "error": message})
-	}
 	id, err := strconv.ParseInt(c.ThreadID, 10, 64)
-	if err != nil || id <= 0 || w.client == nil || !w.client.IsConnected() {
-		done(0, 0, false, "Messenger chưa kết nối hội thoại này.")
+	if err != nil || id <= 0 {
+		emit(map[string]any{"event": "history_page", "thread_id": c.ThreadID, "request_id": c.RequestID, "before": int64(0), "after": int64(0), "has_more": false, "error": "Messenger chưa kết nối hội thoại này."})
 		return
 	}
-	if !w.historyBusy.CompareAndSwap(false, true) {
-		done(0, 0, false, "Messenger đang tải lịch sử. Chờ một chút để tải tiếp.")
+	w.startPlainHistoryFor(c, id, c.ReferenceID, "")
+}
+
+func (w *worker) startPlainHistoryFor(c command, sourceThreadID int64, refID, outCursor string) {
+	done := func(before, after int64, more bool, cursor, message string) {
+		ev := map[string]any{"event": "history_page", "thread_id": c.ThreadID, "request_id": c.RequestID, "before": before, "after": after, "has_more": more, "error": message}
+		if cursor != "" && more {
+			ev["cursor"] = cursor
+		}
+		emit(ev)
+	}
+	client := w.getClient()
+	if sourceThreadID <= 0 || client == nil || !client.IsConnected() {
+		done(0, 0, false, "", "Messenger chưa kết nối hội thoại này.")
 		return
 	}
-	p := newPlainHistoryPage(c)
+	if !w.plainHistoryBusy.CompareAndSwap(false, true) {
+		done(0, 0, false, "", "Messenger đang tải lịch sử. Chờ một chút để tải tiếp.")
+		return
+	}
+	reqCmd := c
+	reqCmd.ReferenceID = refID
+	p := newPlainHistoryPage(reqCmd)
+	p.sourceThreadID = strconv.FormatInt(sourceThreadID, 10)
+	p.targetThreadID = c.ThreadID
+	p.outCursor = outCursor
 	w.mu.Lock()
 	w.plainHistory = p
 	w.mu.Unlock()
 	go func() {
-		defer w.finishHistory()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer w.plainHistoryBusy.Store(false)
+		ctx, cancel := context.WithTimeout(w.baseContext(), 30*time.Second)
 		defer cancel()
 		direction := int64(0)
 		if c.Newer {
 			direction = 1
 		}
-		var task socket.Task = &socket.FetchMessagesTask{ThreadKey: id, Direction: direction, ReferenceTimestampMs: c.Before, ReferenceMessageId: c.ReferenceID, SyncGroup: 1, Cursor: w.client.GetCursor(1)}
-		if c.ReferenceID == "" {
-			task = &socket.CreateThreadTask{ThreadFBID: id, SyncGroup: 1, MetadataOnly: 0, PreviewOnly: 0}
+		var task socket.Task = &socket.FetchMessagesTask{
+			ThreadKey:            sourceThreadID,
+			Direction:            direction,
+			ReferenceTimestampMs: c.Before,
+			ReferenceMessageId:   refID,
+			SyncGroup:            1,
+			Cursor:               w.getCursor(1),
 		}
-		tbl, err := w.client.ExecuteTasks(ctx, task)
+		if refID == "" {
+			task = &socket.CreateThreadTask{ThreadFBID: sourceThreadID, SyncGroup: 1, MetadataOnly: 0, PreviewOnly: 0}
+		}
+		tbl, err := client.ExecuteTasks(ctx, task)
 		if err == nil && tbl != nil {
-			w.handleTableHistory(tbl, true)
-			w.client.PostHandlePublishResponse(tbl)
+			w.syncTable(ctx, tbl, true, true, true)
 		}
 		if err == nil {
-			select {
-			case <-p.done:
-			case <-ctx.Done():
-				err = ctx.Err()
+			// When opening an empty thread via CreateThreadTask (no ReferenceID), Meta may
+			// return thread metadata with no LSInsertNewMessageRange; avoid hanging 30s.
+			if refID == "" {
+				grace := time.NewTimer(3 * time.Second)
+				select {
+				case <-p.done:
+					grace.Stop()
+				case <-grace.C:
+					w.mu.Lock()
+					if !p.rangeSeen && p.count == 0 {
+						p.hasMore = false
+					}
+					w.mu.Unlock()
+				case <-ctx.Done():
+					grace.Stop()
+					err = ctx.Err()
+				}
+			} else {
+				select {
+				case <-p.done:
+				case <-ctx.Done():
+					err = ctx.Err()
+				}
 			}
 		}
 		w.mu.Lock()
@@ -671,61 +1098,85 @@ func (w *worker) startPlainHistory(c command) {
 		minimum, maximum, more, messages := p.minimum, p.maximum, p.hasMore, p.messages
 		w.mu.Unlock()
 		if err != nil {
-			done(0, 0, false, "Chưa tải được trang lịch sử Messenger tiếp theo. Đang giữ nguyên các tin hiển thị.")
+			done(0, 0, false, "", "Chưa tải được trang lịch sử Messenger tiếp theo. Đang giữ nguyên các tin hiển thị.")
 			return
 		}
 		if minimum == 0 {
 			minimum = c.Before
 		}
-		if more && ((!c.Newer && minimum >= c.Before) || (c.Newer && maximum <= c.Before)) {
-			done(0, 0, false, "Messenger chưa trả về con trỏ lịch sử tiếp theo.")
+		if maximum == 0 {
+			maximum = c.Before
+		}
+		if more && (len(messages) == 0 || (!c.Newer && minimum > c.Before) || (c.Newer && maximum < c.Before)) {
+			done(0, 0, false, "", "Messenger chưa trả về con trỏ lịch sử tiếp theo.")
 			return
 		}
 		for _, message := range messages {
 			emit(message)
 		}
-		done(minimum, maximum, more, "")
+		done(minimum, maximum, more, p.outCursor, "")
 	}()
 }
 
+type archiveReaction struct {
+	senderID string
+	emoji    string
+	ts       int64
+}
+
 func decodeArchiveMessage(archived *securehistory.DecryptedMessage, threadID string, kind table.ThreadType, self int64) (*events.FBMessage, error) {
+	decoded, _, err := decodeArchiveMessageWithReactions(archived, threadID, kind, self)
+	return decoded, err
+}
+
+func decodeArchiveMessageWithReactions(archived *securehistory.DecryptedMessage, threadID string, kind table.ThreadType, self int64) (*events.FBMessage, []archiveReaction, error) {
 	if archived == nil || archived.Message == nil || archived.Message.Message == nil {
-		return nil, errors.New("missing archive message")
+		return nil, nil, errors.New("missing archive message")
 	}
 	backup := archived.Message.Message
 	payload, ok := backup.GetPayload().(*waArmadilloBackupMessage.BackupMessage_EncryptedTransportMessage)
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 	metadata := backup.GetMetadata()
 	if metadata.GetMessageID() == "" || metadata.GetSenderID() == "" || archived.Message.TimestampMS < 0 {
-		return nil, errors.New("missing archive metadata")
+		return nil, nil, errors.New("missing archive metadata")
 	}
 	if id, err := strconv.ParseInt(metadata.GetSenderID(), 10, 64); err != nil || id <= 0 {
-		return nil, errors.New("invalid archive sender")
+		return nil, nil, errors.New("invalid archive sender")
 	}
 	var application waMsgApplication.MessageApplication
 	if err := proto.Unmarshal(payload.EncryptedTransportMessage, &application); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	decoded, err := whatsmeow.DecodeFBApplication(&application)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	server := waTypes.MessengerServer
 	if kind == table.ENCRYPTED_OVER_WA_GROUP {
 		server = waTypes.GroupServer
 	}
-	decoded.Info = waTypes.MessageInfo{MessageSource: waTypes.MessageSource{Chat: waTypes.NewJID(threadID, server), Sender: waTypes.NewJID(metadata.GetSenderID(), waTypes.MessengerServer), IsFromMe: metadata.GetSenderID() == strconv.FormatInt(self, 10), IsGroup: server == waTypes.GroupServer}, ID: metadata.GetMessageID(), Timestamp: time.UnixMilli(archived.Message.TimestampMS)}
-	// Apply the most recent valid text edit so restored messages do not show stale text.
+	decoded.Info = waTypes.MessageInfo{
+		MessageSource: waTypes.MessageSource{
+			Chat:     waTypes.NewJID(threadID, server),
+			Sender:   waTypes.NewJID(metadata.GetSenderID(), waTypes.MessengerServer),
+			IsFromMe: metadata.GetSenderID() == strconv.FormatInt(self, 10),
+			IsGroup:  server == waTypes.GroupServer,
+		},
+		ID:        metadata.GetMessageID(),
+		Timestamp: time.UnixMilli(archived.Message.TimestampMS),
+	}
+	// Apply the most recent valid text edit and collect final per-actor reactions.
 	var latest *waConsumerApplication.ConsumerApplication_EditMessage
 	var latestTS int64
+	reactionsByActor := make(map[string]archiveReaction)
 	for _, supplemental := range archived.Supplementals {
 		if supplemental == nil || supplemental.Message == nil {
 			continue
 		}
 		nested := &securehistory.DecryptedMessage{Message: supplemental}
-		child, err := decodeArchiveMessage(nested, threadID, kind, self)
+		child, _, err := decodeArchiveMessageWithReactions(nested, threadID, kind, self)
 		if err != nil || child == nil {
 			continue
 		}
@@ -733,14 +1184,142 @@ func decodeArchiveMessage(archived *securehistory.DecryptedMessage, threadID str
 		if !ok {
 			continue
 		}
-		edit := consumer.GetPayload().GetContent().GetEditMessage()
-		if edit != nil && edit.GetMessage() != nil && edit.GetKey().GetID() == decoded.Info.ID && child.Info.Sender == decoded.Info.Sender && child.Info.Timestamp.UnixMilli() > latestTS {
+		childTS := child.Info.Timestamp.UnixMilli()
+		if metaTS := supplemental.Message.GetMetadata().GetTimestampMS(); metaTS > 0 {
+			childTS = metaTS
+		}
+		content := consumer.GetPayload().GetContent()
+		if edit := content.GetEditMessage(); edit != nil && edit.GetMessage() != nil && edit.GetKey().GetID() == decoded.Info.ID && child.Info.Sender == decoded.Info.Sender && (latest == nil || childTS > latestTS) {
 			latest = edit
-			latestTS = child.Info.Timestamp.UnixMilli()
+			latestTS = childTS
+		} else if react := content.GetReactionMessage(); react != nil {
+			target := react.GetKey().GetID()
+			if target != "" && target != decoded.Info.ID {
+				continue
+			}
+			actor := child.Info.Sender.User
+			prev, exists := reactionsByActor[actor]
+			if !exists || childTS > prev.ts || (childTS == prev.ts && react.GetText() == "") {
+				reactionsByActor[actor] = archiveReaction{senderID: actor, emoji: react.GetText(), ts: childTS}
+			}
 		}
 	}
 	if latest != nil {
 		decoded.Message = makeTextMessage(latest.GetMessage().GetText())
 	}
-	return &decoded, nil
+	var reactions []archiveReaction
+	for _, rx := range reactionsByActor {
+		if rx.emoji != "" {
+			reactions = append(reactions, rx)
+		}
+	}
+	sort.Slice(reactions, func(i, j int) bool { return reactions[i].senderID < reactions[j].senderID })
+	return &decoded, reactions, nil
+}
+
+func marshalSentFBMessage(message armadillo.RealMessageApplicationSub, metadata *waMsgApplication.MessageApplication_Metadata) ([]byte, error) {
+	var subproto waMsgApplication.MessageApplication_SubProtocolPayload
+	subproto.FutureProof = waCommon.FutureProofBehavior_PLACEHOLDER.Enum()
+	switch typedMsg := message.(type) {
+	case *waConsumerApplication.ConsumerApplication:
+		payload, err := proto.Marshal(typedMsg)
+		if err != nil {
+			return nil, err
+		}
+		subproto.SubProtocol = &waMsgApplication.MessageApplication_SubProtocolPayload_ConsumerMessage{
+			ConsumerMessage: &waCommon.SubProtocol{Payload: payload, Version: proto.Int32(whatsmeow.FBConsumerMessageVersion)},
+		}
+	case *waArmadilloApplication.Armadillo:
+		payload, err := proto.Marshal(typedMsg)
+		if err != nil {
+			return nil, err
+		}
+		subproto.SubProtocol = &waMsgApplication.MessageApplication_SubProtocolPayload_Armadillo{
+			Armadillo: &waCommon.SubProtocol{Payload: payload, Version: proto.Int32(whatsmeow.FBArmadilloMessageVersion)},
+		}
+	default:
+		return nil, fmt.Errorf("unsupported message type %T", message)
+	}
+	return proto.Marshal(&waMsgApplication.MessageApplication{
+		Payload: &waMsgApplication.MessageApplication_Payload{
+			Content: &waMsgApplication.MessageApplication_Payload_SubProtocol{SubProtocol: &subproto},
+		},
+		Metadata: metadata,
+	})
+}
+
+func (w *worker) getHistoryBackupID(ctx context.Context, historyClient *securehistory.Client) (string, error) {
+	w.historyUploadMu.Lock()
+	defer w.historyUploadMu.Unlock()
+	w.historyMu.Lock()
+	if w.history != nil && w.history.Device != nil && w.history.Device.BackupID != "" {
+		backupID := w.history.Device.BackupID
+		w.historyMu.Unlock()
+		return backupID, nil
+	}
+	w.historyMu.Unlock()
+	if w.historyBackupID != "" || (!w.historyBackupCheckedAt.IsZero() && time.Since(w.historyBackupCheckedAt) < time.Hour) {
+		return w.historyBackupID, nil
+	}
+	backup, err := historyClient.GetBackup(ctx)
+	if errors.Is(err, securehistory.ErrNoPINBackup) {
+		w.historyBackupCheckedAt = time.Now()
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	w.historyBackupID = backup.ID
+	w.historyBackupCheckedAt = time.Now()
+	return backup.ID, nil
+}
+
+func (w *worker) uploadSentE2EEToHistory(chat waTypes.JID, messageID string, message armadillo.RealMessageApplicationSub, metadata *waMsgApplication.MessageApplication_Metadata) {
+	if chat.Server != waTypes.MessengerServer || metadata == nil || len(metadata.GetFrankingKey()) == 0 {
+		return
+	}
+	client := w.getClient()
+	e2ee := w.getE2EE()
+	userID := w.getUserID()
+	if client == nil || e2ee == nil || e2ee.Store == nil || e2ee.Store.IdentityKey == nil || userID <= 0 {
+		return
+	}
+	historyClient := client.GetSecureHistoryClient()
+	if historyClient.AppID == "" {
+		return
+	}
+	identity := e2ee.Store.IdentityKey
+	go func() {
+		ctx, cancel := context.WithTimeout(w.baseContext(), 60*time.Second)
+		defer cancel()
+		backupID, err := w.getHistoryBackupID(ctx, historyClient)
+		if err != nil || backupID == "" {
+			return
+		}
+		otherUserID, err := strconv.ParseInt(chat.User, 10, 64)
+		if err != nil || otherUserID <= 0 {
+			return
+		}
+		otid, err := strconv.ParseInt(messageID, 10, 64)
+		if err != nil {
+			return
+		}
+		transportBytes, err := marshalSentFBMessage(message, metadata)
+		if err != nil {
+			return
+		}
+		franking := hmac.New(sha256.New, metadata.GetFrankingKey())
+		franking.Write(transportBytes)
+		_ = historyClient.UploadSentMessage(ctx, &securehistory.MinosSentMessage{
+			BackupID:       backupID,
+			SenderID:       userID,
+			OtherUserID:    otherUserID,
+			MessageID:      messageID,
+			TimestampMS:    otid >> 22,
+			TransportBytes: transportBytes,
+			FrankingTag:    franking.Sum(nil),
+			IdentityPriv:   identity.Priv,
+			IdentityPub:    identity.Pub,
+		})
+	}()
 }

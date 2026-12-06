@@ -2,30 +2,61 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"strconv"
 	"strings"
 	"time"
 
+	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
+	metaTypes "go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 	"go.mau.fi/whatsmeow/proto/waMediaTransport"
 	waTypes "go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"google.golang.org/protobuf/proto"
 )
 
-type contactMetadata struct{ name, avatarURL string }
+type contactMetadata struct {
+	name, avatarURL string
+	online          bool
+	lastActiveTS    int64
+}
 type threadMetadata struct {
 	avatarURL        string
 	snippet          string
 	timestamp        int64
+	lastReadTS       int64
+	snippetSenderID  int64
 	peerID, sourceID string
 	route            bool
+	ongoingCallState int64
+}
+
+func normalizeTimestampMs(ts int64) int64 {
+	if ts <= 0 {
+		return 0
+	}
+	// 10-digit Unix seconds (2001–2286) -> 13-digit ms; preserves small synthetic test timestamps.
+	if ts >= 1_000_000_000 && ts < 10_000_000_000 {
+		return ts * 1000
+	}
+	// 16-digit Unix microseconds -> 13-digit ms.
+	if ts >= 1_000_000_000_000_000 {
+		return ts / 1000
+	}
+	return ts
 }
 
 func firstNonempty(values ...string) string {
@@ -48,33 +79,42 @@ func isThumbsUpSticker(stickerID int64) bool {
 	return stickerID == 369239263222822 || stickerID == 369239343222814 || stickerID == 369239383222810
 }
 
-// Caller holds w.mu. Partial contact rows must not erase an already known name/photo.
-func (w *worker) updateContact(id int64, name, avatar string) bool {
+// Caller holds w.mu. Returns an event to emit after releasing w.mu so locks are never held across stdout writes.
+func (w *worker) updateContact(id int64, name, avatar string) (bool, map[string]any) {
 	if id <= 0 {
-		return false
+		return false, nil
+	}
+	if w.contacts == nil {
+		w.contacts = make(map[string]contactMetadata)
 	}
 	key := strconv.FormatInt(id, 10)
 	old := w.contacts[key]
 	next := contactMetadata{
-		name:      firstNonempty(name, old.name, builtinContactName(key)),
-		avatarURL: firstNonempty(avatar, old.avatarURL),
+		name:         firstNonempty(name, old.name, builtinContactName(key)),
+		avatarURL:    firstNonempty(avatar, old.avatarURL),
+		online:       old.online,
+		lastActiveTS: old.lastActiveTS,
 	}
 	if next == old {
-		return false
+		return false, nil
 	}
 	w.contacts[key] = next
-	emit(map[string]any{
+	return true, map[string]any{
 		"event":      "contact",
 		"id":         key,
 		"user_id":    key,
 		"name":       next.name,
 		"avatar_url": next.avatarURL,
-	})
-	return true
+	}
 }
 
 // Caller holds w.mu.
 func (w *worker) addGroupParticipant(threadID int64, contactID int64) {
+	w.addGroupParticipantWithRole(threadID, contactID, "")
+}
+
+// Caller holds w.mu.
+func (w *worker) addGroupParticipantWithRole(threadID int64, contactID int64, role string) {
 	if threadID <= 0 || contactID <= 0 {
 		return
 	}
@@ -83,6 +123,15 @@ func (w *worker) addGroupParticipant(threadID int64, contactID int64) {
 	}
 	tKey := strconv.FormatInt(threadID, 10)
 	cKey := strconv.FormatInt(contactID, 10)
+	if role != "" {
+		if w.participantRoles == nil {
+			w.participantRoles = make(map[string]map[string]string)
+		}
+		if w.participantRoles[tKey] == nil {
+			w.participantRoles[tKey] = make(map[string]string)
+		}
+		w.participantRoles[tKey][cKey] = role
+	}
 	for _, existing := range w.participants[tKey] {
 		if existing == cKey {
 			return
@@ -91,15 +140,125 @@ func (w *worker) addGroupParticipant(threadID int64, contactID int64) {
 	w.participants[tKey] = append(w.participants[tKey], cKey)
 }
 
+// Caller holds w.mu.
+func (w *worker) removeGroupParticipant(threadID int64, contactID int64) {
+	if threadID <= 0 || contactID <= 0 || w.participants == nil {
+		return
+	}
+	tKey := strconv.FormatInt(threadID, 10)
+	cKey := strconv.FormatInt(contactID, 10)
+	members := w.participants[tKey]
+	for i, existing := range members {
+		if existing == cKey {
+			w.participants[tKey] = append(members[:i], members[i+1:]...)
+			break
+		}
+	}
+	if w.participantRoles != nil && w.participantRoles[tKey] != nil {
+		delete(w.participantRoles[tKey], cKey)
+	}
+}
+
+// Caller holds w.mu.
+func (w *worker) threadMembers(id string, kind table.ThreadType) []map[string]any {
+	if kind.IsOneToOne() {
+		return nil
+	}
+	keys := []string{id}
+	if src := w.metadata[id].sourceID; src != "" && src != id {
+		keys = append(keys, src)
+	}
+	seen := make(map[string]bool)
+	var out []map[string]any
+	for _, k := range keys {
+		roles := w.participantRoles[k]
+		for _, pid := range w.participants[k] {
+			if pid == "" || seen[pid] {
+				continue
+			}
+			seen[pid] = true
+			contact := w.contacts[pid]
+			name := firstNonempty(contact.name, builtinContactName(pid), pid)
+			role := ""
+			if roles != nil {
+				role = roles[pid]
+			}
+			if role == "" && w.participantRoles != nil {
+				for _, rk := range keys {
+					if r := w.participantRoles[rk][pid]; r != "" {
+						role = r
+						break
+					}
+				}
+			}
+			out = append(out, map[string]any{
+				"id":         pid,
+				"name":       name,
+				"avatar_url": contact.avatarURL,
+				"role":       role,
+			})
+			if len(out) >= 300 {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// Caller holds w.mu.
+func (w *worker) threadUnreadAndReadTS(id string, kind table.ThreadType, activityTS int64) (int64, int) {
+	ownMeta := w.metadata[id]
+	lastRead := ownMeta.lastReadTS
+	snippetSender := ownMeta.snippetSenderID
+	if kind.IsWhatsApp() && ownMeta.sourceID != "" {
+		srcMeta := w.metadata[ownMeta.sourceID]
+		lastRead = max(lastRead, srcMeta.lastReadTS)
+		if snippetSender == 0 {
+			snippetSender = srcMeta.snippetSenderID
+		}
+	}
+	if lastRead <= 0 || activityTS <= 0 || lastRead >= activityTS {
+		return lastRead, 0
+	}
+	if snippetSender > 0 && snippetSender == w.userID {
+		return lastRead, 0
+	}
+	return lastRead, 1
+}
+
+// Caller holds w.mu.
+func (w *worker) rememberMsgOrigin(msgID, threadID, senderID string, ts int64, own bool) {
+	if msgID == "" || threadID == "" {
+		return
+	}
+	if w.msgMeta == nil {
+		w.msgMeta = make(map[string]msgOrigin)
+	}
+	if _, exists := w.msgMeta[msgID]; !exists {
+		if len(w.msgMetaOrder) >= 4000 {
+			evict := w.msgMetaOrder[0]
+			w.msgMetaOrder = w.msgMetaOrder[1:]
+			delete(w.msgMeta, evict)
+		}
+		w.msgMetaOrder = append(w.msgMetaOrder, msgID)
+	}
+	w.msgMeta[msgID] = msgOrigin{threadID: threadID, senderID: senderID, timestamp: ts, own: own}
+}
+
 // Caller holds w.mu. Contact identity applies to one-to-one threads; unnamed groups use participant names.
-func (w *worker) threadDisplay(id string, kind table.ThreadType) (string, string, int64) {
+func (w *worker) threadDisplay(id string, kind table.ThreadType) (string, string, string, int64) {
 	ownMeta := w.metadata[id]
 	source := id
 	if kind.IsWhatsApp() && ownMeta.sourceID != "" && w.kinds[ownMeta.sourceID] == kind {
 		source = ownMeta.sourceID
 	}
 	meta := w.metadata[source]
-	title, avatar := w.titles[source], firstNonempty(meta.avatarURL, ownMeta.avatarURL)
+	title := w.titles[source]
+	if title == "" {
+		title = w.titles[id]
+	}
+	avatar := firstNonempty(meta.avatarURL, ownMeta.avatarURL)
+	snippet := firstNonempty(ownMeta.snippet, meta.snippet)
 	if kind.IsOneToOne() {
 		peer := firstNonempty(meta.peerID, id)
 		contact := w.contacts[peer]
@@ -127,10 +286,14 @@ func (w *worker) threadDisplay(id string, kind table.ThreadType) (string, string
 			title = strings.Join(names, ", ")
 		}
 	}
-	return title, avatar, max(meta.timestamp, ownMeta.timestamp)
+	return title, avatar, snippet, normalizeTimestampMs(max(meta.timestamp, ownMeta.timestamp))
 }
 
 func (w *worker) handleTable(t *table.LSTable) { w.handleTableHistory(t, false) }
+
+func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
+	w.handleTableInternal(t, historical, true)
+}
 
 func classifyAttachmentKind(attType table.AttachmentType, mimeType, filename, url, previewURL string) string {
 	switch attType {
@@ -189,11 +352,27 @@ func fallbackLabelForKind(kind, name string) string {
 	}
 }
 
-func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
+// Caller holds w.mu. Never downgrade an encrypted thread's ThreadType to a plain type
+// (e.g. when a pre-cutover open 1:1 thread shares the same numeric FBID as the E2EE JID).
+func (w *worker) setThreadKind(id string, incoming table.ThreadType) (table.ThreadType, bool) {
+	if existing, ok := w.kinds[id]; ok && existing.IsWhatsApp() && !incoming.IsWhatsApp() {
+		return existing, true
+	}
+	w.kinds[id] = incoming
+	return incoming, false
+}
+
+func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHistory bool) {
 	if t == nil {
 		return
 	}
 	w.mu.Lock()
+	if w.kinds == nil {
+		w.kinds = make(map[string]table.ThreadType)
+	}
+	if w.titles == nil {
+		w.titles = make(map[string]string)
+	}
 	if w.contacts == nil {
 		w.contacts = make(map[string]contactMetadata)
 	}
@@ -203,16 +382,68 @@ func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
 	if w.participants == nil {
 		w.participants = make(map[string][]string)
 	}
+	if w.pendingMappings == nil {
+		w.pendingMappings = make(map[string]string)
+	}
+	if w.cutoverOpen == nil {
+		w.cutoverOpen = make(map[string]int64)
+	}
+	if w.reactionV2Literals == nil {
+		w.reactionV2Literals = make(map[int64]string)
+	}
+
+	var pendingEvents []map[string]any
+	type lsCallStart struct {
+		rawID string
+		ts    int64
+	}
+	var startedCalls []lsCallStart
+	var endedCallRawIDs []string
 	changedContacts := make(map[string]bool)
 	var missingContacts []int64
 	var missingThreads []int64
+	newE2EERoute := false
+	cutoverSourceID, cutoverTargetID := "", ""
+	if w.plainHistory != nil && w.plainHistory.outCursor != "" {
+		cutoverSourceID = w.plainHistory.sourceID()
+		cutoverTargetID = w.plainHistory.targetID()
+	}
+
+	applyContact := func(id int64, name, avatar string) {
+		if changed, ev := w.updateContact(id, name, avatar); changed {
+			changedContacts[strconv.FormatInt(id, 10)] = true
+			if ev != nil {
+				pendingEvents = append(pendingEvents, ev)
+			}
+		}
+	}
 
 	for _, contact := range t.LSDeleteThenInsertContact {
 		name := firstNonempty(contact.Name, contact.FirstName, contact.SecondaryName, contact.Username)
 		avatar := firstNonempty(contact.GetAvatarURL(), contact.ProfilePictureLargeFallbackUrl, contact.ProfilePictureFallbackUrl)
-		if w.updateContact(contact.Id, name, avatar) {
-			changedContacts[strconv.FormatInt(contact.Id, 10)] = true
+		applyContact(contact.Id, name, avatar)
+	}
+	nowMs := time.Now().UnixMilli()
+	for _, pres := range t.LSDeleteThenInsertContactPresence {
+		if pres.ContactId <= 0 {
+			continue
 		}
+		cid := strconv.FormatInt(pres.ContactId, 10)
+		expMs := normalizeTimestampMs(pres.ExpirationTimestampMs)
+		online := pres.Status > 0 && (expMs == 0 || expMs > nowMs)
+		lastActive := normalizeTimestampMs(pres.LastActiveTimestampMs)
+		cm := w.contacts[cid]
+		cm.online = online
+		if lastActive > cm.lastActiveTS {
+			cm.lastActiveTS = lastActive
+		}
+		w.contacts[cid] = cm
+		pendingEvents = append(pendingEvents, map[string]any{
+			"event":          "presence",
+			"thread_id":      cid,
+			"online":         online,
+			"last_active_ts": cm.lastActiveTS,
+		})
 	}
 	for _, contact := range t.LSVerifyContactRowExists {
 		if contact.ContactIdType == table.ContactIDTypeSMSLocalID {
@@ -220,117 +451,262 @@ func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
 		}
 		name := firstNonempty(contact.Name, contact.FirstName, contact.SecondaryName)
 		avatar := firstNonempty(contact.ProfilePictureUrl, contact.ProfilePictureFallbackUrl)
-		if w.updateContact(contact.ContactId, name, avatar) {
-			changedContacts[strconv.FormatInt(contact.ContactId, 10)] = true
-		}
+		applyContact(contact.ContactId, name, avatar)
 		key := strconv.FormatInt(contact.ContactId, 10)
 		if contact.ContactId > 0 && (w.contacts[key].name == "" || w.contacts[key].avatarURL == "") {
 			missingContacts = append(missingContacts, contact.ContactId)
 		}
 	}
+	dirty := make(map[string]bool)
 	for _, contact := range t.LSVerifyContactParticipantExist {
-		if w.updateContact(contact.ContactID, contact.Name, "") {
-			changedContacts[strconv.FormatInt(contact.ContactID, 10)] = true
+		applyContact(contact.ContactID, contact.Name, "")
+		if contact.ThreadKey > 0 {
+			tKey := strconv.FormatInt(contact.ThreadKey, 10)
+			if tKey != cutoverSourceID {
+				w.addGroupParticipant(contact.ThreadKey, contact.ContactID)
+				dirty[tKey] = true
+			}
 		}
 	}
 	for _, reactor := range t.LSDeleteThenInsertReactionsV2Detail {
 		name := firstNonempty(reactor.FullName, reactor.SecondaryName)
 		avatar := firstNonempty(reactor.ProfilePictureURL, reactor.ProfilePictureFallbackURL)
-		if w.updateContact(reactor.ReactorID, name, avatar) {
-			changedContacts[strconv.FormatInt(reactor.ReactorID, 10)] = true
-		}
+		applyContact(reactor.ReactorID, name, avatar)
 	}
-	dirty := make(map[string]bool)
 	for _, part := range t.LSAddParticipantIdToGroupThread {
-		w.addGroupParticipant(part.ThreadKey, part.ContactId)
-		if w.updateContact(part.ContactId, part.Nickname, "") {
-			changedContacts[strconv.FormatInt(part.ContactId, 10)] = true
-		}
+		applyContact(part.ContactId, part.Nickname, "")
 		cKey := strconv.FormatInt(part.ContactId, 10)
 		if part.ContactId > 0 && (w.contacts[cKey].name == "" || w.contacts[cKey].avatarURL == "") {
 			missingContacts = append(missingContacts, part.ContactId)
 		}
-		dirty[strconv.FormatInt(part.ThreadKey, 10)] = true
+		tKey := strconv.FormatInt(part.ThreadKey, 10)
+		if tKey != cutoverSourceID {
+			role := ""
+			if part.IsSuperAdmin || part.IsAdmin {
+				role = "admin"
+			} else if part.IsModerator {
+				role = "moderator"
+			}
+			w.addGroupParticipantWithRole(part.ThreadKey, part.ContactId, role)
+			dirty[tKey] = true
+		}
+	}
+	for _, rem := range t.LSRemoveParticipantFromThread {
+		tKey := strconv.FormatInt(rem.ThreadKey, 10)
+		if tKey != cutoverSourceID {
+			w.removeGroupParticipant(rem.ThreadKey, rem.ParticipantId)
+			dirty[tKey] = true
+		}
 	}
 	for _, mem := range t.LSInsertCommunityMember {
-		if w.updateContact(mem.ContactID, mem.Nickname, "") {
-			changedContacts[strconv.FormatInt(mem.ContactID, 10)] = true
+		name := firstNonempty(mem.Name, mem.FirstName, mem.Nickname)
+		avatar := firstNonempty(mem.ProfilePictureURL, mem.ProfilePictureURLFallback)
+		applyContact(mem.ContactID, name, avatar)
+		if mem.CommunityID > 0 {
+			tKey := strconv.FormatInt(mem.CommunityID, 10)
+			if tKey != cutoverSourceID {
+				w.addGroupParticipant(mem.CommunityID, mem.ContactID)
+				dirty[tKey] = true
+			}
 		}
 	}
 	for _, mem := range t.LSUpdateOrInsertCommunityMember {
-		if w.updateContact(mem.ContactID, mem.Nickname, "") {
-			changedContacts[strconv.FormatInt(mem.ContactID, 10)] = true
+		name := firstNonempty(mem.Name, mem.FirstName, mem.Nickname)
+		avatar := firstNonempty(mem.ProfilePictureURL, mem.ProfilePictureURLFallback)
+		applyContact(mem.ContactID, name, avatar)
+		if mem.CommunityID > 0 {
+			tKey := strconv.FormatInt(mem.CommunityID, 10)
+			if tKey != cutoverSourceID {
+				w.addGroupParticipant(mem.CommunityID, mem.ContactID)
+				dirty[tKey] = true
+			}
+		}
+	}
+	for _, link := range t.LSCreateOpenToE2EEThreadLink {
+		if link.ShowOpenMessageHistory && link.OpenThreadID > 0 && link.ArmadilloThreadID > 0 {
+			armID := strconv.FormatInt(link.ArmadilloThreadID, 10)
+			w.cutoverOpen[armID] = link.OpenThreadID
+			if peer := w.metadata[armID].peerID; peer != "" {
+				w.cutoverOpen[peer] = link.OpenThreadID
+			}
 		}
 	}
 	for _, thread := range t.LSVerifyThreadExists {
 		id := strconv.FormatInt(thread.ThreadKey, 10)
-		w.kinds[id] = thread.ThreadType
+		if cutoverSourceID != "" && id == cutoverSourceID {
+			continue
+		}
+		kind, downgraded := w.setThreadKind(id, thread.ThreadType)
+		if downgraded {
+			continue
+		}
 		dirty[id] = true
-		if !thread.ThreadType.IsWhatsApp() && w.titles[id] == "" {
+		if kind.IsWhatsApp() {
+			if w.flushPendingMapping(id, dirty) {
+				newE2EERoute = true
+			}
+		} else if w.titles[id] == "" {
 			missingThreads = append(missingThreads, thread.ThreadKey)
-			if thread.ThreadType.IsOneToOne() && w.contacts[id].name == "" {
+			if kind.IsOneToOne() && w.contacts[id].name == "" {
 				missingContacts = append(missingContacts, thread.ThreadKey)
 			}
 		}
 	}
 	for _, thread := range t.LSDeleteThenInsertThread {
 		id := strconv.FormatInt(thread.ThreadKey, 10)
-		w.kinds[id] = thread.ThreadType
+		if cutoverSourceID != "" && id == cutoverSourceID {
+			continue
+		}
+		kind, downgraded := w.setThreadKind(id, thread.ThreadType)
+		if downgraded {
+			w.titles[id] = firstNonempty(w.titles[id], thread.ThreadName)
+			meta := w.metadata[id]
+			meta.avatarURL = firstNonempty(meta.avatarURL, thread.ThreadPictureUrl, thread.ThreadPictureUrlFallback)
+			w.metadata[id] = meta
+			continue
+		}
 		w.titles[id] = firstNonempty(thread.ThreadName, w.titles[id])
 		meta := w.metadata[id]
+		prevOngoing := meta.ongoingCallState
+		actTS := normalizeTimestampMs(thread.LastActivityTimestampMs)
+		readTS := normalizeTimestampMs(thread.LastReadWatermarkTimestampMs)
 		meta.avatarURL = firstNonempty(thread.ThreadPictureUrl, thread.ThreadPictureUrlFallback, meta.avatarURL)
 		meta.snippet = firstNonempty(thread.Snippet, meta.snippet)
-		meta.timestamp = max(meta.timestamp, thread.LastActivityTimestampMs)
+		meta.timestamp = max(meta.timestamp, actTS)
+		meta.lastReadTS = max(meta.lastReadTS, readTS)
+		if thread.SnippetSenderContactId > 0 {
+			meta.snippetSenderID = thread.SnippetSenderContactId
+		}
+		meta.ongoingCallState = thread.OngoingCallState
 		w.metadata[id] = meta
+		if !historical {
+			if thread.OngoingCallState > 0 && prevOngoing == 0 {
+				startedCalls = append(startedCalls, lsCallStart{rawID: id, ts: actTS})
+			} else if thread.OngoingCallState == 0 && prevOngoing > 0 {
+				endedCallRawIDs = append(endedCallRawIDs, id)
+			}
+		}
 		dirty[id] = true
-		if !thread.ThreadType.IsWhatsApp() {
+		if kind.IsWhatsApp() {
+			if w.flushPendingMapping(id, dirty) {
+				newE2EERoute = true
+			}
+		} else {
 			missingThreads = append(missingThreads, thread.ThreadKey)
-			if thread.ThreadType.IsOneToOne() && w.contacts[id].name == "" {
+			if kind.IsOneToOne() && w.contacts[id].name == "" {
 				missingContacts = append(missingContacts, thread.ThreadKey)
 			}
 		}
 	}
 	for _, thread := range t.LSUpdateOrInsertThread {
 		id := strconv.FormatInt(thread.ThreadKey, 10)
-		w.kinds[id] = thread.ThreadType
+		if cutoverSourceID != "" && id == cutoverSourceID {
+			continue
+		}
+		kind, downgraded := w.setThreadKind(id, thread.ThreadType)
+		if downgraded {
+			w.titles[id] = firstNonempty(w.titles[id], thread.ThreadName)
+			meta := w.metadata[id]
+			meta.avatarURL = firstNonempty(meta.avatarURL, thread.ThreadPictureUrl, thread.ThreadPictureUrlFallback)
+			w.metadata[id] = meta
+			continue
+		}
 		w.titles[id] = firstNonempty(thread.ThreadName, w.titles[id])
 		meta := w.metadata[id]
+		prevOngoing := meta.ongoingCallState
+		actTS := normalizeTimestampMs(thread.LastActivityTimestampMs)
+		readTS := normalizeTimestampMs(thread.LastReadWatermarkTimestampMs)
 		meta.avatarURL = firstNonempty(thread.ThreadPictureUrl, thread.ThreadPictureUrlFallback, meta.avatarURL)
 		meta.snippet = firstNonempty(thread.Snippet, meta.snippet)
-		meta.timestamp = max(meta.timestamp, thread.LastActivityTimestampMs)
+		meta.timestamp = max(meta.timestamp, actTS)
+		meta.lastReadTS = max(meta.lastReadTS, readTS)
+		if thread.SnippetSenderContactId > 0 {
+			meta.snippetSenderID = thread.SnippetSenderContactId
+		}
+		meta.ongoingCallState = thread.OngoingCallState
 		w.metadata[id] = meta
+		if !historical {
+			if thread.OngoingCallState > 0 && prevOngoing == 0 {
+				startedCalls = append(startedCalls, lsCallStart{rawID: id, ts: max(normalizeTimestampMs(thread.OngoingCallTimestampMS), actTS)})
+			} else if thread.OngoingCallState == 0 && prevOngoing > 0 {
+				endedCallRawIDs = append(endedCallRawIDs, id)
+			}
+		}
 		dirty[id] = true
-		if !thread.ThreadType.IsWhatsApp() {
+		if kind.IsWhatsApp() {
+			if w.flushPendingMapping(id, dirty) {
+				newE2EERoute = true
+			}
+		} else {
 			missingThreads = append(missingThreads, thread.ThreadKey)
-			if thread.ThreadType.IsOneToOne() && w.contacts[id].name == "" {
+			if kind.IsOneToOne() && w.contacts[id].name == "" {
 				missingContacts = append(missingContacts, thread.ThreadKey)
 			}
 		}
 	}
+	for _, rtc := range t.LSDeleteRtcRoomOnThread {
+		id := strconv.FormatInt(rtc.ThreadKey, 10)
+		meta := w.metadata[id]
+		meta.ongoingCallState = 0
+		w.metadata[id] = meta
+		endedCallRawIDs = append(endedCallRawIDs, id)
+	}
+	for _, r := range t.LSMarkThreadRead {
+		id := strconv.FormatInt(r.ThreadKey, 10)
+		if id == "" || (cutoverSourceID != "" && id == cutoverSourceID) {
+			continue
+		}
+		meta := w.metadata[id]
+		meta.lastReadTS = max(meta.lastReadTS, normalizeTimestampMs(r.LastReadWatermarkTimestampMs))
+		w.metadata[id] = meta
+		dirty[id] = true
+	}
+	for _, r := range t.LSMarkThreadReadV2 {
+		id := strconv.FormatInt(r.ThreadKey, 10)
+		if id == "" || (cutoverSourceID != "" && id == cutoverSourceID) {
+			continue
+		}
+		meta := w.metadata[id]
+		meta.lastReadTS = max(meta.lastReadTS, normalizeTimestampMs(r.LastReadWatermarkTimestampMs))
+		w.metadata[id] = meta
+		dirty[id] = true
+	}
 	for _, thread := range t.LSSyncUpdateThreadName {
 		id := strconv.FormatInt(thread.ThreadKey, 10)
+		if cutoverSourceID != "" && id == cutoverSourceID {
+			continue
+		}
 		w.titles[id] = firstNonempty(thread.ThreadName, w.titles[id])
 		dirty[id] = true
 	}
 	for _, thread := range t.LSSetThreadImageURL {
 		id := strconv.FormatInt(thread.ThreadKey, 10)
+		if cutoverSourceID != "" && id == cutoverSourceID {
+			continue
+		}
 		meta := w.metadata[id]
 		meta.avatarURL = firstNonempty(thread.ImageURL, thread.ImageFallbackURL, meta.avatarURL)
 		w.metadata[id] = meta
 		dirty[id] = true
 	}
-	for _, mapping := range t.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID {
-		w.mapThreadMetadata(mapping.ThreadKey, mapping.ThreadJID, dirty)
-	}
+	// Process LSVerifyHybridThreadExists before authority mappings so ThreadType is known first.
 	for _, mapping := range t.LSVerifyHybridThreadExists {
-		if mapping.ThreadType.IsWhatsApp() {
-			w.kinds[strconv.FormatInt(mapping.ThreadKey, 10)] = mapping.ThreadType
-		}
-		w.mapThreadMetadata(mapping.ThreadKey, mapping.ThreadJID, dirty)
 		id := strconv.FormatInt(mapping.ThreadKey, 10)
+		if mapping.ThreadType.IsWhatsApp() {
+			w.kinds[id] = mapping.ThreadType
+		}
+		if w.mapThreadMetadata(mapping.ThreadKey, mapping.ThreadJID, dirty) {
+			newE2EERoute = true
+		}
 		meta := w.metadata[id]
-		meta.timestamp = max(meta.timestamp, mapping.LastActivityTimestampMS)
+		meta.timestamp = max(meta.timestamp, normalizeTimestampMs(mapping.LastActivityTimestampMS))
+		meta.lastReadTS = max(meta.lastReadTS, normalizeTimestampMs(mapping.LastReadWatermarkTimestampMS))
 		w.metadata[id] = meta
+	}
+	for _, mapping := range t.LSUpdateThreadAuthorityAndMappingWithOTIDFromJID {
+		if w.mapThreadMetadata(mapping.ThreadKey, mapping.ThreadJID, dirty) {
+			newE2EERoute = true
+		}
 	}
 	for id, kind := range w.kinds {
 		if kind.IsOneToOne() && (changedContacts[id] || changedContacts[w.metadata[id].peerID]) {
@@ -357,6 +733,9 @@ func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
 		public[id] = true
 	}
 	for id := range public {
+		if cutoverSourceID != "" && id == cutoverSourceID {
+			continue
+		}
 		kind := w.kinds[id]
 		if kind.IsOneToOne() {
 			peer := firstNonempty(w.metadata[id].peerID, id)
@@ -364,30 +743,118 @@ func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
 				missingContacts = append(missingContacts, cid)
 			}
 		}
-		title, avatar, timestamp := w.threadDisplay(id, kind)
-		if !kind.IsOneToOne() && avatar == "" {
+		title, avatar, snippet, timestamp := w.threadDisplay(id, kind)
+		if !kind.IsOneToOne() && !kind.IsWhatsApp() && avatar == "" {
 			source := firstNonempty(w.metadata[id].sourceID, id)
 			if tid, err := strconv.ParseInt(source, 10, 64); err == nil && tid > 0 {
 				missingThreads = append(missingThreads, tid)
 			}
 		}
+		lastReadTS, unreadCount := w.threadUnreadAndReadTS(id, kind, timestamp)
 		ev := map[string]any{
-			"event":       "thread",
-			"thread_id":   id,
-			"thread_type": kind,
-			"title":       title,
-			"avatar_url":  avatar,
-			"timestamp":   timestamp,
+			"event":        "thread",
+			"thread_id":    id,
+			"thread_type":  kind,
+			"title":        title,
+			"avatar_url":   avatar,
+			"timestamp":    timestamp,
+			"unread_count": unreadCount,
 		}
-		if snippet := w.metadata[id].snippet; snippet != "" {
+		if lastReadTS > 0 {
+			ev["last_read_ts"] = lastReadTS
+		}
+		if snippet != "" {
 			ev["snippet"] = snippet
 		}
-		emit(ev)
+		if kind.IsOneToOne() {
+			peer := firstNonempty(w.metadata[id].peerID, id)
+			cMeta := w.contacts[peer]
+			if cMeta.online || cMeta.lastActiveTS > 0 {
+				ev["online"] = cMeta.online
+				ev["last_active_ts"] = cMeta.lastActiveTS
+			}
+		} else if members := w.threadMembers(id, kind); len(members) > 0 {
+			ev["members"] = members
+			ev["member_count"] = len(members)
+		}
+		pendingEvents = append(pendingEvents, ev)
+	}
+	resolvePublicID := func(rawID string) (string, bool) {
+		pub := rawID
+		if w.kinds[pub].IsWhatsApp() {
+			if peer := w.metadata[pub].peerID; peer != "" && !w.metadata[pub].route {
+				pub = peer
+			}
+			if !w.metadata[pub].route {
+				return "", false
+			}
+		}
+		return pub, pub != ""
+	}
+	for _, ind := range t.LSUpdateTypingIndicator {
+		if ind.ThreadKey <= 0 || ind.SenderId <= 0 || ind.SenderId == w.userID {
+			continue
+		}
+		pub, ok := resolvePublicID(strconv.FormatInt(ind.ThreadKey, 10))
+		if !ok {
+			continue
+		}
+		senderKey := strconv.FormatInt(ind.SenderId, 10)
+		senderName := firstNonempty(w.contacts[senderKey].name, builtinContactName(senderKey), senderKey)
+		pendingEvents = append(pendingEvents, map[string]any{
+			"event":     "typing",
+			"thread_id": pub,
+			"sender":    senderName,
+			"sender_id": senderKey,
+			"active":    ind.IsTyping,
+		})
+	}
+	type resolvedCallStart struct {
+		threadID string
+		callID   string
+		ts       int64
+	}
+	var resolvedStarts []resolvedCallStart
+	for _, sc := range startedCalls {
+		pub, ok := resolvePublicID(sc.rawID)
+		if !ok || (cutoverSourceID != "" && pub == cutoverSourceID) {
+			continue
+		}
+		if w.ongoingCalls == nil {
+			w.ongoingCalls = make(map[string]string)
+		}
+		if w.ongoingCalls[pub] != "" {
+			continue
+		}
+		ts := sc.ts
+		if ts <= 0 {
+			ts = time.Now().UnixMilli()
+		}
+		cid := fmt.Sprintf("ls-call-%s-%d", pub, ts)
+		w.ongoingCalls[pub] = cid
+		resolvedStarts = append(resolvedStarts, resolvedCallStart{threadID: pub, callID: cid, ts: ts})
+	}
+	var resolvedEnds []string
+	for _, rawID := range endedCallRawIDs {
+		if pub, ok := resolvePublicID(rawID); ok {
+			resolvedEnds = append(resolvedEnds, pub)
+		}
 	}
 	w.mu.Unlock()
 
+	for _, ev := range pendingEvents {
+		emit(ev)
+	}
+	for _, sc := range resolvedStarts {
+		w.recordAndEmitIncomingCall(sc.threadID, sc.callID, "", waTypes.JID{}, "audio", "", sc.ts, false)
+	}
+	for _, pubID := range resolvedEnds {
+		w.emitCallEnded("", pubID)
+	}
+
 	attachmentsByMsg := make(map[string][]map[string]any)
 	fallbackByMsg := make(map[string]string)
+	callByMsg := make(map[string]*callInfo)
 	addAtt := func(msgID, kind, url, previewURL, name string) {
 		if msgID == "" {
 			return
@@ -406,24 +873,57 @@ func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
 	}
 
 	for _, att := range t.LSInsertStickerAttachment {
-		url := firstNonempty(att.ImageUrl, att.PreviewUrl, att.PlayableUrl)
-		addAtt(att.MessageId, "sticker", url, firstNonempty(att.PreviewUrl, url), att.AccessibilitySummaryText)
+		url := firstNonempty(att.ImageUrl, att.ImageUrlFallback, att.PreviewUrl, att.PreviewUrlFallback, att.PlayableUrl, att.PlayableUrlFallback)
+		preview := firstNonempty(att.PreviewUrl, att.PreviewUrlFallback, url)
+		addAtt(att.MessageId, "sticker", url, preview, att.AccessibilitySummaryText)
 	}
+	seenBlobFBIDs := make(map[string]bool, len(t.LSInsertBlobAttachment))
 	for _, att := range t.LSInsertBlobAttachment {
-		url := firstNonempty(att.PlayableUrl, att.PreviewUrlLarge, att.PreviewUrl)
-		preview := firstNonempty(att.PreviewUrlLarge, att.PreviewUrl, att.PlayableUrl)
-		kind := classifyAttachmentKind(att.AttachmentType, firstNonempty(att.PlayableUrlMimeType, att.PreviewUrlMimeType), att.Filename, url, preview)
+		// Meta frequently duplicates LSInsertBlobAttachment rows with identical AttachmentFbid on initial sync.
+		if att.AttachmentFbid != "" {
+			if seenBlobFBIDs[att.AttachmentFbid] {
+				continue
+			}
+			seenBlobFBIDs[att.AttachmentFbid] = true
+		}
+		url := firstNonempty(att.PlayableUrl, att.PlayableUrlFallback, att.PreviewUrlLarge, att.PreviewUrl, att.PreviewUrlFallback)
+		preview := firstNonempty(att.PreviewUrlLarge, att.PreviewUrl, att.PreviewUrlFallback, att.PlayableUrl, att.PlayableUrlFallback)
+		mime := firstNonempty(att.PlayableUrlMimeType, att.AttachmentMimeType, att.PreviewUrlMimeType)
+		kind := classifyAttachmentKind(att.AttachmentType, mime, att.Filename, url, preview)
 		addAtt(att.MessageId, kind, url, preview, att.Filename)
 	}
 	for _, att := range t.LSInsertAttachment {
-		url := firstNonempty(att.PlayableUrl, att.ImageUrl, att.PreviewUrl)
-		preview := firstNonempty(att.ImageUrl, att.PreviewUrl, att.PlayableUrl)
-		kind := classifyAttachmentKind(att.AttachmentType, firstNonempty(att.PlayableUrlMimeType, att.PreviewUrlMimeType), att.Filename, url, preview)
+		url := firstNonempty(att.PlayableUrl, att.PlayableUrlFallback, att.ImageUrl, att.ImageUrlFallback, att.PreviewUrl, att.PreviewUrlFallback)
+		preview := firstNonempty(att.ImageUrl, att.ImageUrlFallback, att.PreviewUrl, att.PreviewUrlFallback, att.PlayableUrl, att.PlayableUrlFallback)
+		mime := firstNonempty(att.PlayableUrlMimeType, att.AttachmentMimeType, att.PreviewUrlMimeType)
+		kind := classifyAttachmentKind(att.AttachmentType, mime, att.Filename, url, preview)
 		addAtt(att.MessageId, kind, url, preview, firstNonempty(att.Filename, att.TitleText))
 	}
 	for _, att := range t.LSInsertXmaAttachment {
-		img := firstNonempty(att.PreviewUrlLarge, att.ImageUrl, att.PreviewUrl)
-		target := firstNonempty(att.ActionUrl, att.PlayableUrl, img)
+		if info, summary, joinURL := parsePlainCallXMA(att); info != nil {
+			if att.MessageId != "" {
+				callByMsg[att.MessageId] = info
+				fallbackByMsg[att.MessageId] = summary
+			}
+			if joinURL != "" {
+				if att.ThreadKey > 0 {
+					tKey := strconv.FormatInt(att.ThreadKey, 10)
+					w.mu.Lock()
+					if w.kinds[tKey].IsWhatsApp() && w.metadata[tKey].peerID != "" && !w.metadata[tKey].route {
+						tKey = w.metadata[tKey].peerID
+					}
+					if w.ongoingCallURLs == nil {
+						w.ongoingCallURLs = make(map[string]string)
+					}
+					w.ongoingCallURLs[tKey] = joinURL
+					w.mu.Unlock()
+				}
+				addAtt(att.MessageId, "link", joinURL, "", summary)
+			}
+			continue
+		}
+		img := firstNonempty(att.PreviewUrlLarge, att.ImageUrl, att.ImageUrlFallback, att.PreviewUrl, att.PreviewUrlFallback)
+		target := firstNonempty(att.ActionUrl, att.PlayableUrl, att.PlayableUrlFallback, img)
 		label := firstNonempty(att.TitleText, att.SubtitleText, att.BodyText)
 		kind := "link"
 		if img != "" && att.ActionUrl == "" && att.PlayableUrl == "" {
@@ -440,39 +940,101 @@ func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
 		if m.SenderId > 0 {
 			missingContacts = append(missingContacts, m.SenderId)
 		}
-		w.emitPlain(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, historical || ranges[m.ThreadKey], attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId])
+		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, historical || ranges[m.ThreadKey], m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId])
 	}
 	for _, m := range t.LSUpsertMessage {
 		if m.SenderId > 0 {
 			missingContacts = append(missingContacts, m.SenderId)
 		}
-		w.emitPlain(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, true, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId])
+		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, true, m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId])
 	}
 	for _, m := range t.LSDeleteThenInsertMessage {
 		if m.SenderId > 0 {
 			missingContacts = append(missingContacts, m.SenderId)
 		}
-		w.emitPlain(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, true, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId])
+		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, true, m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId])
+	}
+	for _, edit := range t.LSEditMessage {
+		if edit.MessageID == "" || edit.Text == "" {
+			continue
+		}
+		w.mu.RLock()
+		origin, ok := w.msgMeta[edit.MessageID]
+		w.mu.RUnlock()
+		if !ok {
+			continue
+		}
+		tid, err1 := strconv.ParseInt(origin.threadID, 10, 64)
+		sid, err2 := strconv.ParseInt(origin.senderID, 10, 64)
+		if err1 == nil && err2 == nil {
+			w.emitPlainFull(tid, edit.MessageID, sid, edit.Text, 0, origin.timestamp, true, false, false, nil, "", nil)
+		}
+	}
+	for _, del := range t.LSDeleteMessage {
+		if del.MessageId == "" {
+			continue
+		}
+		w.mu.RLock()
+		origin, ok := w.msgMeta[del.MessageId]
+		w.mu.RUnlock()
+		if !ok {
+			continue
+		}
+		sid, err := strconv.ParseInt(origin.senderID, 10, 64)
+		if err == nil {
+			w.emitPlainFull(del.ThreadKey, del.MessageId, sid, "", 0, origin.timestamp, true, true, false, nil, "", nil)
+		}
+	}
+	reactionThreadID := func(raw int64) string {
+		tid := strconv.FormatInt(raw, 10)
+		if cutoverSourceID != "" && tid == cutoverSourceID && cutoverTargetID != "" {
+			return cutoverTargetID
+		}
+		return tid
 	}
 	for _, r := range t.LSUpsertReaction {
 		if r.MessageId != "" {
 			emit(map[string]any{
 				"event":      "reaction",
-				"thread_id":  strconv.FormatInt(r.ThreadKey, 10),
+				"thread_id":  reactionThreadID(r.ThreadKey),
 				"message_id": r.MessageId,
 				"sender_id":  strconv.FormatInt(r.ActorId, 10),
 				"emoji":      r.Reaction,
 			})
 		}
 	}
+	selfID := w.getUserID()
 	for _, r := range t.LSUpdateOrInsertReactionV2 {
-		if r.MessageID != "" {
+		if r.ReactionFBID != 0 && r.ReactionLiteral != "" {
+			w.mu.Lock()
+			w.reactionV2Literals[r.ReactionFBID] = r.ReactionLiteral
+			w.mu.Unlock()
+		}
+		// ReactionV2 is an aggregate counter; only emit a per-user reaction for viewer (never ReactionFBID as sender_id).
+		if r.MessageID != "" && r.ViewerIsReactor && selfID > 0 {
 			emit(map[string]any{
 				"event":      "reaction",
-				"thread_id":  strconv.FormatInt(r.ThreadKey, 10),
+				"thread_id":  reactionThreadID(r.ThreadKey),
 				"message_id": r.MessageID,
-				"sender_id":  strconv.FormatInt(r.ReactionFBID, 10),
+				"sender_id":  strconv.FormatInt(selfID, 10),
 				"emoji":      r.ReactionLiteral,
+			})
+		}
+	}
+	for _, d := range t.LSDeleteThenInsertReactionsV2Detail {
+		if d.MessageID == "" || d.ReactorID <= 0 {
+			continue
+		}
+		w.mu.RLock()
+		emoji := w.reactionV2Literals[d.ReactionFBID]
+		w.mu.RUnlock()
+		if emoji != "" {
+			emit(map[string]any{
+				"event":      "reaction",
+				"thread_id":  reactionThreadID(d.ThreadID),
+				"message_id": d.MessageID,
+				"sender_id":  strconv.FormatInt(d.ReactorID, 10),
+				"emoji":      emoji,
 			})
 		}
 	}
@@ -480,18 +1042,88 @@ func (w *worker) handleTableHistory(t *table.LSTable, historical bool) {
 		if r.MessageId != "" {
 			emit(map[string]any{
 				"event":      "reaction",
-				"thread_id":  strconv.FormatInt(r.ThreadKey, 10),
+				"thread_id":  reactionThreadID(r.ThreadKey),
 				"message_id": r.MessageId,
 				"sender_id":  strconv.FormatInt(r.ActorId, 10),
 				"emoji":      "",
 			})
 		}
 	}
-
-	if w.client != nil {
-		w.scheduleMetadataAndHistorySync(missingContacts, missingThreads)
+	for _, r := range t.LSDeleteReactionV2 {
+		if r.MessageID != "" && selfID > 0 {
+			emit(map[string]any{
+				"event":      "reaction",
+				"thread_id":  reactionThreadID(r.ThreadKey),
+				"message_id": r.MessageID,
+				"sender_id":  strconv.FormatInt(selfID, 10),
+				"emoji":      "",
+			})
+		}
 	}
-	w.completePlainHistory(t)
+
+	if w.getClient() != nil {
+		w.scheduleMetadataAndHistorySync(missingContacts, missingThreads)
+		if newE2EERoute {
+			w.startHistory()
+		}
+	}
+	if allowPlainHistory {
+		w.completePlainHistory(t)
+	}
+}
+
+func (w *worker) backfillInboxThreads(c *messagix.Client) {
+	ctx := w.baseContext()
+	const maxBatchesPerGroup = 25
+	for _, syncGroup := range []int64{1, 95} {
+		var prevMinThreadKey int64
+		for batch := 0; batch < maxBatchesPerGroup; batch++ {
+			if ctx.Err() != nil || w.getClient() != c || !c.IsConnected() {
+				return
+			}
+			w.lsMu.Lock()
+			ks := c.GetSyncGroupKeyStore(syncGroup)
+			var hasMore bool
+			var parentKey, minThreadKey, minActivityTS int64
+			var cursor string
+			if ks != nil {
+				hasMore = ks.HasMoreBefore
+				parentKey = ks.ParentThreadKey
+				minThreadKey = ks.MinThreadKey
+				minActivityTS = ks.MinLastActivityTimestampMs
+			}
+			cursor = c.GetCursor(syncGroup)
+			w.lsMu.Unlock()
+			if !hasMore || (batch > 0 && minThreadKey == prevMinThreadKey) {
+				break
+			}
+			prevMinThreadKey = minThreadKey
+
+			batchCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+			tbl, err := c.ExecuteTasks(batchCtx, &socket.FetchThreadsTask{
+				IsAfter:                    0,
+				ParentThreadKey:            parentKey,
+				ReferenceThreadKey:         minThreadKey,
+				ReferenceActivityTimestamp: minActivityTS,
+				AdditionalPagesToFetch:     0,
+				Cursor:                     cursor,
+				SyncGroup:                  int(syncGroup),
+			})
+			cancel()
+			if err != nil || tbl == nil {
+				break
+			}
+			w.syncTable(ctx, tbl, true, true, false)
+
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			}
+		}
+	}
 }
 
 func (w *worker) scheduleMetadataAndHistorySync(contacts []int64, threads []int64) {
@@ -499,109 +1131,216 @@ func (w *worker) scheduleMetadataAndHistorySync(contacts []int64, threads []int6
 }
 
 func (w *worker) scheduleMetadataSync(contacts []int64, threads []int64, refresh bool) {
-	if w.client == nil {
+	w.scheduleMetadataSyncMode(contacts, threads, refresh, false)
+}
+
+func (w *worker) scheduleMetadataSyncMode(contacts []int64, threads []int64, refresh, metadataOnly bool) {
+	if w.getClient() == nil {
 		return
 	}
 	todoContacts, todoThreads := w.claimMetadataLookups(contacts, threads, refresh)
-	w.runMetadataLookups(todoContacts, todoThreads)
+	w.runMetadataLookups(todoContacts, todoThreads, metadataOnly)
 }
 
 func (w *worker) claimMetadataLookups(contacts []int64, threads []int64, refresh bool) ([]int64, []int64) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
 	if w.fetchedContacts == nil {
 		w.fetchedContacts = make(map[int64]bool)
 	}
 	if w.fetchedThreads == nil {
 		w.fetchedThreads = make(map[int64]bool)
 	}
+	if w.inFlightContacts == nil {
+		w.inFlightContacts = make(map[int64]bool)
+	}
+	if w.inFlightThreads == nil {
+		w.inFlightThreads = make(map[int64]bool)
+	}
 	var todoContacts []int64
 	for _, id := range contacts {
-		if id <= 0 || w.fetchedContacts[id] {
+		if id <= 0 || w.inFlightContacts[id] {
 			continue
 		}
-		key := strconv.FormatInt(id, 10)
-		if !refresh && w.contacts[key].name != "" && w.contacts[key].avatarURL != "" {
-			continue
+		if !refresh {
+			if w.fetchedContacts[id] {
+				continue
+			}
+			key := strconv.FormatInt(id, 10)
+			if w.contacts[key].name != "" && w.contacts[key].avatarURL != "" {
+				continue
+			}
 		}
-		w.fetchedContacts[id] = true
+		w.inFlightContacts[id] = true
 		todoContacts = append(todoContacts, id)
 	}
 	var todoThreads []int64
 	for _, tid := range threads {
-		if tid <= 0 || w.fetchedThreads[tid] {
+		if tid <= 0 || w.inFlightThreads[tid] {
 			continue
 		}
-		w.fetchedThreads[tid] = true
+		key := strconv.FormatInt(tid, 10)
+		// Never issue plain SyncGroup=1 CreateThreadTask for E2EE threads.
+		if w.kinds[key].IsWhatsApp() {
+			continue
+		}
+		if !refresh && w.fetchedThreads[tid] {
+			continue
+		}
+		w.inFlightThreads[tid] = true
 		todoThreads = append(todoThreads, tid)
 	}
-	w.mu.Unlock()
 	return todoContacts, todoThreads
 }
 
-func (w *worker) runMetadataLookups(todoContacts, todoThreads []int64) {
+func (w *worker) drainDeferredMetadata() {
+	w.mu.Lock()
+	contacts := w.deferredContacts
+	threads := w.deferredThreads
+	w.deferredContacts = nil
+	w.deferredThreads = nil
+	w.mu.Unlock()
+	if len(contacts) > 0 || len(threads) > 0 {
+		w.scheduleMetadataSync(contacts, threads, false)
+	}
+}
+
+func (w *worker) runMetadataLookups(todoContacts, todoThreads []int64, metadataOnly bool) {
 	if len(todoContacts) == 0 && len(todoThreads) == 0 {
 		return
 	}
+	w.metaMu.Lock()
+	if w.metaWake == nil {
+		w.metaWake = make(chan struct{}, 1)
+	}
+	w.metaQueue = append(w.metaQueue, metadataWork{
+		contacts:     todoContacts,
+		threads:      todoThreads,
+		metadataOnly: metadataOnly,
+	})
+	w.metaMu.Unlock()
+
+	select {
+	case w.metaWake <- struct{}{}:
+	default:
+	}
+
+	if !w.metaRunning.CompareAndSwap(false, true) {
+		return
+	}
 	go func() {
-		// Wait briefly until the socket connection is active.
-		for range 30 {
-			if w.client == nil || w.client.IsConnected() {
-				break
+		defer w.metaRunning.Store(false)
+		ctx := w.baseContext()
+		for {
+			w.metaMu.Lock()
+			var work metadataWork
+			var hasWork bool
+			if len(w.metaQueue) > 0 {
+				work = w.metaQueue[0]
+				w.metaQueue[0] = metadataWork{}
+				w.metaQueue = w.metaQueue[1:]
+				hasWork = true
 			}
-			time.Sleep(200 * time.Millisecond)
-		}
-		if w.client == nil || !w.client.IsConnected() {
-			w.mu.Lock()
-			for _, id := range todoContacts {
-				delete(w.fetchedContacts, id)
-			}
-			for _, id := range todoThreads {
-				delete(w.fetchedThreads, id)
-			}
-			w.mu.Unlock()
-			return
-		}
-		for i := 0; i < len(todoContacts); i += 5 {
-			end := min(i+5, len(todoContacts))
-			tasks := make([]socket.Task, 0, end-i)
-			for _, cid := range todoContacts[i:end] {
-				tasks = append(tasks, &socket.GetContactsFullTask{ContactID: cid})
-			}
-			ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
-			tbl, err := executeMetadataWithRetry(ctx, w.client.ExecuteTasks, tasks...)
-			cancel()
-			if err == nil && tbl != nil {
-				w.handleTableHistory(tbl, true)
-				w.client.PostHandlePublishResponse(tbl)
-			} else {
-				w.mu.Lock()
-				for _, id := range todoContacts[i:end] {
-					delete(w.fetchedContacts, id)
+			w.metaMu.Unlock()
+			if !hasWork {
+				select {
+				case <-w.metaWake:
+					continue
+				case <-ctx.Done():
+					return
 				}
-				w.mu.Unlock()
 			}
-		}
-		for _, tid := range todoThreads {
-			ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
-			tbl, err := executeMetadataWithRetry(ctx, w.client.ExecuteTasks, &socket.CreateThreadTask{
-				ThreadFBID:                tid,
-				ForceUpsert:               0,
-				UseOpenMessengerTransport: 0,
-				SyncGroup:                 1,
-				MetadataOnly:              0,
-				PreviewOnly:               0,
-			})
-			cancel()
-			if err == nil && tbl != nil {
-				w.handleTableHistory(tbl, true)
-				w.client.PostHandlePublishResponse(tbl)
-			} else {
-				w.mu.Lock()
-				delete(w.fetchedThreads, tid)
-				w.mu.Unlock()
-			}
+			w.executeMetadataWork(ctx, work)
 		}
 	}()
+}
+
+func (w *worker) executeMetadataWork(ctx context.Context, work metadataWork) {
+	client := w.getClient()
+	if client == nil || ctx.Err() != nil {
+		w.releaseMetadataInFlight(work.contacts, work.threads, false, false)
+		return
+	}
+	if err := client.WaitUntilCanSendMessages(ctx, 25*time.Second); err != nil || !client.IsConnected() {
+		w.releaseMetadataInFlight(work.contacts, work.threads, false, true)
+		return
+	}
+	for i := 0; i < len(work.contacts); i += 5 {
+		if ctx.Err() != nil {
+			w.releaseMetadataInFlight(work.contacts[i:], work.threads, false, false)
+			return
+		}
+		end := min(i+5, len(work.contacts))
+		batch := work.contacts[i:end]
+		tasks := make([]socket.Task, 0, len(batch))
+		for _, cid := range batch {
+			tasks = append(tasks, &socket.GetContactsFullTask{ContactID: cid})
+		}
+		callCtx, cancel := context.WithTimeout(ctx, 65*time.Second)
+		tbl, err := executeMetadataWithRetry(callCtx, client.ExecuteTasks, tasks...)
+		cancel()
+		if err == nil && tbl != nil {
+			w.releaseMetadataInFlight(batch, nil, true, false)
+			w.syncTable(ctx, tbl, true, true, false)
+		} else {
+			w.releaseMetadataInFlight(batch, nil, false, !client.IsConnected())
+		}
+	}
+	metaFlag := 0
+	if work.metadataOnly {
+		metaFlag = 1
+	}
+	for idx, tid := range work.threads {
+		if ctx.Err() != nil {
+			w.releaseMetadataInFlight(nil, work.threads[idx:], false, false)
+			return
+		}
+		tidStr := strconv.FormatInt(tid, 10)
+		w.mu.RLock()
+		activePlain := w.plainHistory != nil && w.plainHistory.sourceID() == tidStr
+		w.mu.RUnlock()
+		if activePlain {
+			w.releaseMetadataInFlight(nil, []int64{tid}, false, false)
+			continue
+		}
+		callCtx, cancel := context.WithTimeout(ctx, 65*time.Second)
+		tbl, err := executeMetadataWithRetry(callCtx, client.ExecuteTasks, &socket.CreateThreadTask{
+			ThreadFBID:                tid,
+			ForceUpsert:               0,
+			UseOpenMessengerTransport: 0,
+			SyncGroup:                 1,
+			MetadataOnly:              metaFlag,
+			PreviewOnly:               metaFlag,
+		})
+		cancel()
+		if err == nil && tbl != nil {
+			w.releaseMetadataInFlight(nil, []int64{tid}, true, false)
+			w.syncTable(ctx, tbl, true, true, false)
+		} else {
+			w.releaseMetadataInFlight(nil, []int64{tid}, false, !client.IsConnected())
+		}
+	}
+}
+
+func (w *worker) releaseMetadataInFlight(contacts, threads []int64, succeeded, deferForReconnect bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, id := range contacts {
+		delete(w.inFlightContacts, id)
+		if succeeded {
+			w.fetchedContacts[id] = true
+		} else if deferForReconnect {
+			w.deferredContacts = append(w.deferredContacts, id)
+		}
+	}
+	for _, id := range threads {
+		delete(w.inFlightThreads, id)
+		if succeeded {
+			w.fetchedThreads[id] = true
+		} else if deferForReconnect {
+			w.deferredThreads = append(w.deferredThreads, id)
+		}
+	}
 }
 
 func executeMetadataWithRetry(ctx context.Context, execute func(context.Context, ...socket.Task) (*table.LSTable, error), tasks ...socket.Task) (*table.LSTable, error) {
@@ -634,7 +1373,8 @@ func executeMetadataWithRetry(ctx context.Context, execute func(context.Context,
 }
 
 func (w *worker) refreshMetadata() {
-	if w.client == nil || !w.client.IsConnected() {
+	client := w.getClient()
+	if client == nil || !client.IsConnected() {
 		status("Chờ Messenger kết nối rồi tải lại ảnh đại diện.")
 		return
 	}
@@ -657,43 +1397,73 @@ func (w *worker) refreshMetadata() {
 			continue
 		}
 		if kind.IsOneToOne() {
-			if n, err := strconv.ParseInt(id, 10, 64); err == nil && n > 0 {
+			peer := firstNonempty(w.metadata[id].peerID, id)
+			if n, err := strconv.ParseInt(peer, 10, 64); err == nil && n > 0 {
 				contacts = append(contacts, n)
 			}
 		}
-		source := firstNonempty(w.metadata[id].sourceID, id)
-		if n, err := strconv.ParseInt(source, 10, 64); err == nil && n > 0 {
-			threads = append(threads, n)
+		if !kind.IsWhatsApp() {
+			source := firstNonempty(w.metadata[id].sourceID, id)
+			if n, err := strconv.ParseInt(source, 10, 64); err == nil && n > 0 {
+				threads = append(threads, n)
+			}
 		}
 	}
 	w.mu.Unlock()
 	status("Messenger: đang tải lại tên và ảnh đại diện…")
-	w.scheduleMetadataSync(contacts, threads, true)
+	w.scheduleMetadataSyncMode(contacts, threads, true, true)
 }
 
 func (w *worker) emitPlain(thread int64, id string, sender int64, text string, stickerID int64, timestamp int64, historical bool, attachments []map[string]any, fallbackText string) {
+	w.emitPlainFull(thread, id, sender, text, stickerID, timestamp, historical, false, true, attachments, fallbackText, nil)
+}
+
+func (w *worker) emitPlainFull(thread int64, id string, sender int64, text string, stickerID int64, timestamp int64, historical, isUnsent, allowPlainHistory bool, attachments []map[string]any, fallbackText string, call *callInfo) {
 	if id == "" {
 		return
 	}
+	timestamp = normalizeTimestampMs(timestamp)
 	key, senderID := strconv.FormatInt(thread, 10), strconv.FormatInt(sender, 10)
 	w.mu.Lock()
 	kind := w.kinds[key]
+	cutover := historical && allowPlainHistory && w.plainHistory != nil && w.plainHistory.outCursor != "" && w.plainHistory.sourceID() == key
 	// The encrypted channel owns encrypted content; LS placeholders are not messages.
-	if kind.IsWhatsApp() {
+	// Exception: active pre-cutover open-thread pagination (including 1:1 DM where OpenThreadID == ThreadJID).
+	if kind.IsWhatsApp() && !cutover {
 		w.mu.Unlock()
 		return
 	}
-	meta := w.metadata[key]
-	meta.timestamp = max(meta.timestamp, timestamp)
-	w.metadata[key] = meta
-	title, threadAvatar, _ := w.threadDisplay(key, kind)
+	if w.metadata == nil {
+		w.metadata = make(map[string]threadMetadata)
+	}
+	displayKey, displayKind := key, kind
+	if cutover {
+		displayKey = w.plainHistory.targetID()
+		if tk, ok := w.kinds[displayKey]; ok {
+			displayKind = tk
+		}
+	} else {
+		meta := w.metadata[key]
+		meta.timestamp = max(meta.timestamp, timestamp)
+		w.metadata[key] = meta
+	}
+	title, threadAvatar, _, _ := w.threadDisplay(displayKey, displayKind)
 	contact := w.contacts[senderID]
 	name := firstNonempty(contact.name, builtinContactName(senderID), senderID)
 	senderAvatar := contact.avatarURL
+	own := sender == w.userID
+	if !cutover {
+		w.rememberMsgOrigin(id, key, senderID, timestamp, own)
+	}
 	w.mu.Unlock()
-	if text == "" {
+
+	if isUnsent {
+		text = "[Tin nhắn đã được thu hồi]"
+		attachments = nil
+	} else if text == "" {
 		if isThumbsUpSticker(stickerID) {
 			text = "👍"
+			attachments = nil
 		} else if fallbackText != "" {
 			text = fallbackText
 		} else {
@@ -703,13 +1473,13 @@ func (w *worker) emitPlain(thread int64, id string, sender int64, text string, s
 	event := map[string]any{
 		"event":       "message",
 		"thread_id":   key,
-		"thread_type": kind,
+		"thread_type": displayKind,
 		"title":       title,
 		"id":          id,
 		"sender_id":   senderID,
 		"sender":      name,
 		"text":        text,
-		"own":         sender == w.userID,
+		"own":         own,
 		"timestamp":   timestamp,
 	}
 	if threadAvatar != "" {
@@ -721,53 +1491,238 @@ func (w *worker) emitPlain(thread int64, id string, sender int64, text string, s
 	if len(attachments) > 0 {
 		event["attachments"] = attachments
 	}
+	if call != nil && !isUnsent {
+		event["call"] = call
+	}
 	if historical {
 		event["historical"] = true
-		if w.tagPlainHistory(event) {
+		if allowPlainHistory && w.tagPlainHistory(event) {
 			return
 		}
+	}
+	if cutover {
+		// Never leak out-of-range or anchor messages from a pre-cutover open thread to the live stream.
+		return
 	}
 	emit(event)
 }
 
-func (w *worker) downloadE2EETransportDataURL(parent context.Context, transport *waMediaTransport.WAMediaTransport, mediaType whatsmeow.MediaType, defaultMime string, thumbBytes []byte) string {
-	mimeType := firstNonempty(transport.GetAncillary().GetMimetype(), defaultMime)
-	if w.e2ee != nil && transport.GetIntegral() != nil {
-		ctx, cancel := context.WithTimeout(parent, 20*time.Second)
-		data, err := w.e2ee.DownloadFB(ctx, transport.GetIntegral(), mediaType)
-		cancel()
-		if err == nil && len(data) > 0 && len(data) <= 512*1024 {
-			return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
+const (
+	maxInlineRawMediaBytes  = 900 * 1024
+	maxThumbBytes           = 512 * 1024
+	maxGalleryDataURLBytes  = 1_400_000
+	maxDownscaleImageDim    = 1024
+	maxRawDownloadForResize = 16 * 1024 * 1024
+)
+
+func downscaleImageToJPEG(raw []byte, maxBytes int) []byte {
+	if len(raw) == 0 || len(raw) > maxRawDownloadForResize {
+		return nil
+	}
+	src, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil {
+		return nil
+	}
+	bounds := src.Bounds()
+	sw, sh := bounds.Dx(), bounds.Dy()
+	if sw <= 0 || sh <= 0 {
+		return nil
+	}
+	dw, dh := sw, sh
+	if dw > maxDownscaleImageDim {
+		dh = max(dh*maxDownscaleImageDim/dw, 1)
+		dw = maxDownscaleImageDim
+	}
+	if dh > maxDownscaleImageDim {
+		dw = max(dw*maxDownscaleImageDim/dh, 1)
+		dh = maxDownscaleImageDim
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, dw, dh))
+	for y := 0; y < dh; y++ {
+		sy := bounds.Min.Y + y*sh/dh
+		for x := 0; x < dw; x++ {
+			sx := bounds.Min.X + x*sw/dw
+			dst.Set(x, y, src.At(sx, sy))
 		}
 	}
-	if len(thumbBytes) > 0 && len(thumbBytes) <= 512*1024 {
+	for _, quality := range []int{78, 60, 42} {
+		var out bytes.Buffer
+		if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: quality}); err == nil && out.Len() > 0 && out.Len() <= maxBytes {
+			return out.Bytes()
+		}
+	}
+	return nil
+}
+
+func makeInlineAttachment(kind, dataURL, name string) map[string]any {
+	att := map[string]any{
+		"kind": kind,
+		"url":  dataURL,
+		"name": name,
+	}
+	// Do not duplicate huge inline base64 payloads in both url and preview_url.
+	if !strings.HasPrefix(dataURL, "data:") {
+		att["preview_url"] = dataURL
+	}
+	return att
+}
+
+func (w *worker) downloadE2EETransportDataURL(parent context.Context, transport *waMediaTransport.WAMediaTransport, mediaType whatsmeow.MediaType, defaultMime string, thumbBytes []byte) string {
+	return w.downloadE2EETransportDataURLWithCap(parent, transport, mediaType, defaultMime, thumbBytes, maxInlineRawMediaBytes)
+}
+
+func (w *worker) downloadE2EETransportDataURLWithCap(parent context.Context, transport *waMediaTransport.WAMediaTransport, mediaType whatsmeow.MediaType, defaultMime string, thumbBytes []byte, maxRawBytes int) string {
+	if maxRawBytes <= 0 {
+		maxRawBytes = maxInlineRawMediaBytes
+	}
+	mimeType := firstNonempty(transport.GetAncillary().GetMimetype(), defaultMime)
+	if len(thumbBytes) == 0 && transport != nil {
+		thumbBytes = transport.GetAncillary().GetThumbnail().GetJPEGThumbnail()
+	}
+	paths := archiveMediaPaths(parent)
+	e2ee := w.getE2EE()
+	if e2ee != nil && transport.GetIntegral() != nil {
+		effective := transport
+		if len(paths) > 0 {
+			if override := paths[transport.GetAncillary().GetObjectID()]; override != "" {
+				effective = proto.CloneOf(transport)
+				effective.Integral.DirectPath = proto.String(override)
+			}
+		}
+		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+		data, err := e2ee.DownloadFB(ctx, effective.GetIntegral(), mediaType)
+		cancel()
+		if err == nil && len(data) > 0 {
+			if len(data) <= maxRawBytes {
+				return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
+			}
+			if mediaType == whatsmeow.MediaImage {
+				if resized := downscaleImageToJPEG(data, min(maxRawBytes, maxThumbBytes)); len(resized) > 0 {
+					return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(resized)
+				}
+			}
+		}
+		// Try downloadable encrypted thumbnail if full download failed or exceeded cap.
+		if len(thumbBytes) == 0 {
+			if dt := transport.GetAncillary().GetThumbnail().GetDownloadableThumbnail(); dt != nil && (dt.GetDirectPath() != "" || paths[dt.GetObjectID()] != "") {
+				dtPath := dt.GetDirectPath()
+				if override := paths[dt.GetObjectID()]; override != "" {
+					dtPath = override
+				}
+				dtIntegral := &waMediaTransport.WAMediaTransport_Integral{
+					FileSHA256:    dt.GetFileSHA256(),
+					FileEncSHA256: dt.GetFileEncSHA256(),
+					DirectPath:    proto.String(dtPath),
+					MediaKey:      dt.GetMediaKey(),
+				}
+				tCtx, tCancel := context.WithTimeout(parent, 10*time.Second)
+				tData, tErr := e2ee.DownloadFB(tCtx, dtIntegral, whatsmeow.MediaImage)
+				tCancel()
+				if tErr == nil && len(tData) > 0 && len(tData) <= min(maxRawBytes, maxThumbBytes) {
+					return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(tData)
+				}
+			}
+		}
+	}
+	if len(thumbBytes) > 0 && len(thumbBytes) <= min(maxRawBytes, maxThumbBytes) {
 		return "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(thumbBytes)
 	}
 	return ""
 }
 
+type extractedE2EE struct {
+	text           string
+	attachments    []map[string]any
+	call           *callInfo
+	ongoingJoinURL string
+	reactionMsgID  string
+	reactionEmoji  string
+	isReaction     bool
+	targetMsgID    string
+	isEditOrRevoke bool
+	skip           bool
+}
+
+func (w *worker) fetchCachedStickerURL(ctx context.Context, rfID string) string {
+	if rfID == "" {
+		return ""
+	}
+	w.mu.RLock()
+	cached := w.stickerURLCache[rfID]
+	w.mu.RUnlock()
+	if cached != "" {
+		return cached
+	}
+	client := w.getClient()
+	if client == nil {
+		return ""
+	}
+	stickerCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	media, err := client.FetchReceiverFetchMedia(stickerCtx, rfID)
+	cancel()
+	if err != nil || media == nil || media.URL == "" {
+		return ""
+	}
+	w.mu.Lock()
+	if w.stickerURLCache == nil {
+		w.stickerURLCache = make(map[string]string)
+	}
+	if len(w.stickerURLCache) >= 500 {
+		clear(w.stickerURLCache)
+	}
+	w.stickerURLCache[rfID] = media.URL
+	w.mu.Unlock()
+	return media.URL
+}
+
 func (w *worker) extractE2EEMessage(message any) (text string, attachments []map[string]any, reactionMsgID string, reactionEmoji string, isReaction bool) {
-	return w.extractE2EEMessageContext(context.Background(), message)
+	res := w.extractE2EEMessageDetailed(context.Background(), message)
+	return res.text, res.attachments, res.reactionMsgID, res.reactionEmoji, res.isReaction
 }
 
 func (w *worker) extractE2EEMessageContext(ctx context.Context, message any) (text string, attachments []map[string]any, reactionMsgID string, reactionEmoji string, isReaction bool) {
+	res := w.extractE2EEMessageDetailed(ctx, message)
+	return res.text, res.attachments, res.reactionMsgID, res.reactionEmoji, res.isReaction
+}
+
+func (w *worker) extractE2EEMessageDetailed(ctx context.Context, message any) extractedE2EE {
 	if consumer, ok := message.(*waConsumerApplication.ConsumerApplication); ok {
+		if revoke := consumer.GetPayload().GetApplicationData().GetRevoke(); revoke != nil {
+			target := revoke.GetKey().GetID()
+			if target == "" {
+				return extractedE2EE{skip: true}
+			}
+			return extractedE2EE{
+				text:           "[Tin nhắn đã được thu hồi]",
+				targetMsgID:    target,
+				isEditOrRevoke: true,
+			}
+		}
 		content := consumer.GetPayload().GetContent()
 		if edit := content.GetEditMessage(); edit != nil {
 			if editedText := edit.GetMessage().GetText(); editedText != "" {
-				return editedText, nil, "", "", false
+				return extractedE2EE{
+					text:           editedText,
+					targetMsgID:    edit.GetKey().GetID(),
+					isEditOrRevoke: true,
+				}
 			}
 		}
 		if msgText := content.GetMessageText(); msgText != nil {
-			return msgText.GetText(), nil, "", "", false
+			return extractedE2EE{text: msgText.GetText()}
 		}
 		if extText := content.GetExtendedTextMessage(); extText != nil {
-			return extText.GetText().GetText(), nil, "", "", false
+			return extractedE2EE{text: extText.GetText().GetText()}
 		}
 		if react := content.GetReactionMessage(); react != nil {
-			return "", nil, react.GetKey().GetID(), react.GetText(), true
+			return extractedE2EE{
+				reactionMsgID: react.GetKey().GetID(),
+				reactionEmoji: react.GetText(),
+				isReaction:    true,
+			}
 		}
 		if img := content.GetImageMessage(); img != nil {
+			var attachments []map[string]any
 			if imgTransport, err := img.Decode(); err == nil && imgTransport != nil {
 				dataURL := w.downloadE2EETransportDataURL(
 					ctx,
@@ -777,32 +1732,20 @@ func (w *worker) extractE2EEMessageContext(ctx context.Context, message any) (te
 					nil,
 				)
 				if dataURL != "" {
-					attachments = append(attachments, map[string]any{
-						"kind":        "image",
-						"url":         dataURL,
-						"preview_url": dataURL,
-						"name":        "",
-					})
+					attachments = append(attachments, makeInlineAttachment("image", dataURL, ""))
 				}
 			}
 			caption := img.GetCaption().GetText()
-			return firstNonempty(caption, "[Hình ảnh]"), attachments, "", "", false
+			return extractedE2EE{text: firstNonempty(caption, "[Hình ảnh]"), attachments: attachments}
 		}
 		if stk := content.GetStickerMessage(); stk != nil {
+			var attachments []map[string]any
 			if stkTransport, err := stk.Decode(); err == nil && stkTransport != nil {
 				rfID := stkTransport.GetAncillary().GetReceiverFetchID()
 				if rfID == "369239263222822" || rfID == "369239343222814" || rfID == "369239383222810" {
-					return "👍", nil, "", "", false
+					return extractedE2EE{text: "👍"}
 				}
-				var stkURL string
-				if rfID != "" && w.client != nil {
-					stickerCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-					media, err := w.client.FetchReceiverFetchMedia(stickerCtx, rfID)
-					cancel()
-					if err == nil && media != nil {
-						stkURL = media.URL
-					}
-				}
+				stkURL := w.fetchCachedStickerURL(ctx, rfID)
 				if stkURL == "" {
 					stkURL = w.downloadE2EETransportDataURL(
 						ctx,
@@ -813,34 +1756,49 @@ func (w *worker) extractE2EEMessageContext(ctx context.Context, message any) (te
 					)
 				}
 				if stkURL != "" {
-					attachments = append(attachments, map[string]any{
-						"kind":        "sticker",
-						"url":         stkURL,
-						"preview_url": stkURL,
-						"name":        "Nhãn dán",
-					})
+					attachments = append(attachments, makeInlineAttachment("sticker", stkURL, "Nhãn dán"))
 				}
 			}
-			return "[Nhãn dán]", attachments, "", "", false
+			return extractedE2EE{text: "[Nhãn dán]", attachments: attachments}
 		}
 		if vid := content.GetVideoMessage(); vid != nil {
-			return firstNonempty(vid.GetCaption().GetText(), "[Video]"), nil, "", "", false
+			return extractedE2EE{text: firstNonempty(vid.GetCaption().GetText(), "[Video]")}
 		}
 		if content.GetAudioMessage() != nil {
-			return "[Tin nhắn thoại]", nil, "", "", false
+			return extractedE2EE{text: "[Tin nhắn thoại]"}
 		}
 		if doc := content.GetDocumentMessage(); doc != nil {
 			if fn := doc.GetFileName(); fn != "" {
-				return "[Tệp] " + fn, nil, "", "", false
+				return extractedE2EE{text: "[Tệp] " + fn}
 			}
-			return "[Tệp đính kèm]", nil, "", "", false
+			return extractedE2EE{text: "[Tệp đính kèm]"}
 		}
 	}
 	if arm, ok := message.(*waArmadilloApplication.Armadillo); ok {
+		if arm.GetPayload().GetApplicationData().GetMetadataSync() != nil {
+			return extractedE2EE{skip: true}
+		}
 		rawContent := arm.GetPayload().GetContent()
 		switch c := rawContent.GetContent().(type) {
 		case *waArmadilloApplication.Armadillo_Content_ExtendedContentMessage:
 			ext := c.ExtendedContentMessage
+			if info, summary, joinURL := parseArmadilloCallXMA(ext); info != nil {
+				var attachments []map[string]any
+				if joinURL != "" {
+					attachments = append(attachments, map[string]any{
+						"kind":        "link",
+						"url":         joinURL,
+						"preview_url": joinURL,
+						"name":        summary,
+					})
+				}
+				return extractedE2EE{
+					text:           summary,
+					attachments:    attachments,
+					call:           info,
+					ongoingJoinURL: joinURL,
+				}
+			}
 			var linkURL string
 			for _, cta := range ext.GetCtas() {
 				if u := firstNonempty(cta.GetNativeURL(), cta.GetActionURL()); strings.HasPrefix(u, "http") {
@@ -849,6 +1807,7 @@ func (w *worker) extractE2EEMessageContext(ctx context.Context, message any) (te
 				}
 			}
 			label := firstNonempty(ext.GetTitleText(), ext.GetSubtitleText())
+			var attachments []map[string]any
 			if linkURL != "" {
 				attachments = append(attachments, map[string]any{
 					"kind":        "link",
@@ -858,34 +1817,37 @@ func (w *worker) extractE2EEMessageContext(ctx context.Context, message any) (te
 				})
 			}
 			body := firstNonempty(ext.GetMessageText(), label, linkURL, "[Liên kết]")
-			return body, attachments, "", "", false
+			return extractedE2EE{text: body, attachments: attachments}
 		case *waArmadilloApplication.Armadillo_Content_ImageGalleryMessage_:
+			var attachments []map[string]any
 			images, err := c.ImageGalleryMessage.Decode()
-			if err == nil {
+			if err == nil && len(images) > 0 {
+				perImageRawCap := max(min(maxInlineRawMediaBytes, (maxGalleryDataURLBytes*3/4)/len(images)), 96*1024)
+				totalBytes := 0
 				for _, img := range images {
-					dataURL := w.downloadE2EETransportDataURL(
+					if totalBytes >= maxGalleryDataURLBytes {
+						break
+					}
+					dataURL := w.downloadE2EETransportDataURLWithCap(
 						ctx,
 						img.GetIntegral().GetTransport(),
 						whatsmeow.MediaImage,
 						"image/jpeg",
 						nil,
+						perImageRawCap,
 					)
-					if dataURL != "" {
-						attachments = append(attachments, map[string]any{
-							"kind":        "image",
-							"url":         dataURL,
-							"preview_url": dataURL,
-							"name":        "",
-						})
+					if dataURL != "" && totalBytes+len(dataURL) <= maxGalleryDataURLBytes {
+						totalBytes += len(dataURL)
+						attachments = append(attachments, makeInlineAttachment("image", dataURL, ""))
 					}
 				}
 			}
-			return "[Hình ảnh]", attachments, "", "", false
+			return extractedE2EE{text: "[Hình ảnh]", attachments: attachments}
 		case *waArmadilloApplication.Armadillo_Content_BumpExistingMessage_:
-			return "[Đã nhắc lại tin nhắn]", nil, "", "", false
+			return extractedE2EE{text: "[Đã nhắc lại tin nhắn]"}
 		}
 	}
-	return textFromMessage(message), nil, "", "", false
+	return extractedE2EE{text: textFromMessage(message)}
 }
 
 func (w *worker) emitE2EE(e *events.FBMessage) {
@@ -896,7 +1858,7 @@ func (w *worker) emitE2EE(e *events.FBMessage) {
 }
 
 func (w *worker) emitE2EEMessage(e *events.FBMessage, historical bool) {
-	w.emitE2EEMessageContext(context.Background(), e, historical)
+	w.emitE2EEMessageContext(w.baseContext(), e, historical)
 }
 
 func (w *worker) emitE2EEMessageContext(ctx context.Context, e *events.FBMessage, historical bool) {
@@ -909,48 +1871,114 @@ func (w *worker) emitE2EEMessageTo(ctx context.Context, e *events.FBMessage, his
 	if e.Info.Chat.Server == waTypes.GroupServer {
 		kind = table.ENCRYPTED_OVER_WA_GROUP
 	}
-	text, attachments, reactMsgID, reactEmoji, isReaction := w.extractE2EEMessageContext(ctx, e.Message)
-	if isReaction {
-		if reactMsgID != "" {
+	res := w.extractE2EEMessageDetailed(ctx, e.Message)
+	if res.skip {
+		return
+	}
+	if res.isReaction {
+		if res.reactionMsgID != "" {
 			send(map[string]any{
 				"event":      "reaction",
 				"thread_id":  id,
-				"message_id": reactMsgID,
+				"message_id": res.reactionMsgID,
 				"sender_id":  senderID,
-				"emoji":      reactEmoji,
+				"emoji":      res.reactionEmoji,
 			})
 		}
 		return
 	}
+	msgID := string(e.Info.ID)
+	msgTS := normalizeTimestampMs(e.Info.Timestamp.UnixMilli())
+	msgOwn := e.Info.IsFromMe
+	if res.isEditOrRevoke && res.targetMsgID != "" {
+		msgID = res.targetMsgID
+		w.mu.RLock()
+		if origin, ok := w.msgMeta[msgID]; ok {
+			msgTS = origin.timestamp
+			if origin.senderID != "" {
+				senderID = origin.senderID
+			}
+			msgOwn = origin.own
+		}
+		w.mu.RUnlock()
+	}
+
 	w.mu.Lock()
-	w.kinds[id] = kind
+	if w.kinds == nil {
+		w.kinds = make(map[string]table.ThreadType)
+	}
 	if w.metadata == nil {
 		w.metadata = make(map[string]threadMetadata)
 	}
-	meta := w.metadata[id]
+	prevMeta := w.metadata[id]
+	prevKind := w.kinds[id]
+	w.kinds[id] = kind
+	meta := prevMeta
 	meta.route = true
-	meta.timestamp = max(meta.timestamp, e.Info.Timestamp.UnixMilli())
+	meta.timestamp = max(meta.timestamp, msgTS)
+	if msgOwn {
+		meta.lastReadTS = max(meta.lastReadTS, msgTS)
+	}
 	w.metadata[id] = meta
-	title, avatar, timestamp := w.threadDisplay(id, kind)
+	title, avatar, snippet, timestamp := w.threadDisplay(id, kind)
+	lastReadTS, unreadCount := w.threadUnreadAndReadTS(id, kind, timestamp)
+	var groupMembers []map[string]any
+	var peerOnline bool
+	var peerLastActive int64
+	if kind.IsOneToOne() {
+		peer := firstNonempty(w.metadata[id].peerID, id)
+		cMeta := w.contacts[peer]
+		peerOnline = cMeta.online
+		peerLastActive = cMeta.lastActiveTS
+	} else {
+		groupMembers = w.threadMembers(id, kind)
+	}
 	contact := w.contacts[senderID]
 	name := firstNonempty(contact.name, builtinContactName(senderID), senderID)
 	senderAvatar := contact.avatarURL
+	w.rememberMsgOrigin(msgID, id, senderID, msgTS, msgOwn)
+	shouldEmitThread := !historical || !prevMeta.route || prevKind != kind || meta.timestamp > prevMeta.timestamp
 	w.mu.Unlock()
-	if sID, err := strconv.ParseInt(senderID, 10, 64); err == nil && sID > 0 && (name == senderID || senderAvatar == "") && w.client != nil {
+
+	if sID, err := strconv.ParseInt(senderID, 10, 64); err == nil && sID > 0 && (name == senderID || senderAvatar == "") && w.getClient() != nil {
 		w.scheduleMetadataAndHistorySync([]int64{sID}, nil)
 	}
-	emit(map[string]any{"event": "thread", "thread_id": id, "thread_type": kind, "title": title, "avatar_url": avatar, "timestamp": timestamp})
+	if shouldEmitThread {
+		threadEv := map[string]any{
+			"event":        "thread",
+			"thread_id":    id,
+			"thread_type":  kind,
+			"title":        title,
+			"avatar_url":   avatar,
+			"timestamp":    timestamp,
+			"unread_count": unreadCount,
+		}
+		if lastReadTS > 0 {
+			threadEv["last_read_ts"] = lastReadTS
+		}
+		if snippet != "" {
+			threadEv["snippet"] = snippet
+		}
+		if kind.IsOneToOne() && (peerOnline || peerLastActive > 0) {
+			threadEv["online"] = peerOnline
+			threadEv["last_active_ts"] = peerLastActive
+		} else if len(groupMembers) > 0 {
+			threadEv["members"] = groupMembers
+			threadEv["member_count"] = len(groupMembers)
+		}
+		emit(threadEv)
+	}
 	event := map[string]any{
 		"event":       "message",
 		"thread_id":   id,
 		"thread_type": kind,
 		"title":       title,
-		"id":          string(e.Info.ID),
+		"id":          msgID,
 		"sender_id":   senderID,
 		"sender":      name,
-		"text":        text,
-		"own":         e.Info.IsFromMe,
-		"timestamp":   e.Info.Timestamp.UnixMilli(),
+		"text":        res.text,
+		"own":         msgOwn,
+		"timestamp":   msgTS,
 	}
 	if avatar != "" {
 		event["avatar_url"] = avatar
@@ -958,61 +1986,156 @@ func (w *worker) emitE2EEMessageTo(ctx context.Context, e *events.FBMessage, his
 	if senderAvatar != "" {
 		event["sender_avatar"] = senderAvatar
 	}
-	if len(attachments) > 0 {
-		event["attachments"] = attachments
+	if len(res.attachments) > 0 {
+		event["attachments"] = res.attachments
 	}
-	if historical {
+	if res.call != nil {
+		event["call"] = res.call
+	}
+	if historical || res.isEditOrRevoke {
 		event["historical"] = true
 	}
 	send(event)
+	if !historical && res.call != nil && res.call.State == "ongoing" {
+		w.recordAndEmitIncomingCall(id, msgID, senderID, waTypes.JID{}, res.call.Mode, res.ongoingJoinURL, msgTS, false)
+	}
+}
+
+// Caller holds w.mu. Replays a buffered JID mapping once the source thread's WhatsApp ThreadType arrives.
+func (w *worker) flushPendingMapping(source string, dirty map[string]bool) bool {
+	if w.pendingMappings == nil {
+		return false
+	}
+	jidStr, ok := w.pendingMappings[source]
+	if !ok {
+		return false
+	}
+	delete(w.pendingMappings, source)
+	tk, err1 := strconv.ParseInt(source, 10, 64)
+	jid, err2 := strconv.ParseInt(jidStr, 10, 64)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return w.mapThreadMetadata(tk, jid, dirty)
 }
 
 // Hybrid LS keys and encrypted JIDs share metadata, never routing IDs.
-// Caller holds w.mu.
-func (w *worker) mapThreadMetadata(threadKey, jid int64, dirty map[string]bool) {
+// Caller holds w.mu. Returns true when a verified E2EE route is newly enabled.
+func (w *worker) mapThreadMetadata(threadKey, jid int64, dirty map[string]bool) bool {
 	if threadKey <= 0 || jid <= 0 {
-		return
+		return false
 	}
 	source, id := strconv.FormatInt(threadKey, 10), strconv.FormatInt(jid, 10)
 	if !w.kinds[source].IsWhatsApp() {
-		return
+		if w.pendingMappings == nil {
+			w.pendingMappings = make(map[string]string)
+		}
+		w.pendingMappings[source] = id
+		return false
 	}
+	delete(w.pendingMappings, source)
 	if source == id {
 		meta := w.metadata[id]
+		wasRoute := meta.route
 		meta.route = true
 		w.metadata[id] = meta
 		dirty[id] = true
-		return
+		return !wasRoute
 	}
 	meta := w.metadata[source]
 	meta.peerID = id
 	w.metadata[source] = meta
 	alias := w.metadata[id]
+	wasRoute := alias.route
 	alias.sourceID = source
 	alias.route = true
 	w.metadata[id] = alias
 	w.kinds[id] = w.kinds[source]
+	if openID := w.cutoverOpen[source]; openID > 0 {
+		w.cutoverOpen[id] = openID
+	}
 	dirty[source] = true
 	if w.kinds[id].IsWhatsApp() {
 		dirty[id] = true
 	}
+	return !wasRoute
 }
 
 func (w *worker) handleE2EEEvent(event any) {
 	switch e := event.(type) {
 	case *events.Connected:
+		w.e2eeConnected.Store(true)
+		w.e2eeReconnectTries.Store(0)
+		w.fullReconnectTries.Store(0)
+		w.e2eeLogoutRetried.Store(false)
 		w.mu.Lock()
 		w.e2eeHistory = false
 		w.mu.Unlock()
-		emit(map[string]any{"event": "connected", "text": "Messenger đã kết nối, có kênh mã hóa."})
+		if !w.pinPromptOpen.Load() {
+			emit(map[string]any{"event": "connected", "text": "Messenger đã kết nối, có kênh mã hóa."})
+		} else {
+			status("Messenger đã kết nối, có kênh mã hóa.")
+		}
 		if w.historyPrompted.CompareAndSwap(false, true) {
 			go w.beginHistory()
+		} else if w.historyReady() {
+			w.startHistory()
 		}
 	case *events.Disconnected:
+		w.e2eeConnected.Store(false)
 		w.mu.Lock()
 		w.e2eeHistory = false
 		w.mu.Unlock()
 		emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger đã ngắt; đang chờ kết nối lại."})
+	case *events.CATRefreshError:
+		w.e2eeConnected.Store(false)
+		w.mu.Lock()
+		w.e2eeHistory = false
+		w.mu.Unlock()
+		emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger cần làm mới phiên; đang kết nối lại…"})
+		if errors.Is(e.Error, metaTypes.ErrPleaseReloadPage) || w.getClient() != nil {
+			go w.fullReconnect()
+		} else {
+			w.scheduleE2EEReconnect(false)
+		}
+	case *events.LoggedOut:
+		w.e2eeConnected.Store(false)
+		w.mu.Lock()
+		w.e2eeHistory = false
+		w.mu.Unlock()
+		if !w.e2eeLogoutRetried.Swap(true) {
+			emit(map[string]any{"event": "offline", "text": "Thiết bị mã hóa Messenger hết hạn; đang đăng ký lại…"})
+			w.scheduleE2EEReconnect(true)
+		} else {
+			emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger đã bị đăng xuất. Cần đăng nhập lại."})
+		}
+	case *events.ConnectFailure:
+		w.e2eeConnected.Store(false)
+		w.mu.Lock()
+		w.e2eeHistory = false
+		w.mu.Unlock()
+		switch e.Reason {
+		case events.ConnectFailureNotFound:
+			if !w.e2eeLogoutRetried.Swap(true) {
+				emit(map[string]any{"event": "offline", "text": "Thiết bị mã hóa Messenger không còn trên máy chủ; đang tạo lại…"})
+				w.scheduleE2EEReconnect(true)
+			} else {
+				emit(map[string]any{"event": "offline", "text": "Không khôi phục được thiết bị mã hóa Messenger. Cần đăng nhập lại."})
+			}
+		case events.ConnectFailureClientUnknown:
+			if !w.e2eeLogoutRetried.Swap(true) {
+				emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger cần làm mới thiết bị; đang kết nối lại…"})
+				w.scheduleE2EEReconnect(true)
+			} else {
+				emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger gặp lỗi thiết bị. Cần đăng nhập lại."})
+			}
+		case events.ConnectFailureGeneric:
+			emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger gặp lỗi phiên; đang kết nối lại…"})
+			go w.fullReconnect()
+		default:
+			emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger tạm ngắt; đang thử kết nối lại…"})
+			w.scheduleE2EEReconnect(false)
+		}
 	case *events.OfflineSyncPreview:
 		w.mu.Lock()
 		w.e2eeHistory = true
@@ -1023,6 +2146,30 @@ func (w *worker) handleE2EEEvent(event any) {
 		w.mu.Unlock()
 	case *events.FBMessage:
 		w.emitE2EE(e)
+	case *events.ChatPresence:
+		if !e.IsFromMe && e.Chat.User != "" && e.Sender.User != "" {
+			senderKey := e.Sender.User
+			w.mu.RLock()
+			senderName := firstNonempty(w.contacts[senderKey].name, builtinContactName(senderKey), senderKey)
+			w.mu.RUnlock()
+			emit(map[string]any{
+				"event":     "typing",
+				"thread_id": e.Chat.User,
+				"sender":    senderName,
+				"sender_id": senderKey,
+				"active":    e.State == waTypes.ChatPresenceComposing,
+			})
+		}
+	case *events.CallOffer:
+		w.handleCallOfferEvent(e)
+	case *events.CallOfferNotice:
+		w.handleCallOfferNoticeEvent(e)
+	case *events.CallTerminate:
+		w.handleCallEndMeta(e.BasicCallMeta)
+	case *events.CallReject:
+		w.handleCallEndMeta(e.BasicCallMeta)
+	case *events.CallAccept:
+		w.handleCallEndMeta(e.BasicCallMeta)
 	case *events.UndecryptableMessage:
 		status("Có tin Messenger chưa giải mã được; lịch sử cũ có thể cần khôi phục riêng.")
 	}

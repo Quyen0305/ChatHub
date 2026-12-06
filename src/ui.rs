@@ -1,8 +1,42 @@
 #![allow(unsafe_op_in_unsafe_fn)]
-use chat_hub::{model::{Message, Model}, secure};
+use crate::messenger_wv2::{
+    McallVideoHub, MessengerCallHost, MessengerCallStartParams, MessengerLoginHost,
+    MessengerWv2Event, Wv2Cookie,
+};
+use chat_hub::{
+    call::{
+        CallHost, CallManager, CallMode, CallState, CallStatusUpdate, CallTarget,
+        IncomingCallInput, build_zalo_call_uri,
+    },
+    model::{Attachment, CALL_SIGNAL_PREFIX, Message, Model, is_call_signal},
+    secure,
+};
 use serde_json::{Value, json};
-use std::{collections::HashMap, ffi::c_void, io::{BufRead, BufReader, Read, Write}, mem, net::TcpListener, os::windows::{io::AsRawHandle, process::CommandExt}, path::PathBuf, process::{Child, Command, Stdio}, ptr::{null, null_mut}, sync::{Arc, Mutex, mpsc::{self, Receiver, Sender, SyncSender}}, thread};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, Security::{*, Authorization::*}, System::{JobObjects::*, LibraryLoader::*, Memory::*, Threading::*}, UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}};
+use std::{
+    collections::HashMap,
+    ffi::c_void,
+    io::{self, BufRead, BufReader, Read, Write},
+    mem,
+    net::{TcpListener, TcpStream},
+    os::windows::{io::AsRawHandle, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    ptr::{null, null_mut},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, Sender, SyncSender},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::Gdi::*,
+    Security::{Authorization::*, *},
+    System::{JobObjects::*, LibraryLoader::*, Memory::*, Threading::*},
+    UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
 
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 
@@ -20,6 +54,18 @@ const FILTER_ZALO: usize = 115;
 const AUTH_SUBMIT: usize = 201;
 const AUTH_CANCEL: usize = 202;
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
+const TRAY_ICON_ID: u32 = 1;
+const WM_TRAYICON: u32 = WM_APP + 1;
+const NIN_BALLOONUSERCLICK: usize = (WM_USER + 5) as usize;
+const NIM_ADD: u32 = 0x0000_0000;
+const NIM_MODIFY: u32 = 0x0000_0001;
+const NIM_DELETE: u32 = 0x0000_0002;
+const NIF_MESSAGE: u32 = 0x0000_0001;
+const NIF_ICON: u32 = 0x0000_0002;
+const NIF_TIP: u32 = 0x0000_0004;
+const NIF_INFO: u32 = 0x0000_0010;
+const NIIF_INFO: u32 = 0x0000_0001;
+const MSG_NOTIFY_COOLDOWN: Duration = Duration::from_millis(1500);
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 { (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) }
 const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 { ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32) }
@@ -149,11 +195,426 @@ unsafe extern "system" {
     fn SetClipboardData(format: u32, mem: HANDLE) -> HANDLE;
     fn CloseClipboard() -> i32;
 }
+#[repr(C)]
+struct NotifyIconDataW {
+    cb_size: u32,
+    hwnd: HWND,
+    u_id: u32,
+    u_flags: u32,
+    u_callback_message: u32,
+    h_icon: HICON,
+    sz_tip: [u16; 128],
+    dw_state: u32,
+    dw_state_mask: u32,
+    sz_info: [u16; 256],
+    u_timeout_or_version: u32,
+    sz_info_title: [u16; 64],
+    dw_info_flags: u32,
+    guid_item: ComGuid,
+    h_balloon_icon: HICON,
+}
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn ShellExecuteW(
+        hwnd: HWND,
+        lp_operation: *const u16,
+        lp_file: *const u16,
+        lp_parameters: *const u16,
+        lp_directory: *const u16,
+        n_show_cmd: i32,
+    ) -> isize;
+    fn Shell_NotifyIconW(dw_message: u32, lp_data: *const NotifyIconDataW) -> i32;
+}
+
+type HInternet = *mut c_void;
+const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+const WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
+const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
+const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
+const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
+const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+const WINHTTP_QUERY_CONTENT_TYPE: u32 = 1;
+const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+const MAX_MEDIA_PROXY_BYTES: usize = 8 * 1024 * 1024;
+
+#[link(name = "winhttp")]
+unsafe extern "system" {
+    fn WinHttpOpen(
+        psz_agent_w: *const u16,
+        dw_access_type: u32,
+        psz_proxy_w: *const u16,
+        psz_proxy_bypass_w: *const u16,
+        dw_flags: u32,
+    ) -> HInternet;
+    fn WinHttpSetTimeouts(
+        h_internet: HInternet,
+        n_resolve_timeout: i32,
+        n_connect_timeout: i32,
+        n_send_timeout: i32,
+        n_receive_timeout: i32,
+    ) -> i32;
+    fn WinHttpConnect(
+        h_session: HInternet,
+        pswz_server_name: *const u16,
+        n_server_port: u16,
+        dw_reserved: u32,
+    ) -> HInternet;
+    fn WinHttpOpenRequest(
+        h_connect: HInternet,
+        pwsz_verb: *const u16,
+        pwsz_object_name: *const u16,
+        pwsz_version: *const u16,
+        pwsz_referrer: *const u16,
+        ppwsz_accept_types: *const *const u16,
+        dw_flags: u32,
+    ) -> HInternet;
+    fn WinHttpSetOption(
+        h_internet: HInternet,
+        dw_option: u32,
+        lp_buffer: *const c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
+    fn WinHttpAddRequestHeaders(
+        h_request: HInternet,
+        lpsz_headers: *const u16,
+        dw_headers_length: u32,
+        dw_modifiers: u32,
+    ) -> i32;
+    fn WinHttpSendRequest(
+        h_request: HInternet,
+        lpsz_headers: *const u16,
+        dw_headers_length: u32,
+        lp_optional: *const c_void,
+        dw_optional_length: u32,
+        dw_total_length: u32,
+        dw_context: usize,
+    ) -> i32;
+    fn WinHttpReceiveResponse(h_request: HInternet, lp_reserved: *mut c_void) -> i32;
+    fn WinHttpQueryHeaders(
+        h_request: HInternet,
+        dw_info_level: u32,
+        pwsz_name: *const u16,
+        lp_buffer: *mut c_void,
+        lpdw_buffer_length: *mut u32,
+        lpdw_index: *mut u32,
+    ) -> i32;
+    fn WinHttpReadData(
+        h_request: HInternet,
+        lp_buffer: *mut c_void,
+        dw_number_of_bytes_to_read: u32,
+        lpdw_number_of_bytes_read: *mut u32,
+    ) -> i32;
+    fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
+}
+
+fn write_utf16_fixed<const N: usize>(dst: &mut [u16; N], s: &str) {
+    dst.fill(0);
+    if N == 0 {
+        return;
+    }
+    let mut pos = 0usize;
+    let mut tmp = [0u16; 2];
+    for ch in s.chars() {
+        if ch == '\0' {
+            continue;
+        }
+        let encoded = ch.encode_utf16(&mut tmp);
+        if pos + encoded.len() >= N {
+            break;
+        }
+        dst[pos..pos + encoded.len()].copy_from_slice(encoded);
+        pos += encoded.len();
+    }
+    dst[pos] = 0;
+}
+
+fn format_window_title(total_unread: u32) -> String {
+    if total_unread > 0 {
+        format!("({total_unread}) ChatHub")
+    } else {
+        "ChatHub".to_owned()
+    }
+}
+
+unsafe fn launch_os_uri(hwnd: HWND, uri: &str) -> Result<(), String> {
+    let op = wide("open");
+    let target = wide(uri);
+    let res = ShellExecuteW(
+        hwnd,
+        op.as_ptr(),
+        target.as_ptr(),
+        null(),
+        null(),
+        SW_SHOWNORMAL,
+    );
+    if res > 32 {
+        Ok(())
+    } else {
+        Err("Không mở được ứng dụng tương ứng trên máy.".to_owned())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedMediaUrl {
+    host: String,
+    path_and_query: String,
+    is_zalo_cdn: bool,
+}
+
+fn host_matches_suffix(host: &str, suffix: &str) -> bool {
+    host == suffix
+        || (host.len() > suffix.len()
+            && host.ends_with(suffix)
+            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+}
+
+fn validate_media_proxy_url(raw_url: &str) -> Result<ParsedMediaUrl, &'static str> {
+    if raw_url.is_empty()
+        || raw_url.len() > 2048
+        || raw_url
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    {
+        return Err("Đường dẫn ảnh không hợp lệ.");
+    }
+    let Some(rest) = raw_url.strip_prefix("https://") else {
+        return Err("Chỉ cho phép tải ảnh qua HTTPS.");
+    };
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains(':')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return Err("Máy chủ ảnh không hợp lệ.");
+    }
+    let host = authority.to_ascii_lowercase();
+    if host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+    {
+        return Err("Tên miền ảnh không hợp lệ.");
+    }
+    let is_zalo_cdn = host_matches_suffix(&host, "zdn.vn")
+        || host_matches_suffix(&host, "zadn.vn")
+        || host_matches_suffix(&host, "zalo.me")
+        || host_matches_suffix(&host, "zaloapp.com")
+        || host_matches_suffix(&host, "zaloapp.com.vn");
+    let is_meta_cdn =
+        host_matches_suffix(&host, "fbcdn.net") || host_matches_suffix(&host, "fbsbx.com");
+    if !is_zalo_cdn && !is_meta_cdn {
+        return Err("Tên miền ảnh không nằm trong danh sách cho phép.");
+    }
+    Ok(ParsedMediaUrl {
+        host,
+        path_and_query: path_and_query.to_owned(),
+        is_zalo_cdn,
+    })
+}
+
+struct WinHttpHandle(HInternet);
+impl Drop for WinHttpHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn fetch_allowlisted_media(parsed: &ParsedMediaUrl) -> Result<(String, Vec<u8>), String> {
+    unsafe {
+        let agent = wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) ChatHub/1.0");
+        let mut session = WinHttpOpen(
+            agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            null(),
+            null(),
+            0,
+        );
+        if session.is_null() {
+            session = WinHttpOpen(
+                agent.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                null(),
+                null(),
+                0,
+            );
+        }
+        if session.is_null() {
+            return Err("Không khởi tạo được WinHTTP.".to_owned());
+        }
+        let session = WinHttpHandle(session);
+        let _ = WinHttpSetTimeouts(session.0, 8_000, 8_000, 8_000, 8_000);
+
+        let host_w = wide(&parsed.host);
+        let connect = WinHttpConnect(session.0, host_w.as_ptr(), 443, 0);
+        if connect.is_null() {
+            return Err("Không kết nối được máy chủ ảnh.".to_owned());
+        }
+        let connect = WinHttpHandle(connect);
+
+        let verb_w = wide("GET");
+        let path_w = wide(&parsed.path_and_query);
+        let req = WinHttpOpenRequest(
+            connect.0,
+            verb_w.as_ptr(),
+            path_w.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if req.is_null() {
+            return Err("Không tạo được yêu cầu tải ảnh.".to_owned());
+        }
+        let req = WinHttpHandle(req);
+        let _ = WinHttpSetTimeouts(req.0, 8_000, 8_000, 8_000, 8_000);
+
+        // Disable automatic redirects to prevent open-redirect SSRF to non-allowlisted hosts.
+        let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        let _ = WinHttpSetOption(
+            req.0,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirect_policy as *const u32).cast(),
+            mem::size_of::<u32>() as u32,
+        );
+
+        let headers = if parsed.is_zalo_cdn {
+            "Referer: https://chat.zalo.me/\r\nAccept: image/avif,image/webp,image/apng,image/*,*/*;q=0.8\r\n"
+        } else {
+            "Accept: image/avif,image/webp,image/apng,image/*,*/*;q=0.8\r\n"
+        };
+        let headers_w = wide(headers);
+        let _ = WinHttpAddRequestHeaders(
+            req.0,
+            headers_w.as_ptr(),
+            u32::MAX,
+            WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+        );
+
+        if WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0
+            || WinHttpReceiveResponse(req.0, null_mut()) == 0
+        {
+            return Err("Không nhận được phản hồi từ máy chủ ảnh.".to_owned());
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_size = mem::size_of::<u32>() as u32;
+        if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status_code as *mut u32).cast(),
+            &mut status_size,
+            null_mut(),
+        ) == 0
+            || status_code != 200
+        {
+            return Err(format!("Máy chủ ảnh trả mã {status_code}."));
+        }
+
+        let mut ct_buf = [0u16; 128];
+        let mut ct_bytes = (ct_buf.len() * 2) as u32;
+        let content_type = if WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_CONTENT_TYPE,
+            null(),
+            ct_buf.as_mut_ptr().cast(),
+            &mut ct_bytes,
+            null_mut(),
+        ) != 0
+        {
+            let count = (ct_bytes as usize / 2).min(ct_buf.len());
+            String::from_utf16_lossy(&ct_buf[..count])
+                .trim_matches('\0')
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        } else {
+            "application/octet-stream".to_owned()
+        };
+        let valid_ct = (content_type.starts_with("image/") && !content_type.contains("svg"))
+            || content_type == "application/octet-stream";
+        if !valid_ct {
+            return Err("Định dạng phản hồi không phải hình ảnh hợp lệ.".to_owned());
+        }
+
+        let mut body = Vec::new();
+        let mut chunk = [0u8; 32 * 1024];
+        loop {
+            let mut read_bytes: u32 = 0;
+            if WinHttpReadData(
+                req.0,
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                &mut read_bytes,
+            ) == 0
+            {
+                return Err("Lỗi đọc dữ liệu ảnh.".to_owned());
+            }
+            if read_bytes == 0 {
+                break;
+            }
+            if body.len() + read_bytes as usize > MAX_MEDIA_PROXY_BYTES {
+                return Err("Ảnh vượt giới hạn 8 MiB.".to_owned());
+            }
+            body.extend_from_slice(&chunk[..read_bytes as usize]);
+        }
+        Ok((content_type, body))
+    }
+}
+
+struct AppCallHost<'a> {
+    online: &'a HashMap<String, bool>,
+    workers: &'a mut HashMap<String, Worker>,
+}
+
+impl CallHost for AppCallHost<'_> {
+    fn is_online(&self, platform: &str) -> bool {
+        self.online.get(platform).copied().unwrap_or(false)
+    }
+
+    fn send_worker(&mut self, platform: &str, command: &Value) -> Result<(), String> {
+        let worker = self
+            .workers
+            .get_mut(platform)
+            .ok_or_else(|| "Kênh nhắn tin chưa kết nối.".to_owned())?;
+        let commands = worker
+            .commands
+            .as_ref()
+            .ok_or_else(|| "Kênh nhắn tin đang đóng.".to_owned())?;
+        commands
+            .try_send(command.clone())
+            .map_err(|_| "Không gửi được yêu cầu cuộc gọi.".to_owned())
+    }
+}
 
 // ================= WEBVIEW2 EMBEDDED COM HOST =================
 #[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ComGuid(u32, u16, u16, [u8; 8]);
+
+const IID_IUNKNOWN: ComGuid = ComGuid(0x0000_0000, 0x0000, 0x0000, [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46]);
+const IID_IAGILE_OBJECT: ComGuid = ComGuid(0x94EA_2B94, 0xE9CC, 0x49E0, [0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90]);
+const IID_WV2_ENV_COMPLETED: ComGuid = ComGuid(0x4E8A_3389, 0xC9D8, 0x4BD2, [0xB6, 0xB5, 0x12, 0x4F, 0xEE, 0x6C, 0xC1, 0x4D]);
+const IID_WV2_CTRL_COMPLETED: ComGuid = ComGuid(0x6C48_19F3, 0xC9B7, 0x4260, [0x81, 0x27, 0xC9, 0xF5, 0xBD, 0xE7, 0xF6, 0x8C]);
+
+#[repr(C)]
 struct ComHandlerVtbl {
-    query_interface: unsafe extern "system" fn(*mut c_void, *const u32, *mut *mut c_void) -> i32,
+    query_interface: unsafe extern "system" fn(*mut c_void, *const ComGuid, *mut *mut c_void) -> i32,
     add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
     release: unsafe extern "system" fn(*mut c_void) -> u32,
     invoke: unsafe extern "system" fn(*mut c_void, i32, *mut c_void) -> i32,
@@ -162,6 +623,8 @@ struct ComHandlerVtbl {
 #[repr(C)]
 struct WebViewHost {
     vtbl: *const ComHandlerVtbl,
+    ref_count: AtomicU32,
+    closed: AtomicBool,
     stage: u8, // 0 = waiting env, 1 = waiting controller, 2 = active
     hwnd: HWND,
     controller: *mut c_void,
@@ -177,12 +640,22 @@ static WV_VTBL: ComHandlerVtbl = ComHandlerVtbl {
     invoke: wv_invoke,
 };
 
-unsafe extern "system" fn wv_query_interface(this: *mut c_void, riid: *const u32, ppv: *mut *mut c_void) -> i32 {
-    if ppv.is_null() { return -2147467261i32; } // E_POINTER
+unsafe extern "system" fn wv_query_interface(
+    this: *mut c_void,
+    riid: *const ComGuid,
+    ppv: *mut *mut c_void,
+) -> i32 {
+    if ppv.is_null() {
+        return -2147467261i32; // E_POINTER
+    }
     if !riid.is_null() {
-        let d1 = *riid;
-        // IUnknown, IAgileObject, ICoreWebView2EnvironmentCompletedHandler, ICoreWebView2ControllerCompletedHandler
-        if matches!(d1, 0x00000000 | 0x94EA2B94 | 0x4E8A3389 | 0x6C4819F3) {
+        let iid = *riid;
+        if iid == IID_IUNKNOWN
+            || iid == IID_IAGILE_OBJECT
+            || iid == IID_WV2_ENV_COMPLETED
+            || iid == IID_WV2_CTRL_COMPLETED
+        {
+            wv_add_ref(this);
             *ppv = this;
             return 0;
         }
@@ -190,27 +663,59 @@ unsafe extern "system" fn wv_query_interface(this: *mut c_void, riid: *const u32
     *ppv = null_mut();
     -2147467262i32 // E_NOINTERFACE
 }
-unsafe extern "system" fn wv_add_ref(_this: *mut c_void) -> u32 { 2 }
-unsafe extern "system" fn wv_release(_this: *mut c_void) -> u32 { 1 }
+
+unsafe extern "system" fn wv_add_ref(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let host = &*(this as *const WebViewHost);
+    host.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn wv_release(this: *mut c_void) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let host = this as *mut WebViewHost;
+    let prev = (*host).ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(host));
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
 
 unsafe extern "system" fn wv_invoke(this: *mut c_void, hr: i32, ptr: *mut c_void) -> i32 {
+    if this.is_null() || hr != 0 || ptr.is_null() {
+        return 0;
+    }
     let host = &mut *(this as *mut WebViewHost);
-    if hr != 0 || ptr.is_null() { return 0; }
+    if host.closed.load(Ordering::Acquire) || IsWindow(host.hwnd) == 0 {
+        return 0;
+    }
     if host.stage == 0 {
         host.stage = 1;
         let vtbl = *(ptr as *const *const usize);
-        let create_ctrl: unsafe extern "system" fn(*mut c_void, HWND, *mut c_void) -> i32 = mem::transmute(*vtbl.add(3));
+        let create_ctrl: unsafe extern "system" fn(*mut c_void, HWND, *mut c_void) -> i32 =
+            mem::transmute(*vtbl.add(3));
         create_ctrl(ptr, host.hwnd, this);
     } else if host.stage == 1 {
         host.stage = 2;
         let vtbl = *(ptr as *const *const usize);
         let add_ref: unsafe extern "system" fn(*mut c_void) -> u32 = mem::transmute(*vtbl.add(1));
-        let put_vis: unsafe extern "system" fn(*mut c_void, i32) -> i32 = mem::transmute(*vtbl.add(4));
-        let put_bounds: unsafe extern "system" fn(*mut c_void, RECT) -> i32 = mem::transmute(*vtbl.add(6));
-        let get_wv: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = mem::transmute(*vtbl.add(25));
+        let put_vis: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+            mem::transmute(*vtbl.add(4));
+        let put_bounds: unsafe extern "system" fn(*mut c_void, RECT) -> i32 =
+            mem::transmute(*vtbl.add(6));
+        let get_wv: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 =
+            mem::transmute(*vtbl.add(25));
         add_ref(ptr);
         host.controller = ptr;
-        for ctrl in &host.fallback_controls { ShowWindow(*ctrl, SW_HIDE); }
+        for ctrl in &host.fallback_controls {
+            ShowWindow(*ctrl, SW_HIDE);
+        }
         let mut r: RECT = mem::zeroed();
         GetClientRect(host.hwnd, &mut r);
         put_bounds(ptr, r);
@@ -219,11 +724,21 @@ unsafe extern "system" fn wv_invoke(this: *mut c_void, hr: i32, ptr: *mut c_void
         if get_wv(ptr, &mut wv) == 0 && !wv.is_null() {
             host.webview = wv;
             let wv_vtbl = *(wv as *const *const usize);
-            let navigate: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 = mem::transmute(*wv_vtbl.add(5));
+            let navigate: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+                mem::transmute(*wv_vtbl.add(5));
             navigate(wv, host.url.as_ptr());
         }
     }
     0
+}
+
+fn parse_version_key(name: &str) -> (Vec<u32>, String) {
+    let nums = name
+        .split('.')
+        .map(|part| part.parse::<u32>().ok())
+        .collect::<Option<Vec<u32>>>()
+        .unwrap_or_default();
+    (nums, name.to_owned())
 }
 
 unsafe fn find_webview2_dll() -> Option<PathBuf> {
@@ -232,28 +747,56 @@ unsafe fn find_webview2_dll() -> Option<PathBuf> {
         r"C:\Program Files\Microsoft\EdgeWebView\Application",
     ];
     for root in roots {
-        let Ok(entries) = std::fs::read_dir(root) else { continue };
-        let mut candidates: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path().join(r"EBWebView\x64\EmbeddedBrowserWebView.dll")))
-            .filter(|p| p.exists())
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut candidates: Vec<((Vec<u32>, String), PathBuf)> = entries
+            .filter_map(|e| {
+                let entry = e.ok()?;
+                let ver_name = entry.file_name().to_string_lossy().into_owned();
+                let dll = entry
+                    .path()
+                    .join(r"EBWebView\x64\EmbeddedBrowserWebView.dll");
+                dll.exists().then_some((parse_version_key(&ver_name), dll))
+            })
             .collect();
-        candidates.sort();
-        if let Some(best) = candidates.pop() { return Some(best); }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, best)) = candidates.pop() {
+            return Some(best);
+        }
     }
     None
 }
 
-unsafe fn init_webview2(hwnd: HWND, user_data: &PathBuf, url: &str, fallback_controls: Vec<HWND>) -> *mut WebViewHost {
-    let Some(dll_path) = find_webview2_dll() else { return null_mut() };
+unsafe fn init_webview2(
+    hwnd: HWND,
+    user_data: &Path,
+    url: &str,
+    fallback_controls: Vec<HWND>,
+) -> *mut WebViewHost {
+    let Some(dll_path) = find_webview2_dll() else {
+        return null_mut();
+    };
     let _ = CoInitializeEx(null(), 2); // COINIT_APARTMENTTHREADED
     let hmod = LoadLibraryW(wide(&dll_path.to_string_lossy()).as_ptr());
-    if hmod.is_null() { return null_mut(); }
-    let Some(proc) = GetProcAddress(hmod, b"CreateWebViewEnvironmentWithOptionsInternal\0".as_ptr()) else { return null_mut() };
+    if hmod.is_null() {
+        return null_mut();
+    }
+    let Some(proc) = GetProcAddress(
+        hmod,
+        c"CreateWebViewEnvironmentWithOptionsInternal"
+            .as_ptr()
+            .cast(),
+    ) else {
+        return null_mut();
+    };
     type CreateEnvFn = unsafe extern "system" fn(u8, i32, *const u16, *mut c_void, *mut c_void) -> i32;
     let create_env: CreateEnvFn = mem::transmute(proc);
 
     let host = Box::into_raw(Box::new(WebViewHost {
         vtbl: &WV_VTBL,
+        ref_count: AtomicU32::new(1),
+        closed: AtomicBool::new(false),
         stage: 0,
         hwnd,
         controller: null_mut(),
@@ -263,122 +806,1146 @@ unsafe fn init_webview2(hwnd: HWND, user_data: &PathBuf, url: &str, fallback_con
     }));
     let ud_wide = wide(&user_data.to_string_lossy());
     if create_env(1, 0, ud_wide.as_ptr(), null_mut(), host as *mut c_void) != 0 {
-        drop(Box::from_raw(host));
+        (*host).closed.store(true, Ordering::Release);
+        wv_release(host.cast());
         return null_mut();
     }
     host
 }
 
 unsafe fn resize_webview2(host: *mut WebViewHost, hwnd: HWND) {
-    if host.is_null() { return; }
+    if host.is_null() {
+        return;
+    }
     let h = &*host;
-    if h.stage == 2 && !h.controller.is_null() {
+    if !h.closed.load(Ordering::Acquire) && h.stage == 2 && !h.controller.is_null() {
         let mut r: RECT = mem::zeroed();
         GetClientRect(hwnd, &mut r);
         let vtbl = *(h.controller as *const *const usize);
-        let put_bounds: unsafe extern "system" fn(*mut c_void, RECT) -> i32 = mem::transmute(*vtbl.add(6));
+        let put_bounds: unsafe extern "system" fn(*mut c_void, RECT) -> i32 =
+            mem::transmute(*vtbl.add(6));
         put_bounds(h.controller, r);
     }
 }
 
-unsafe fn close_webview2(host: *mut WebViewHost) {
-    if host.is_null() { return; }
-    let h = Box::from_raw(host);
-    if !h.controller.is_null() {
+unsafe fn focus_webview2(host: *mut WebViewHost, hwnd: HWND) {
+    if !hwnd.is_null() && IsWindow(hwnd) != 0 {
+        let _ = SetForegroundWindow(hwnd);
+    }
+    if host.is_null() {
+        return;
+    }
+    let h = &*host;
+    if !h.closed.load(Ordering::Acquire) && h.stage == 2 && !h.controller.is_null() {
+        // ICoreWebView2Controller::MoveFocus = vtbl[12], reason 0 = COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC
         let vtbl = *(h.controller as *const *const usize);
-        let close_fn: unsafe extern "system" fn(*mut c_void) -> i32 = mem::transmute(*vtbl.add(24));
-        let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 = mem::transmute(*vtbl.add(2));
-        close_fn(h.controller);
-        release_fn(h.controller);
+        let move_focus: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+            mem::transmute(*vtbl.add(12));
+        let _ = move_focus(h.controller, 0);
     }
 }
 
+unsafe fn close_webview2(host: *mut WebViewHost) {
+    if host.is_null() {
+        return;
+    }
+    let h = &mut *host;
+    h.closed.store(true, Ordering::Release);
+    h.stage = 0;
+    if !h.webview.is_null() {
+        let wv = h.webview;
+        h.webview = null_mut();
+        let vtbl = *(wv as *const *const usize);
+        let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+            mem::transmute(*vtbl.add(2));
+        release_fn(wv);
+    }
+    if !h.controller.is_null() {
+        let ctrl = h.controller;
+        h.controller = null_mut();
+        let vtbl = *(ctrl as *const *const usize);
+        let close_fn: unsafe extern "system" fn(*mut c_void) -> i32 =
+            mem::transmute(*vtbl.add(24));
+        let release_fn: unsafe extern "system" fn(*mut c_void) -> u32 =
+            mem::transmute(*vtbl.add(2));
+        close_fn(ctrl);
+        release_fn(ctrl);
+    }
+    wv_release(host.cast());
+}
+
 // ================= LOOPBACK HTTP SERVER FOR HTML/CSS UI =================
-fn start_ui_server(root: PathBuf, data_dir: PathBuf, token: String, shared_state: Arc<Mutex<Value>>, tx: Sender<Value>, hwnd_val: isize) -> Option<u16> {
+struct SnapshotCache {
+    rev: u64,
+    json: Arc<String>,
+}
+type SharedState = Arc<Mutex<SnapshotCache>>;
+
+struct ActionReply {
+    ok: bool,
+    rev: u64,
+    error: String,
+    client_id: Option<String>,
+}
+
+impl ActionReply {
+    fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "ok": self.ok,
+            "rev": self.rev,
+            "error": self.error,
+        });
+        if let Some(cid) = &self.client_id {
+            obj["client_id"] = json!(cid);
+        }
+        obj
+    }
+}
+
+#[derive(Default, Debug)]
+struct ActionOutcome {
+    client_id: Option<String>,
+}
+
+struct UploadAttachmentRequest {
+    index: Option<usize>,
+    platform: String,
+    account_id: String,
+    thread_id: String,
+    file_path: PathBuf,
+    filename: String,
+    mime: String,
+    caption: String,
+}
+
+enum UiRequestKind {
+    Action(Value),
+    Upload(UploadAttachmentRequest),
+}
+
+struct UiActionRequest {
+    kind: UiRequestKind,
+    reply: SyncSender<ActionReply>,
+}
+
+const MAX_HTTP_HEADER_LINE: usize = 8 * 1024;
+const MAX_HTTP_HEADERS: usize = 64;
+const MAX_HTTP_ACTION_BODY: usize = 512 * 1024;
+const MAX_HTTP_UPLOAD_BODY: usize = 16 * 1024 * 1024;
+const MAX_HTTP_CONCURRENT_CONNS: usize = 32;
+
+fn parse_query_param<'a>(target: &'a str, key: &str) -> Option<&'a str> {
+    let (_, query) = target.split_once('?')?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn default_upload_name_for_mime(mime: &str) -> &'static str {
+    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    match base.as_str() {
+        "image/png" => "image.png",
+        "image/jpeg" | "image/jpg" => "image.jpg",
+        "image/webp" => "image.webp",
+        "image/gif" => "image.gif",
+        "video/mp4" => "video.mp4",
+        "video/webm" => "video.webm",
+        "audio/mpeg" | "audio/mp3" => "audio.mp3",
+        "audio/ogg" => "audio.ogg",
+        "audio/wav" => "audio.wav",
+        "application/pdf" => "document.pdf",
+        _ => "attachment.bin",
+    }
+}
+
+fn sanitize_upload_filename(raw: &str, mime: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.trim().is_empty())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        return default_upload_name_for_mime(mime).to_owned();
+    }
+    // Preserve file extension when truncating long names.
+    let (stem, ext) = match trimmed.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() && e.len() <= 16 && e.is_ascii() => {
+            (s.trim_end_matches('.'), Some(e))
+        }
+        _ => (trimmed, None),
+    };
+    let stem_clean: String = stem.chars().take(96).collect();
+    let stem_clean = stem_clean.trim().trim_matches('.');
+    if stem_clean.is_empty() {
+        return default_upload_name_for_mime(mime).to_owned();
+    }
+    match ext {
+        Some(e) => format!("{stem_clean}.{e}"),
+        None => stem_clean.to_owned(),
+    }
+}
+
+fn classify_attachment_kind(mime: &str, filename: &str) -> &'static str {
+    let lower_mime = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let lower_ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower_mime.starts_with("image/")
+        || matches!(
+            lower_ext.as_str(),
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+        )
+    {
+        "image"
+    } else if lower_mime.starts_with("video/")
+        || matches!(lower_ext.as_str(), "mp4" | "mov" | "webm" | "mkv")
+    {
+        "video"
+    } else if lower_mime.starts_with("audio/")
+        || matches!(lower_ext.as_str(), "mp3" | "m4a" | "ogg" | "wav" | "aac")
+    {
+        "audio"
+    } else {
+        "file"
+    }
+}
+
+fn is_owned_upload_path(data_dir: &Path, path: &Path) -> bool {
+    let uploads_dir = data_dir.join("uploads");
+    path.parent() == Some(uploads_dir.as_path())
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.is_empty() && n != "." && n != ".." && !n.contains(['/', '\\']))
+}
+
+fn is_allowed_host(host: &str, port: u16) -> bool {
+    if host.is_empty() {
+        return true;
+    }
+    let lower = host.to_ascii_lowercase();
+    lower == format!("127.0.0.1:{port}")
+        || lower == format!("localhost:{port}")
+        || lower == format!("[::1]:{port}")
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n > max_bytes || buf.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP line too long",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: Option<&str>,
+    extra_headers: &str,
+    body: &[u8],
+) {
+    let mut head = format!(
+        "HTTP/1.1 {status}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n"
+    );
+    if let Some(ct) = content_type {
+        head.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if !extra_headers.is_empty() {
+        head.push_str(extra_headers);
+    }
+    head.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    let _ = stream.write_all(head.as_bytes());
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
+}
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+}
+
+fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn bgra_to_bmp_data_url(bgra: &[u8], w: u32, h: u32) -> Option<String> {
+    if w == 0 || h == 0 || bgra.len() < (w as usize * h as usize * 4) {
+        return None;
+    }
+    // Skip completely empty/black captures (e.g. protected or cloaked windows)
+    let mut has_signal = false;
+    for px in bgra.chunks_exact(4).step_by(17) {
+        if px[0] > 6 || px[1] > 6 || px[2] > 6 {
+            has_signal = true;
+            break;
+        }
+    }
+    if !has_signal {
+        return None;
+    }
+    let row_stride = ((w as usize * 3) + 3) & !3;
+    let pixel_bytes = row_stride * h as usize;
+    let file_size = 54 + pixel_bytes;
+    let mut bmp = Vec::with_capacity(file_size);
+    // BITMAPFILEHEADER (14 bytes)
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(file_size as u32).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes, top-down negative height)
+    bmp.extend_from_slice(&40u32.to_le_bytes());
+    bmp.extend_from_slice(&(w as i32).to_le_bytes());
+    bmp.extend_from_slice(&(-(h as i32)).to_le_bytes());
+    bmp.extend_from_slice(&1u16.to_le_bytes());
+    bmp.extend_from_slice(&24u16.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    bmp.extend_from_slice(&2835u32.to_le_bytes());
+    bmp.extend_from_slice(&2835u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    let pad = row_stride - w as usize * 3;
+    for y in 0..h as usize {
+        let row = y * w as usize * 4;
+        for x in 0..w as usize {
+            let i = row + x * 4;
+            bmp.push(bgra[i]);
+            bmp.push(bgra[i + 1]);
+            bmp.push(bgra[i + 2]);
+        }
+        for _ in 0..pad {
+            bmp.push(0);
+        }
+    }
+    Some(format!(
+        "data:image/bmp;base64,{}",
+        encode_base64_standard(&bmp)
+    ))
+}
+
+unsafe fn capture_rect_thumbnail(x: i32, y: i32, sw: i32, sh: i32) -> Option<String> {
+    if sw < 2 || sh < 2 || sw > 16384 || sh > 16384 {
+        return None;
+    }
+    let scale = (200.0_f64 / sw as f64).min(112.0_f64 / sh as f64).min(1.0);
+    let tw = ((sw as f64 * scale).round() as i32).clamp(32, 200) & !1;
+    let th = ((sh as f64 * scale).round() as i32).clamp(24, 112) & !1;
+    let screen_dc = GetDC(null_mut());
+    if screen_dc.is_null() {
+        return None;
+    }
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    if mem_dc.is_null() {
+        ReleaseDC(null_mut(), screen_dc);
+        return None;
+    }
+    let mut info: BITMAPINFO = mem::zeroed();
+    info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = tw;
+    info.bmiHeader.biHeight = -th;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    let mut bits: *mut c_void = null_mut();
+    let bmp = CreateDIBSection(screen_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    let mut result = None;
+    if !bmp.is_null() && !bits.is_null() {
+        let old = SelectObject(mem_dc, bmp);
+        SetStretchBltMode(mem_dc, HALFTONE as i32);
+        let ok = StretchBlt(mem_dc, 0, 0, tw, th, screen_dc, x, y, sw, sh, SRCCOPY) != 0;
+        GdiFlush();
+        if ok {
+            let slice = std::slice::from_raw_parts(bits as *const u8, (tw * th * 4) as usize);
+            result = bgra_to_bmp_data_url(slice, tw as u32, th as u32);
+        }
+        SelectObject(mem_dc, old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(mem_dc);
+    ReleaseDC(null_mut(), screen_dc);
+    result
+}
+
+unsafe fn capture_window_thumbnail(hwnd: HWND, sw: i32, sh: i32) -> Option<String> {
+    if sw < 2 || sh < 2 || sw > 16384 || sh > 16384 {
+        return None;
+    }
+    let scale = (200.0_f64 / sw as f64).min(112.0_f64 / sh as f64).min(1.0);
+    let tw = ((sw as f64 * scale).round() as i32).clamp(32, 200) & !1;
+    let th = ((sh as f64 * scale).round() as i32).clamp(24, 112) & !1;
+    let screen_dc = GetDC(null_mut());
+    if screen_dc.is_null() {
+        return None;
+    }
+    let src_dc = CreateCompatibleDC(screen_dc);
+    let dst_dc = CreateCompatibleDC(screen_dc);
+    let src_bmp = CreateCompatibleBitmap(screen_dc, sw, sh);
+    let mut result = None;
+    if !src_dc.is_null() && !dst_dc.is_null() && !src_bmp.is_null() {
+        let old_src = SelectObject(src_dc, src_bmp);
+        let printed = PrintWindow(hwnd, src_dc, 2) != 0 || PrintWindow(hwnd, src_dc, 0) != 0;
+        if printed {
+            let mut info: BITMAPINFO = mem::zeroed();
+            info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = tw;
+            info.bmiHeader.biHeight = -th;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut c_void = null_mut();
+            let dst_bmp =
+                CreateDIBSection(screen_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if !dst_bmp.is_null() && !bits.is_null() {
+                let old_dst = SelectObject(dst_dc, dst_bmp);
+                SetStretchBltMode(dst_dc, HALFTONE as i32);
+                let ok = StretchBlt(dst_dc, 0, 0, tw, th, src_dc, 0, 0, sw, sh, SRCCOPY) != 0;
+                GdiFlush();
+                if ok {
+                    let slice =
+                        std::slice::from_raw_parts(bits as *const u8, (tw * th * 4) as usize);
+                    result = bgra_to_bmp_data_url(slice, tw as u32, th as u32);
+                }
+                SelectObject(dst_dc, old_dst);
+                DeleteObject(dst_bmp);
+            }
+        }
+        SelectObject(src_dc, old_src);
+    }
+    if !src_bmp.is_null() {
+        DeleteObject(src_bmp);
+    }
+    if !dst_dc.is_null() {
+        DeleteDC(dst_dc);
+    }
+    if !src_dc.is_null() {
+        DeleteDC(src_dc);
+    }
+    ReleaseDC(null_mut(), screen_dc);
+    result
+}
+
+fn enumerate_screen_sources(self_hwnd: isize) -> Value {
+    struct MonEntry {
+        rect: RECT,
+        primary: bool,
+    }
+    unsafe extern "system" fn enum_mon_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        data: LPARAM,
+    ) -> i32 {
+        let list = &mut *(data as *mut Vec<MonEntry>);
+        let mut info: MONITORINFO = mem::zeroed();
+        info.cbSize = mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            list.push(MonEntry {
+                rect: info.rcMonitor,
+                primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+            });
+        }
+        1
+    }
+    struct WinCtx {
+        self_hwnd: isize,
+        out: Vec<Value>,
+    }
+    unsafe extern "system" fn enum_win_cb(hwnd: HWND, data: LPARAM) -> i32 {
+        let ctx = &mut *(data as *mut WinCtx);
+        if ctx.out.len() >= 40 {
+            return 0;
+        }
+        if hwnd as isize == ctx.self_hwnd {
+            return 1;
+        }
+        if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return 1;
+        }
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_TOOLWINDOW) != 0 {
+            return 1;
+        }
+        let mut title_buf = [0u16; 256];
+        let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if len <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&title_buf[..len as usize])
+            .trim()
+            .to_owned();
+        if title.is_empty()
+            || title == "Program Manager"
+            || title == "Windows Input Experience"
+            || title == "Default IME"
+        {
+            return 1;
+        }
+        let mut rc: RECT = mem::zeroed();
+        if GetWindowRect(hwnd, &mut rc) == 0 {
+            return 1;
+        }
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w < 160 || h < 100 {
+            return 1;
+        }
+        let thumb = if ctx.out.len() < 16 {
+            capture_window_thumbnail(hwnd, w, h)
+        } else {
+            None
+        };
+        let mut entry = json!({
+            "id": format!("window:0x{:x}", hwnd as usize),
+            "kind": "window",
+            "title": title,
+            "width": w,
+            "height": h,
+        });
+        if let Some(t) = thumb {
+            entry["thumbnail"] = Value::String(t);
+        }
+        ctx.out.push(entry);
+        1
+    }
+
+    let mut monitors: Vec<MonEntry> = Vec::new();
+    let mut win_ctx = WinCtx {
+        self_hwnd,
+        out: Vec::new(),
+    };
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(enum_mon_cb),
+            (&mut monitors as *mut Vec<MonEntry>) as LPARAM,
+        );
+        EnumWindows(
+            Some(enum_win_cb),
+            (&mut win_ctx as *mut WinCtx) as LPARAM,
+        );
+    }
+    monitors.sort_by_key(|m| (!m.primary, m.rect.left, m.rect.top));
+
+    let mut mon_json: Vec<Value> = Vec::new();
+    for (idx, m) in monitors.iter().enumerate() {
+        let w = (m.rect.right - m.rect.left).max(0);
+        let h = (m.rect.bottom - m.rect.top).max(0);
+        let label = if m.primary {
+            format!("Màn hình {} (Chính)", idx + 1)
+        } else {
+            format!("Màn hình {}", idx + 1)
+        };
+        let thumb = unsafe { capture_rect_thumbnail(m.rect.left, m.rect.top, w, h) };
+        let mut entry = json!({
+            "id": format!("monitor:{idx}"),
+            "kind": "monitor",
+            "title": label,
+            "width": w,
+            "height": h,
+            "primary": m.primary,
+        });
+        if let Some(t) = thumb {
+            entry["thumbnail"] = Value::String(t);
+        }
+        mon_json.push(entry);
+    }
+    if mon_json.is_empty() {
+        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(0);
+        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(0);
+        let thumb = unsafe { capture_rect_thumbnail(0, 0, w, h) };
+        let mut entry = json!({
+            "id": "desktop",
+            "kind": "monitor",
+            "title": "Toàn màn hình chính",
+            "width": w,
+            "height": h,
+            "primary": true,
+        });
+        if let Some(t) = thumb {
+            entry["thumbnail"] = Value::String(t);
+        }
+        mon_json.push(entry);
+    } else if mon_json.len() > 1 {
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(0);
+        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(0);
+        let thumb = unsafe { capture_rect_thumbnail(vx, vy, vw, vh) };
+        let mut entry = json!({
+            "id": "virtual",
+            "kind": "monitor",
+            "title": "Tất cả màn hình",
+            "width": vw,
+            "height": vh,
+            "primary": false,
+        });
+        if let Some(t) = thumb {
+            entry["thumbnail"] = Value::String(t);
+        }
+        mon_json.push(entry);
+    }
+
+    json!({
+        "ok": true,
+        "monitors": mon_json,
+        "windows": win_ctx.out,
+    })
+}
+
+fn read_cached_snapshot(shared_state: &SharedState) -> (u64, Arc<String>) {
+    shared_state
+        .lock()
+        .map(|s| (s.rev, Arc::clone(&s.json)))
+        .unwrap_or_else(|_| (0, Arc::new("{}".to_owned())))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_http_client(
+    mut stream: TcpStream,
+    port: u16,
+    root: &Path,
+    data_dir: &Path,
+    token: &str,
+    shared_state: &SharedState,
+    action_tx: &Sender<UiActionRequest>,
+    mcall_video: &Arc<McallVideoHub>,
+    hwnd_val: isize,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let Ok(read_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(read_stream);
+    let Ok(Some(req_line)) = read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE) else {
+        return;
+    };
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
+    if parts.len() < 2 {
+        return;
+    }
+    let (method, target) = (parts[0], parts[1]);
+
+    let mut content_len: Option<usize> = None;
+    let mut content_type_header = String::new();
+    let mut header_token = String::new();
+    let mut host_header = String::new();
+    let mut if_none_match = String::new();
+    let mut header_count = 0usize;
+    loop {
+        let line = match read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE) {
+            Ok(Some(l)) => l,
+            Ok(None) => break,
+            Err(_) => {
+                write_http_response(&mut stream, "431 Request Header Fields Too Large", None, "", b"");
+                return;
+            }
+        };
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            write_http_response(&mut stream, "431 Request Header Fields Too Large", None, "", b"");
+            return;
+        }
+        if let Some((name, val)) = line.split_once(':') {
+            let name_lower = name.trim().to_ascii_lowercase();
+            let val_trim = val.trim();
+            match name_lower.as_str() {
+                "content-length" => {
+                    content_len = val_trim.parse::<usize>().ok();
+                }
+                "content-type" => {
+                    content_type_header = val_trim.to_owned();
+                }
+                "x-chathub-token" => {
+                    header_token = val_trim.to_owned();
+                }
+                "host" => {
+                    host_header = val_trim.to_owned();
+                }
+                "if-none-match" => {
+                    if_none_match = val_trim.to_owned();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !is_allowed_host(&host_header, port) {
+        write_http_response(&mut stream, "403 Forbidden", None, "", b"");
+        return;
+    }
+
+    let query_token_ok = parse_query_param(target, "token") == Some(token);
+    if !query_token_ok && header_token != token {
+        write_http_response(&mut stream, "403 Forbidden", None, "", b"");
+        return;
+    }
+
+    let path = target.split('?').next().unwrap_or("/");
+    if method == "GET" && path == "/" {
+        let dev_ui = std::env::var("CHATHUB_DEV_UI").as_deref() == Ok("1");
+        let html_owned;
+        let bytes = if dev_ui {
+            html_owned = std::fs::read_to_string(root.join("src/ui.html"))
+                .unwrap_or_else(|_| EMBEDDED_UI_HTML.to_owned());
+            html_owned.as_bytes()
+        } else {
+            EMBEDDED_UI_HTML.as_bytes()
+        };
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            Some("text/html; charset=utf-8"),
+            "",
+            bytes,
+        );
+    } else if method == "GET" && path == "/api/state" {
+        let req_rev = parse_query_param(target, "rev")
+            .and_then(|v| v.parse::<u64>().ok())
+            .or_else(|| {
+                if_none_match
+                    .trim()
+                    .trim_matches('"')
+                    .parse::<u64>()
+                    .ok()
+            });
+        let (cur_rev, json_body) = read_cached_snapshot(shared_state);
+        let etag = format!("ETag: \"{cur_rev}\"\r\n");
+        if req_rev == Some(cur_rev) && cur_rev > 0 {
+            write_http_response(&mut stream, "304 Not Modified", None, &etag, b"");
+        } else {
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                Some("application/json; charset=utf-8"),
+                &etag,
+                json_body.as_bytes(),
+            );
+        }
+    } else if method == "GET" && path == "/api/screen_sources" {
+        let payload = enumerate_screen_sources(hwnd_val).to_string();
+        write_http_response(
+            &mut stream,
+            "200 OK",
+            Some("application/json; charset=utf-8"),
+            "",
+            payload.as_bytes(),
+        );
+    } else if method == "GET" && path == "/api/qr" {
+        let qr_path = data_dir.join("zalo-qr.png");
+        if let Ok(bytes) = std::fs::read(qr_path) {
+            write_http_response(&mut stream, "200 OK", Some("image/png"), "", &bytes);
+        } else {
+            write_http_response(&mut stream, "404 Not Found", None, "", b"");
+        }
+    } else if method == "GET" && path == "/api/mcall/video/remote" {
+        mcall_video.serve_mjpeg(&mut stream, false);
+    } else if method == "GET" && path == "/api/mcall/video/local" {
+        mcall_video.serve_mjpeg(&mut stream, true);
+    } else if method == "GET" && path == "/api/media" {
+        let raw_url = parse_query_param(target, "url")
+            .map(percent_decode)
+            .unwrap_or_default();
+        let parsed = match validate_media_proxy_url(&raw_url) {
+            Ok(p) => p,
+            Err(msg) => {
+                let body = json!({"ok": false, "error": msg}).to_string();
+                write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    Some("application/json; charset=utf-8"),
+                    "",
+                    body.as_bytes(),
+                );
+                return;
+            }
+        };
+        match fetch_allowlisted_media(&parsed) {
+            Ok((content_type, bytes)) => {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=300\r\nX-Content-Type-Options: nosniff\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                if !bytes.is_empty() {
+                    let _ = stream.write_all(&bytes);
+                }
+            }
+            Err(_) => {
+                write_http_response(&mut stream, "502 Bad Gateway", None, "", b"");
+            }
+        }
+    } else if method == "POST" && path == "/api/action" {
+        let (cur_rev, _) = read_cached_snapshot(shared_state);
+        let Some(len) = content_len else {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Thiếu Content-Length hợp lệ."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        };
+        if len == 0 || len > MAX_HTTP_ACTION_BODY {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Dữ liệu yêu cầu trống hoặc vượt giới hạn 512 KiB."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+        let mut body_bytes = vec![0u8; len];
+        if reader.read_exact(&mut body_bytes).is_err() {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Không đọc đủ dữ liệu yêu cầu."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(&body_bytes) else {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "JSON yêu cầu không hợp lệ."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        };
+        if !val.is_object() {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "JSON yêu cầu phải là đối tượng."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<ActionReply>(1);
+        if action_tx
+            .send(UiActionRequest {
+                kind: UiRequestKind::Action(val),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Ứng dụng đang đóng."}).to_string();
+            write_http_response(&mut stream, "503 Service Unavailable", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+        if hwnd_val != 0 {
+            unsafe {
+                PostMessageW(hwnd_val as HWND, WM_TIMER, TIMER, 0);
+            }
+        }
+        match reply_rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(reply) => {
+                let resp = reply.to_json().to_string();
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    Some("application/json; charset=utf-8"),
+                    "",
+                    resp.as_bytes(),
+                );
+            }
+            Err(_) => {
+                let (latest_rev, _) = read_cached_snapshot(shared_state);
+                let resp = json!({"ok": false, "rev": latest_rev, "error": "Giao diện tạm thời bận, vui lòng thử lại."}).to_string();
+                write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    Some("application/json; charset=utf-8"),
+                    "",
+                    resp.as_bytes(),
+                );
+            }
+        }
+    } else if method == "POST" && path == "/api/upload" {
+        let (cur_rev, _) = read_cached_snapshot(shared_state);
+        let Some(len) = content_len else {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Thiếu Content-Length hợp lệ."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        };
+        if len == 0 {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Tệp đính kèm trống."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+        if len > MAX_HTTP_UPLOAD_BODY {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Tệp đính kèm vượt giới hạn 16 MiB."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+        let platform = parse_query_param(target, "platform")
+            .map(percent_decode)
+            .unwrap_or_default();
+        let account_id = parse_query_param(target, "account_id")
+            .map(percent_decode)
+            .unwrap_or_default();
+        let thread_id = parse_query_param(target, "thread_id")
+            .map(percent_decode)
+            .unwrap_or_default();
+        let index = parse_query_param(target, "index").and_then(|v| v.parse::<usize>().ok());
+        if index.is_none()
+            && (!matches!(platform.as_str(), "zalo" | "messenger") || thread_id.is_empty())
+        {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Thiếu thông tin hội thoại đích."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+        let mime = parse_query_param(target, "mime")
+            .map(percent_decode)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let ct = content_type_header.split(';').next().unwrap_or("").trim();
+                (!ct.is_empty()).then(|| ct.to_owned())
+            })
+            .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let raw_filename = parse_query_param(target, "filename")
+            .map(percent_decode)
+            .unwrap_or_default();
+        let safe_name = sanitize_upload_filename(&raw_filename, &mime);
+        let caption = parse_query_param(target, "caption")
+            .map(percent_decode)
+            .unwrap_or_default();
+
+        let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(15)));
+        let uploads_dir = data_dir.join("uploads");
+        if std::fs::create_dir_all(&uploads_dir).is_err() {
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Không tạo được thư mục lưu tệp tạm."}).to_string();
+            write_http_response(&mut stream, "500 Internal Server Error", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+        let rand_hex = secure::random_token_hex(12).unwrap_or_else(|_| {
+            format!(
+                "{:x}{:x}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            )
+        });
+        let file_path = uploads_dir.join(format!("{rand_hex}_{safe_name}"));
+        let write_ok = (|| -> io::Result<()> {
+            let mut file = std::fs::File::create(&file_path)?;
+            let mut remaining = len;
+            let mut buf = [0u8; 64 * 1024];
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len());
+                let n = reader.read(&mut buf[..to_read])?;
+                if n == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated upload body",
+                    ));
+                }
+                file.write_all(&buf[..n])?;
+                remaining -= n;
+            }
+            file.flush()?;
+            Ok(())
+        })();
+        if write_ok.is_err() {
+            let _ = std::fs::remove_file(&file_path);
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Không đọc hoặc lưu đủ dữ liệu tệp đính kèm."}).to_string();
+            write_http_response(&mut stream, "400 Bad Request", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<ActionReply>(1);
+        if action_tx
+            .send(UiActionRequest {
+                kind: UiRequestKind::Upload(UploadAttachmentRequest {
+                    index,
+                    platform,
+                    account_id,
+                    thread_id,
+                    file_path: file_path.clone(),
+                    filename: safe_name,
+                    mime,
+                    caption,
+                }),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&file_path);
+            let body = json!({"ok": false, "rev": cur_rev, "error": "Ứng dụng đang đóng."}).to_string();
+            write_http_response(&mut stream, "503 Service Unavailable", Some("application/json; charset=utf-8"), "", body.as_bytes());
+            return;
+        }
+        if hwnd_val != 0 {
+            unsafe {
+                PostMessageW(hwnd_val as HWND, WM_TIMER, TIMER, 0);
+            }
+        }
+        match reply_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(reply) => {
+                let resp = reply.to_json().to_string();
+                write_http_response(
+                    &mut stream,
+                    "200 OK",
+                    Some("application/json; charset=utf-8"),
+                    "",
+                    resp.as_bytes(),
+                );
+            }
+            Err(_) => {
+                let (latest_rev, _) = read_cached_snapshot(shared_state);
+                let resp = json!({"ok": false, "rev": latest_rev, "error": "Giao diện tạm thời bận, vui lòng thử lại."}).to_string();
+                write_http_response(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    Some("application/json; charset=utf-8"),
+                    "",
+                    resp.as_bytes(),
+                );
+            }
+        }
+    } else {
+        write_http_response(&mut stream, "404 Not Found", None, "", b"");
+    }
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn start_ui_server(
+    root: PathBuf,
+    data_dir: PathBuf,
+    token: String,
+    shared_state: SharedState,
+    action_tx: Sender<UiActionRequest>,
+    mcall_video: Arc<McallVideoHub>,
+    hwnd_val: isize,
+) -> Option<u16> {
     let listener = TcpListener::bind("127.0.0.1:0").ok()?;
     let port = listener.local_addr().ok()?.port();
+    let root = Arc::new(root);
+    let data_dir = Arc::new(data_dir);
+    let token = Arc::new(token);
+    let active_conns = Arc::new(AtomicUsize::new(0));
     thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-            let mut reader = BufReader::new(&stream);
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).is_err() || req_line.is_empty() { continue; }
-            let parts: Vec<&str> = req_line.split_whitespace().collect();
-            if parts.len() < 2 { continue; }
-            let (method, target) = (parts[0], parts[1]);
-
-            let mut content_len = 0usize;
-            let mut header_token = String::new();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).is_err() || line == "\r\n" || line.is_empty() { break; }
-                let lower = line.to_ascii_lowercase();
-                if let Some(rest) = lower.strip_prefix("content-length:") {
-                    content_len = rest.trim().parse().unwrap_or(0);
-                } else if lower.starts_with("x-chathub-token:") {
-                    header_token = line["x-chathub-token:".len()..].trim().to_string();
-                }
-            }
-
-            let query_token_ok = target.contains(&format!("token={token}"));
-            let auth_ok = query_token_ok || header_token == token;
-            if !auth_ok {
-                let mut w = &stream;
-                let _ = w.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        for mut stream in listener.incoming().flatten() {
+            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_HTTP_CONCURRENT_CONNS {
+                active_conns.fetch_sub(1, Ordering::AcqRel);
+                write_http_response(&mut stream, "503 Service Unavailable", None, "", b"");
                 continue;
             }
-
-            let path = target.split('?').next().unwrap_or("/");
-            if method == "GET" && path == "/" {
-                let html = std::fs::read_to_string(root.join("src/ui.html")).unwrap_or_else(|_| EMBEDDED_UI_HTML.to_string());
-                let bytes = html.as_bytes();
-                let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
-                let mut w = &stream;
-                let _ = w.write_all(header.as_bytes());
-                let _ = w.write_all(bytes);
-            } else if method == "GET" && path == "/api/state" {
-                let body = shared_state.lock().map(|s| s.to_string()).unwrap_or_else(|_| "{}".into());
-                let bytes = body.as_bytes();
-                let header = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
-                let mut w = &stream;
-                let _ = w.write_all(header.as_bytes());
-                let _ = w.write_all(bytes);
-            } else if method == "GET" && path == "/api/qr" {
-                let qr_path = data_dir.join("zalo-qr.png");
-                if let Ok(bytes) = std::fs::read(qr_path) {
-                    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
-                    let mut w = &stream;
-                    let _ = w.write_all(header.as_bytes());
-                    let _ = w.write_all(&bytes);
-                } else {
-                    let mut w = &stream;
-                    let _ = w.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-                }
-            } else if method == "POST" && path == "/api/action" {
-                let mut body = vec![0u8; content_len.min(65536)];
-                if reader.read_exact(&mut body).is_ok() {
-                    if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                        let _ = tx.send(json!({"event": "_ui_action", "payload": val}));
-                        unsafe { PostMessageW(hwnd_val as HWND, WM_TIMER, TIMER, 0); }
-                    }
-                }
-                let mut w = &stream;
-                let _ = w.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}");
-            } else {
-                let mut w = &stream;
-                let _ = w.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            }
+            let guard = ActiveConnGuard(Arc::clone(&active_conns));
+            let root = Arc::clone(&root);
+            let data_dir = Arc::clone(&data_dir);
+            let token = Arc::clone(&token);
+            let shared_state = Arc::clone(&shared_state);
+            let action_tx = action_tx.clone();
+            let mcall_video = Arc::clone(&mcall_video);
+            thread::spawn(move || {
+                let _guard = guard;
+                handle_http_client(
+                    stream,
+                    port,
+                    &root,
+                    &data_dir,
+                    &token,
+                    &shared_state,
+                    &action_tx,
+                    &mcall_video,
+                    hwnd_val,
+                );
+            });
         }
     });
     Some(port)
 }
 
 // ================= GDI+ FALLBACK HELPERS =================
-unsafe fn create_rounded_path(x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, br: f32, bl: f32) -> *mut c_void {
+#[derive(Clone, Copy)]
+struct CornerRadii {
+    tl: f32,
+    tr: f32,
+    br: f32,
+    bl: f32,
+}
+
+impl CornerRadii {
+    fn uniform(r: f32) -> Self {
+        Self { tl: r, tr: r, br: r, bl: r }
+    }
+}
+
+unsafe fn create_rounded_path(x: f32, y: f32, w: f32, h: f32, radii: CornerRadii) -> *mut c_void {
     let mut path = null_mut();
     if GdipCreatePath(0, &mut path) != 0 || path.is_null() { return null_mut(); }
     let max_r = (w.min(h) * 0.5).max(0.0);
-    let (tl, tr, br, bl) = (tl.min(max_r), tr.min(max_r), br.min(max_r), bl.min(max_r));
+    let (tl, tr, br, bl) = (radii.tl.min(max_r), radii.tr.min(max_r), radii.br.min(max_r), radii.bl.min(max_r));
     if tl > 0.5 { GdipAddPathArc(path, x, y, tl * 2.0, tl * 2.0, 180.0, 90.0); }
     else { GdipAddPathLine(path, x, y, x, y); }
     if tr > 0.5 { GdipAddPathArc(path, x + w - tr * 2.0, y, tr * 2.0, tr * 2.0, 270.0, 90.0); }
@@ -391,14 +1958,14 @@ unsafe fn create_rounded_path(x: f32, y: f32, w: f32, h: f32, tl: f32, tr: f32, 
     path
 }
 
-unsafe fn aa_box_corners(dc: HDC, r: RECT, fill: Option<u32>, border: Option<(u32, f32)>, tl: f32, tr: f32, br: f32, bl: f32) {
+unsafe fn aa_box_corners(dc: HDC, r: RECT, fill: Option<u32>, border: Option<(u32, f32)>, radii: CornerRadii) {
     let w = (r.right - r.left) as f32;
     let h = (r.bottom - r.top) as f32;
     if w <= 0.0 || h <= 0.0 { return; }
     let mut g = null_mut();
     if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() { return; }
     GdipSetSmoothingMode(g, 4);
-    let path = create_rounded_path(r.left as f32 + 0.5, r.top as f32 + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), tl, tr, br, bl);
+    let path = create_rounded_path(r.left as f32 + 0.5, r.top as f32 + 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0), radii);
     if !path.is_null() {
         if let Some(color) = fill {
             let mut brush = null_mut();
@@ -420,8 +1987,7 @@ unsafe fn aa_box_corners(dc: HDC, r: RECT, fill: Option<u32>, border: Option<(u3
 }
 
 unsafe fn aa_round(dc: HDC, r: RECT, fill: Option<u32>, border: Option<(u32, f32)>, radius: i32) {
-    let rad = radius as f32;
-    aa_box_corners(dc, r, fill, border, rad, rad, rad, rad);
+    aa_box_corners(dc, r, fill, border, CornerRadii::uniform(radius as f32));
 }
 
 unsafe fn aa_circle(dc: HDC, r: RECT, fill: u32, border: Option<(u32, f32)>) {
@@ -490,10 +2056,13 @@ unsafe fn draw_avatar_with_badge(dc: HDC, r: RECT, name: &str, platform: &str, f
 }
 
 unsafe fn dpi() -> i32 {
-    let dc = GetDC(null_mut());
-    let value = GetDeviceCaps(dc, LOGPIXELSX as i32).max(96);
-    ReleaseDC(null_mut(), dc);
-    value
+    static CACHED_DPI: OnceLock<i32> = OnceLock::new();
+    *CACHED_DPI.get_or_init(|| {
+        let dc = GetDC(null_mut());
+        let value = GetDeviceCaps(dc, LOGPIXELSX as i32).max(96);
+        ReleaseDC(null_mut(), dc);
+        value
+    })
 }
 unsafe fn scale(value: i32) -> i32 { value * dpi() / 96 }
 unsafe fn ui_font(size: i32, weight: i32) -> HFONT {
@@ -516,6 +2085,8 @@ struct ChatViewState {
     fonts: UiFonts,
     has_thread: bool,
     platform: String,
+    account_id: String,
+    thread_id: String,
     title: String,
     account: String,
     online: bool,
@@ -751,7 +2322,7 @@ unsafe fn paint_chat_view(hwnd: HWND) {
                 let av = RECT { left: prev_r.left + scale(14), top: prev_r.top + scale(16), right: prev_r.left + scale(46), bottom: prev_r.top + scale(48) };
                 draw_avatar_with_badge(dc, av, "Nguyễn An", "zalo", &fonts);
                 let in_bub = RECT { left: prev_r.left + scale(56), top: prev_r.top + scale(14), right: (prev_r.left + prev_r.right) / 2 + scale(80), bottom: prev_r.top + scale(78) };
-                aa_box_corners(dc, in_bub, Some(WHITE), Some((BORDER_STRONG, 1.0)), scale(4) as f32, scale(14) as f32, scale(14) as f32, scale(14) as f32);
+                aa_box_corners(dc, in_bub, Some(WHITE), Some((BORDER_STRONG, 1.0)), CornerRadii { tl: scale(4) as f32, tr: scale(14) as f32, br: scale(14) as f32, bl: scale(14) as f32 });
                 SelectObject(dc, fonts.tiny as HGDIOBJ);
                 draw_label(dc, "Nguyễn An  ·  Zalo", RECT { left: in_bub.left + scale(12), top: in_bub.top + scale(8), right: in_bub.right - scale(12), bottom: in_bub.top + scale(24) }, ZALO_BLUE, DT_SINGLELINE);
                 SelectObject(dc, fonts.small as HGDIOBJ);
@@ -761,7 +2332,7 @@ unsafe fn paint_chat_view(hwnd: HWND) {
 
                 let out_bub = RECT { left: prev_r.left + scale(96), top: in_bub.bottom + scale(10), right: prev_r.right - scale(16), bottom: in_bub.bottom + scale(64) };
                 if out_bub.bottom <= prev_r.bottom - scale(8) {
-                    aa_box_corners(dc, out_bub, Some(BUBBLE_OUT_META), None, scale(14) as f32, scale(14) as f32, scale(4) as f32, scale(14) as f32);
+                    aa_box_corners(dc, out_bub, Some(BUBBLE_OUT_META), None, CornerRadii { tl: scale(14) as f32, tr: scale(14) as f32, br: scale(4) as f32, bl: scale(14) as f32 });
                     SelectObject(dc, fonts.small as HGDIOBJ);
                     draw_label(dc, "Đã tích hợp tìm kiếm, lọc nhanh và trạng thái trực tiếp.", RECT { left: out_bub.left + scale(12), top: out_bub.top + scale(9), right: out_bub.right - scale(12), bottom: out_bub.bottom - scale(20) }, WHITE, DT_SINGLELINE | DT_END_ELLIPSIS);
                     SelectObject(dc, fonts.tiny as HGDIOBJ);
@@ -894,10 +2465,10 @@ unsafe fn paint_chat_view(hwnd: HWND) {
                 if m.own {
                     let fill_col = if lay.is_err { ERR_RED } else if is_zalo { BUBBLE_OUT_ZALO } else { BUBBLE_OUT_META };
                     let border = if is_selected { Some((INK, scale(2) as f32)) } else { None };
-                    aa_box_corners(dc, br, Some(fill_col), border, r_big, r_big, r_small, r_big);
+                    aa_box_corners(dc, br, Some(fill_col), border, CornerRadii { tl: r_big, tr: r_big, br: r_small, bl: r_big });
                 } else {
                     let border = if is_selected { (BRAND, scale(2) as f32) } else { (BORDER_STRONG, 1.0) };
-                    aa_box_corners(dc, br, Some(WHITE), Some(border), r_small, r_big, r_big, r_big);
+                    aa_box_corners(dc, br, Some(WHITE), Some(border), CornerRadii { tl: r_small, tr: r_big, br: r_big, bl: r_big });
                 }
 
                 if lay.show_sender {
@@ -943,18 +2514,56 @@ unsafe extern "system" fn chat_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             if let Some(st) = get_chat_state(hwnd) {
                 let hit = st.bubble_rects.iter().find(|(_, r)| x >= r.left && x <= r.right && y >= r.top && y <= r.bottom).map(|(i, _)| *i);
                 st.selected_msg = hit;
-                if msg == WM_LBUTTONDBLCLK {
-                    if let Some(idx) = hit {
-                        if let Some(m) = st.messages.get(idx) {
-                            to_copy = Some(m.text.clone());
-                            st.copied_msg = Some(idx);
-                        }
-                    }
+                if msg == WM_LBUTTONDBLCLK
+                    && let Some(idx) = hit
+                    && let Some(m) = st.messages.get(idx)
+                {
+                    to_copy = Some(m.text.clone());
+                    st.copied_msg = Some(idx);
                 }
             }
             if let Some(txt) = to_copy { let _ = copy_to_clipboard(hwnd, &txt); }
             InvalidateRect(hwnd, null(), 0);
             return 0;
+        }
+        WM_KEYDOWN => {
+            let vk = wp as u16;
+            let ctrl = (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0;
+            if ctrl && vk == b'C' as u16 {
+                let mut to_copy: Option<String> = None;
+                if let Some(st) = get_chat_state(hwnd)
+                    && let Some(idx) = st.selected_msg
+                    && let Some(m) = st.messages.get(idx)
+                {
+                    to_copy = Some(m.text.clone());
+                    st.copied_msg = Some(idx);
+                }
+                if let Some(txt) = to_copy {
+                    let _ = copy_to_clipboard(hwnd, &txt);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                return 0;
+            }
+            let mut r: RECT = mem::zeroed();
+            GetClientRect(hwnd, &mut r);
+            let page = (r.bottom - scale(40)).max(scale(80));
+            let delta = match vk {
+                VK_UP => Some(-scale(48)),
+                VK_DOWN => Some(scale(48)),
+                VK_PRIOR => Some(-page),
+                VK_NEXT => Some(page),
+                VK_HOME => Some(i32::MIN / 2),
+                VK_END => Some(i32::MAX / 2),
+                _ => None,
+            };
+            if let Some(step) = delta {
+                if let Some(st) = get_chat_state(hwnd) {
+                    let max_s = (st.content_height - r.bottom).max(0);
+                    st.scroll_y = st.scroll_y.saturating_add(step).clamp(0, max_s);
+                }
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
         }
         WM_MOUSEWHEEL => {
             let z = ((wp >> 16) & 0xffff) as i16 as i32;
@@ -1056,7 +2665,7 @@ unsafe fn draw_item(item: &DRAWITEMSTRUCT) {
     } else if item.CtlType == ODT_LISTBOX && item.itemID != u32::MAX {
         fill_rect_color(dc, r, WHITE);
         let len = SendMessageW(item.hwndItem, LB_GETTEXTLEN, item.itemID as usize, 0);
-        if len >= 0 && len < 200_000 {
+        if (0..200_000).contains(&len) {
             let mut value = vec![0u16; len as usize + 1];
             SendMessageW(item.hwndItem, LB_GETTEXT, item.itemID as usize, value.as_mut_ptr() as isize);
             let value = String::from_utf16_lossy(&value[..len as usize]);
@@ -1129,37 +2738,97 @@ unsafe fn control(parent: HWND, class: &str, label: &str, style: u32, id: usize)
 }
 unsafe fn message(parent: HWND, value: &str) { MessageBoxW(parent, wide(value).as_ptr(), wide("Chat Hub").as_ptr(), MB_OK | MB_ICONINFORMATION); }
 
-struct Worker { child: Child, commands: SyncSender<Value>, generation: u64, job: usize, profile: Option<PathBuf> }
+struct Worker {
+    child: Child,
+    commands: Option<SyncSender<Value>>,
+    generation: u64,
+    job: usize,
+    profile: Option<PathBuf>,
+}
+
 unsafe fn worker_job(process: HANDLE) -> std::io::Result<HANDLE> {
     let job = CreateJobObjectW(null(), null());
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = mem::zeroed();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if job.is_null() { return Err(std::io::Error::last_os_error()) }
-    if SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), mem::size_of_val(&limits) as u32) == 0 || AssignProcessToJobObject(job, process) == 0 {
-        let error = std::io::Error::last_os_error(); CloseHandle(job); return Err(error)
+    if job.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    if SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+        mem::size_of_val(&limits) as u32,
+    ) == 0
+        || AssignProcessToJobObject(job, process) == 0
+    {
+        let error = std::io::Error::last_os_error();
+        CloseHandle(job);
+        return Err(error);
     }
     Ok(job)
 }
+
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.commands.try_send(json!({"cmd":"shutdown"}));
-        for _ in 0..80 {
-            if matches!(self.child.try_wait(), Ok(Some(_))) { break }
-            thread::sleep(std::time::Duration::from_millis(50));
+        if let Some(cmds) = self.commands.take() {
+            let _ = cmds.try_send(json!({"cmd": "shutdown"}));
+            // Drop `cmds` right away so writer thread flushes shutdown and closes stdin (EOF).
         }
-        unsafe { if self.job != 0 { CloseHandle(self.job as HANDLE); self.job = 0; } }
-        let _ = self.child.kill(); let _ = self.child.wait();
-        if let Some(path) = &self.profile {
-            if path.file_name().is_some_and(|n| n.to_string_lossy().starts_with("messenger-login-")) {
-                if let Some(parent) = path.parent().and_then(|p| p.canonicalize().ok()) {
-                    for _ in 0..20 {
-                        let Ok(resolved) = path.canonicalize() else { break };
-                        if resolved.parent() != Some(parent.as_path()) { break }
-                        if std::fs::remove_dir_all(path).is_ok() { break }
-                        thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                }
+        for _ in 0..80 {
+            if matches!(self.child.try_wait(), Ok(Some(_))) {
+                break;
             }
+            thread::sleep(Duration::from_millis(50));
+        }
+        unsafe {
+            if self.job != 0 {
+                CloseHandle(self.job as HANDLE);
+                self.job = 0;
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(path) = &self.profile
+            && path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("messenger-login-"))
+            && let Some(parent) = path.parent().and_then(|p| p.canonicalize().ok())
+        {
+            for _ in 0..20 {
+                let Ok(resolved) = path.canonicalize() else {
+                    break;
+                };
+                if resolved.parent() != Some(parent.as_path()) {
+                    break;
+                }
+                if std::fs::remove_dir_all(path).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ZaloSyncState {
+    stage: String,
+    message: String,
+    reason: String,
+    can_retry: bool,
+    imported_threads: u64,
+    imported_messages: u64,
+}
+
+impl Default for ZaloSyncState {
+    fn default() -> Self {
+        Self {
+            stage: "idle".into(),
+            message: String::new(),
+            reason: String::new(),
+            can_retry: false,
+            imported_threads: 0,
+            imported_messages: 0,
         }
     }
 }
@@ -1183,128 +2852,454 @@ struct Auth {
 }
 
 struct App {
-    hwnd: HWND, list: HWND, chat: HWND, compose: HWND, search: HWND,
-    zalo_button: HWND, meta_button: HWND, send_button: HWND,
-    filter_all_btn: HWND, filter_meta_btn: HWND, filter_zalo_btn: HWND,
+    hwnd: HWND,
+    list: HWND,
+    chat: HWND,
+    compose: HWND,
+    search: HWND,
+    zalo_button: HWND,
+    meta_button: HWND,
+    send_button: HWND,
+    filter_all_btn: HWND,
+    filter_meta_btn: HWND,
+    filter_zalo_btn: HWND,
     filter_mode: u8,
     visible_threads: Vec<usize>,
     webview_host: *mut WebViewHost,
-    shared_state: Arc<Mutex<Value>>,
-    model: Model, selected: Option<usize>, workers: HashMap<String, Worker>, reaping: Vec<thread::JoinHandle<()>>, statuses: HashMap<String, String>, online: HashMap<String, bool>,
-    tx: Sender<Value>, rx: Receiver<Value>, root: PathBuf, data: PathBuf, job: HANDLE,
-    font: HFONT, extra_fonts: Vec<HFONT>, auth: Auth, generation: u64, request: u64, gdiplus: usize, dirty: bool,
+    ui_port: u16,
+    ui_token: String,
+    mcall_video: Arc<McallVideoHub>,
+    wv2_tx: Sender<MessengerWv2Event>,
+    wv2_rx: Receiver<MessengerWv2Event>,
+    messenger_login_host: Option<MessengerLoginHost>,
+    messenger_call_host: Option<MessengerCallHost>,
+    shared_state: SharedState,
+    state_rev: u64,
+    meta_sync_rev: u64,
+    zalo_sync_rev: u64,
+    zalo_sync: ZaloSyncState,
+    calls: CallManager,
+    active_accounts: HashMap<String, String>,
+    banner: String,
+    banner_seq: u64,
+    model: Model,
+    selected: Option<usize>,
+    workers: HashMap<String, Worker>,
+    reaping: Vec<thread::JoinHandle<()>>,
+    statuses: HashMap<String, String>,
+    online: HashMap<String, bool>,
+    tx: Sender<Value>,
+    rx: Receiver<Value>,
+    priority_tx: Sender<Value>,
+    priority_rx: Receiver<Value>,
+    action_rx: Receiver<UiActionRequest>,
+    root: PathBuf,
+    data: PathBuf,
+    job: HANDLE,
+    instance_mutex: HANDLE,
+    font: HFONT,
+    extra_fonts: Vec<HFONT>,
+    auth: Auth,
+    generation: u64,
+    request: u64,
+    gdiplus: usize,
+    notifications_enabled: bool,
+    tray_added: bool,
+    last_msg_notify: Option<Instant>,
+    last_unread_title: u32,
+    dirty: bool,
 }
 
-impl Drop for App {
-    fn drop(&mut self) {
-        self.workers.clear();
-        unsafe {
+impl App {
+    unsafe fn add_tray_icon(&mut self) {
+        if self.tray_added || self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
+            return;
+        }
+        let mut nid: NotifyIconDataW = mem::zeroed();
+        nid.cb_size = mem::size_of::<NotifyIconDataW>() as u32;
+        nid.hwnd = self.hwnd;
+        nid.u_id = TRAY_ICON_ID;
+        nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.u_callback_message = WM_TRAYICON;
+        nid.h_icon = LoadIconW(null_mut(), IDI_APPLICATION);
+        write_utf16_fixed(&mut nid.sz_tip, "ChatHub — Messenger & Zalo");
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+            self.tray_added = true;
+        }
+    }
+
+    unsafe fn remove_tray_icon(&mut self) {
+        if !self.tray_added || self.hwnd.is_null() {
+            return;
+        }
+        let mut nid: NotifyIconDataW = mem::zeroed();
+        nid.cb_size = mem::size_of::<NotifyIconDataW>() as u32;
+        nid.hwnd = self.hwnd;
+        nid.u_id = TRAY_ICON_ID;
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        self.tray_added = false;
+    }
+
+    unsafe fn show_tray_balloon(&mut self, title: &str, body: &str) {
+        if !self.notifications_enabled || self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
+            return;
+        }
+        if !self.tray_added {
+            self.add_tray_icon();
+        }
+        if !self.tray_added {
+            return;
+        }
+        let mut nid: NotifyIconDataW = mem::zeroed();
+        nid.cb_size = mem::size_of::<NotifyIconDataW>() as u32;
+        nid.hwnd = self.hwnd;
+        nid.u_id = TRAY_ICON_ID;
+        nid.u_flags = NIF_INFO;
+        nid.dw_info_flags = NIIF_INFO;
+        write_utf16_fixed(&mut nid.sz_info_title, title);
+        write_utf16_fixed(&mut nid.sz_info, body);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
+    unsafe fn sync_window_title(&mut self) {
+        let total_unread = self
+            .model
+            .threads
+            .iter()
+            .map(|t| t.unread_count)
+            .fold(0u32, u32::saturating_add);
+        if total_unread != self.last_unread_title {
+            self.last_unread_title = total_unread;
+            if !self.hwnd.is_null() && IsWindow(self.hwnd) != 0 {
+                text(self.hwnd, &format_window_title(total_unread));
+            }
+        }
+    }
+
+    unsafe fn notify_live_message(
+        &mut self,
+        platform: &str,
+        thread_idx: usize,
+        sender: &str,
+        body: &str,
+    ) {
+        if !self.notifications_enabled {
+            return;
+        }
+        let window_focused = !self.hwnd.is_null()
+            && IsWindow(self.hwnd) != 0
+            && GetForegroundWindow() == self.hwnd
+            && IsIconic(self.hwnd) == 0;
+        let viewing_this_thread = window_focused && self.selected == Some(thread_idx);
+        if viewing_this_thread {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_msg_notify
+            && now.duration_since(last) < MSG_NOTIFY_COOLDOWN
+        {
+            return;
+        }
+        self.last_msg_notify = Some(now);
+        let plat_label = if platform == "zalo" { "Zalo" } else { "Messenger" };
+        let title = format!("{sender} ({plat_label})");
+        let snippet = if body.trim().is_empty() {
+            "Bạn có tin nhắn mới"
+        } else {
+            body.trim()
+        };
+        self.show_tray_balloon(&title, snippet);
+        self.flash_if_unfocused();
+    }
+
+    unsafe fn notify_incoming_call(&mut self, caller: &str, mode: CallMode) {
+        if !self.notifications_enabled {
+            return;
+        }
+        let mode_label = if mode == CallMode::Video { "video" } else { "thoại" };
+        let body = format!("📞 Cuộc gọi {mode_label} đến từ {caller}");
+        self.show_tray_balloon("Cuộc gọi đến — ChatHub", &body);
+        self.flash_if_unfocused();
+    }
+
+    unsafe fn cleanup_ui_handles(&mut self) {
+        self.remove_tray_icon();
+        if let Some(mut login) = self.messenger_login_host.take() {
+            login.close();
+        }
+        if let Some(mut call) = self.messenger_call_host.take() {
+            call.close();
+        }
+        if !self.webview_host.is_null() {
             close_webview2(self.webview_host);
             self.webview_host = null_mut();
+        }
+        if !self.chat.is_null() && IsWindow(self.chat) != 0 {
             let state_ptr = GetWindowLongPtrW(self.chat, GWLP_USERDATA) as *mut ChatViewState;
             if !state_ptr.is_null() {
                 SetWindowLongPtrW(self.chat, GWLP_USERDATA, 0);
                 drop(Box::from_raw(state_ptr));
             }
-            if !self.job.is_null() { CloseHandle(self.job); }
-            for cleanup in self.reaping.drain(..) { let _ = cleanup.join(); }
-            if !self.auth.bitmap.is_null() { DeleteObject(self.auth.bitmap); }
-            if !self.font.is_null() { DeleteObject(self.font); }
-            for font in &self.extra_fonts { DeleteObject(*font); }
-            if self.gdiplus != 0 { GdiplusShutdown(self.gdiplus); }
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Shut down all running workers in parallel instead of sequentially waiting 4-6s per worker.
+        let active_workers: Vec<Worker> = self.workers.drain().map(|(_, w)| w).collect();
+        for worker in active_workers {
+            self.reaping.push(thread::spawn(move || drop(worker)));
+        }
+        unsafe {
+            self.cleanup_ui_handles();
+            for cleanup in self.reaping.drain(..) {
+                let _ = cleanup.join();
+            }
+            if !self.job.is_null() {
+                CloseHandle(self.job);
+                self.job = null_mut();
+            }
+            if !self.auth.bitmap.is_null() {
+                DeleteObject(self.auth.bitmap);
+                self.auth.bitmap = null_mut();
+            }
+            if !self.font.is_null() {
+                DeleteObject(self.font);
+                self.font = null_mut();
+            }
+            for font in self.extra_fonts.drain(..) {
+                DeleteObject(font);
+            }
+            if self.gdiplus != 0 {
+                GdiplusShutdown(self.gdiplus);
+                self.gdiplus = 0;
+            }
+            if !self.instance_mutex.is_null() {
+                CloseHandle(self.instance_mutex);
+                self.instance_mutex = null_mut();
+            }
         }
         let _ = std::fs::remove_file(self.data.join("zalo-qr.png"));
     }
 }
 
+fn sweep_stale_temp_dirs(data: &Path) {
+    let _ = std::fs::remove_file(data.join("zalo-qr.png"));
+    let _ = std::fs::remove_file(data.join("zalo-qr.png.tmp"));
+    if let Ok(entries) = std::fs::read_dir(data) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            let is_stale_staging =
+                name_str.starts_with("messenger-login-") || name_str.starts_with("zalo-phone-");
+            if is_stale_staging && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    sweep_stale_uploads(&data.join("uploads"), Duration::from_secs(3600));
+}
+
+fn sweep_stale_uploads(uploads_dir: &Path, max_age: Duration) {
+    let Ok(entries) = std::fs::read_dir(uploads_dir) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age >= max_age);
+        if is_stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 unsafe fn private_data_dir() -> std::io::Result<PathBuf> {
-    let data = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or_else(|| std::io::Error::other("LOCALAPPDATA missing"))?).join("ChatHub");
+    let data = PathBuf::from(
+        std::env::var_os("LOCALAPPDATA")
+            .ok_or_else(|| std::io::Error::other("LOCALAPPDATA missing"))?,
+    )
+    .join("ChatHub");
     std::fs::create_dir_all(&data)?;
     let mut token = null_mut();
-    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 { return Err(std::io::Error::last_os_error()); }
+    if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     let mut needed = 0;
     GetTokenInformation(token, TokenUser, null_mut(), 0, &mut needed);
     let mut buffer = vec![0usize; (needed as usize).div_ceil(mem::size_of::<usize>())];
-    let result = GetTokenInformation(token, TokenUser, buffer.as_mut_ptr().cast(), needed, &mut needed);
+    let result = GetTokenInformation(
+        token,
+        TokenUser,
+        buffer.as_mut_ptr().cast(),
+        needed,
+        &mut needed,
+    );
     CloseHandle(token);
-    if result == 0 { return Err(std::io::Error::last_os_error()); }
+    if result == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     let user = &*(buffer.as_ptr() as *const TOKEN_USER);
     let mut sid = null_mut();
-    if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 { return Err(std::io::Error::last_os_error()); }
-    let mut n = 0; while *sid.add(n) != 0 { n += 1; }
+    if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut n = 0;
+    while *sid.add(n) != 0 {
+        n += 1;
+    }
     let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, n));
     LocalFree(sid.cast());
     let sddl = wide(&format!("D:P(A;OICI;FA;;;{sid_text})(A;OICI;FA;;;SY)"));
     let mut descriptor = null_mut();
-    if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut descriptor, null_mut()) == 0 { return Err(std::io::Error::last_os_error()); }
-    let result = SetFileSecurityW(wide(&data.to_string_lossy()).as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor);
+    if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl.as_ptr(),
+        1,
+        &mut descriptor,
+        null_mut(),
+    ) == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut dacl_present = 0;
+    let mut dacl_defaulted = 0;
+    let mut dacl: *mut ACL = null_mut();
+    let mut data_wide = wide(&data.to_string_lossy());
+    let acl_res = if GetSecurityDescriptorDacl(
+        descriptor,
+        &mut dacl_present,
+        &mut dacl,
+        &mut dacl_defaulted,
+    ) != 0
+        && dacl_present != 0
+    {
+        let status = SetNamedSecurityInfoW(
+            data_wide.as_mut_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            dacl,
+            null(),
+        );
+        if status == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(std::io::Error::from_raw_os_error(status as i32))
+        }
+    } else if SetFileSecurityW(
+        data_wide.as_ptr(),
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+        descriptor,
+    ) != 0
+    {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    };
     LocalFree(descriptor);
-    if result == 0 { return Err(std::io::Error::last_os_error()); }
+    acl_res?;
     Ok(data)
+}
+
+fn has_multiple_accounts(threads: &[chat_hub::model::Thread], platform: &str) -> bool {
+    let mut first: Option<&str> = None;
+    for t in threads.iter().filter(|t| t.platform == platform) {
+        match first {
+            None => first = Some(t.account_id.as_str()),
+            Some(acc) if acc != t.account_id => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 impl App {
     unsafe fn webview_active(&self) -> bool {
-        !self.webview_host.is_null() && (*self.webview_host).stage == 2
+        !self.webview_host.is_null()
+            && !(*self.webview_host).closed.load(Ordering::Acquire)
+            && (*self.webview_host).stage == 2
     }
 
-    unsafe fn sync_web_snapshot(&self) {
-        let m_state: u8 = if self.online.get("messenger").copied().unwrap_or(false) { 2 } else if self.workers.contains_key("messenger") { 1 } else { 0 };
-        let z_state: u8 = if self.online.get("zalo").copied().unwrap_or(false) { 2 } else if self.workers.contains_key("zalo") { 1 } else { 0 };
-        let m_txt = self.statuses.get("messenger").map(String::as_str).unwrap_or("Messenger: chưa kết nối");
-        let z_txt = self.statuses.get("zalo").map(String::as_str).unwrap_or("Zalo: chưa kết nối");
-        let banner = format!("{m_txt}   ·   {z_txt}");
+    unsafe fn sync_web_snapshot(&mut self) {
+        self.sync_window_title();
+        self.state_rev += 1;
+        let rev = self.state_rev;
+        let m_state: u8 = if self.online.get("messenger").copied().unwrap_or(false) {
+            2
+        } else if self.workers.contains_key("messenger") {
+            1
+        } else {
+            0
+        };
+        let z_state: u8 = if self.online.get("zalo").copied().unwrap_or(false) {
+            2
+        } else if self.workers.contains_key("zalo") {
+            1
+        } else {
+            0
+        };
+        let m_txt = self
+            .statuses
+            .get("messenger")
+            .map(String::as_str)
+            .unwrap_or("Messenger: chưa kết nối");
+        let z_txt = self
+            .statuses
+            .get("zalo")
+            .map(String::as_str)
+            .unwrap_or("Zalo: chưa kết nối");
+        let banner_status = format!("{m_txt}   ·   {z_txt}");
+        let selected_key = self
+            .selected
+            .and_then(|i| self.model.threads.get(i))
+            .map(|t| format!("{}:{}:{}", t.platform, t.account_id, t.id));
 
-        let threads_json: Vec<Value> = self.model.threads.iter().map(|t| {
-            let encode_messages = |messages: &[Message]| -> Vec<Value> { messages.iter().map(|m| {
-                let atts: Vec<Value> = m.attachments.iter().map(|a| json!({
-                    "kind": a.kind,
-                    "url": a.url,
-                    "preview_url": a.preview_url,
-                    "name": a.name,
-                })).collect();
-                let reacts: Vec<Value> = m.reactions.iter().map(|r| json!({
-                    "sender_id": r.sender_id,
-                    "emoji": r.emoji,
-                })).collect();
-                json!({
-                    "id": m.id,
-                    "sender_id": m.sender_id,
-                    "sender": m.sender,
-                    "sender_avatar": m.sender_avatar,
-                    "text": m.text,
-                    "own": m.own,
-                    "timestamp": m.timestamp,
-                    "status": m.status,
-                    "attachments": atts,
-                    "reactions": reacts,
-                })
-            }).collect() };
-            let msgs = encode_messages(&t.messages);
-            json!({
-                "platform": t.platform,
-                "account_id": t.account_id,
-                "id": t.id,
-                "kind": t.kind,
-                "title": t.title,
-                "avatar_url": t.avatar_url,
-                "snippet": t.snippet,
-                "timestamp": t.timestamp,
-                "draft": t.draft,
-                "messages": msgs,
-                "history": {"active":t.history.active,"loading":t.history.loading,"loaded":t.history.loaded,"before":t.history.before,
-                    "after":t.history.after,"cursor":t.history.cursor,"newer":t.history.newer,"newer_end":t.history.newer_end,"request_id":t.history.request_id,
-                    "has_more":t.history.has_more,"error":t.history.error,"messages":encode_messages(&t.history.messages)},
-            })
-        }).collect();
+        let threads_json: Vec<Value> = self
+            .model
+            .threads
+            .iter()
+            .enumerate()
+            .map(|(i, t)| t.web_snapshot(self.selected == Some(i)))
+            .collect();
 
         let snap = json!({
+            "rev": rev,
+            "selected_key": selected_key,
             "threads": threads_json,
             "meta_state": m_state,
             "zalo_state": z_state,
-            "meta_generation": self.workers.get("messenger").map(|w|w.generation).unwrap_or(0),
-            "zalo_generation": self.workers.get("zalo").map(|w|w.generation).unwrap_or(0),
-            "banner_status": banner,
+            "meta_has_session": self.data.join("messenger.session").exists(),
+            "zalo_has_session": self.data.join("zalo.session").exists(),
+            "meta_generation": self.workers.get("messenger").map(|w| w.generation).unwrap_or(0),
+            "zalo_generation": self.workers.get("zalo").map(|w| w.generation).unwrap_or(0),
+            "meta_sync_rev": self.meta_sync_rev,
+            "zalo_sync_rev": self.zalo_sync_rev,
+            "zalo_sync": {
+                "stage": self.zalo_sync.stage,
+                "message": self.zalo_sync.message,
+                "reason": self.zalo_sync.reason,
+                "can_retry": self.zalo_sync.can_retry,
+                "imported_threads": self.zalo_sync.imported_threads,
+                "imported_messages": self.zalo_sync.imported_messages,
+            },
+            "calls": self.calls.snapshot(),
+            "incoming_call": self.calls.incoming_snapshot(),
+            "banner_status": banner_status,
+            "banner": self.banner,
+            "banner_seq": self.banner_seq,
+            "notifications_enabled": self.notifications_enabled,
+            "live_notifications": self.model.live_notifications_snapshot(),
             "auth": {
                 "open": self.auth.open,
                 "seq": self.auth.seq,
@@ -1318,26 +3313,48 @@ impl App {
                 "fields": self.auth.fields_json,
             }
         });
+        let serialized = Arc::new(snap.to_string());
         if let Ok(mut guard) = self.shared_state.lock() {
-            *guard = snap;
+            guard.rev = rev;
+            guard.json = serialized;
         }
     }
 
-    unsafe fn sync_connection_badges(&self) {
-        let m_state: u8 = if self.online.get("messenger").copied().unwrap_or(false) { 2 } else if self.workers.contains_key("messenger") { 1 } else { 0 };
-        let z_state: u8 = if self.online.get("zalo").copied().unwrap_or(false) { 2 } else if self.workers.contains_key("zalo") { 1 } else { 0 };
+    unsafe fn sync_connection_badges(&mut self) {
+        let m_state: u8 = if self.online.get("messenger").copied().unwrap_or(false) {
+            2
+        } else if self.workers.contains_key("messenger") {
+            1
+        } else {
+            0
+        };
+        let z_state: u8 = if self.online.get("zalo").copied().unwrap_or(false) {
+            2
+        } else if self.workers.contains_key("zalo") {
+            1
+        } else {
+            0
+        };
         SetWindowLongPtrW(self.meta_button, GWLP_USERDATA, m_state as isize);
         SetWindowLongPtrW(self.zalo_button, GWLP_USERDATA, z_state as isize);
-        let m_txt = self.statuses.get("messenger").map(String::as_str).unwrap_or("Messenger: chưa kết nối");
-        let z_txt = self.statuses.get("zalo").map(String::as_str).unwrap_or("Zalo: chưa kết nối");
+        let m_txt = self
+            .statuses
+            .get("messenger")
+            .map(String::as_str)
+            .unwrap_or("Messenger: chưa kết nối");
+        let z_txt = self
+            .statuses
+            .get("zalo")
+            .map(String::as_str)
+            .unwrap_or("Zalo: chưa kết nối");
         let banner = format!("{m_txt}   ·   {z_txt}");
         if let Some(st) = get_chat_state(self.chat) {
             st.meta_state = m_state;
             st.zalo_state = z_state;
             st.banner_status = banner;
         }
-        self.sync_web_snapshot();
-        if !self.webview_active() {
+        self.dirty = true;
+        if !self.webview_active() && !self.hwnd.is_null() {
             InvalidateRect(self.meta_button, null(), 0);
             InvalidateRect(self.zalo_button, null(), 0);
             InvalidateRect(self.hwnd, null(), 0);
@@ -1345,12 +3362,32 @@ impl App {
         }
     }
 
-    unsafe fn set_banner(&mut self, msg: &str) {
-        if let Some(st) = get_chat_state(self.chat) {
-            st.banner_status = msg.to_string();
+    unsafe fn flash_if_unfocused(&self) {
+        if self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
+            return;
         }
-        self.sync_web_snapshot();
-        if !self.webview_active() { InvalidateRect(self.hwnd, null(), 0); }
+        if GetForegroundWindow() != self.hwnd {
+            let info = FLASHWINFO {
+                cbSize: mem::size_of::<FLASHWINFO>() as u32,
+                hwnd: self.hwnd,
+                dwFlags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                uCount: 5,
+                dwTimeout: 0,
+            };
+            FlashWindowEx(&info);
+        }
+    }
+
+    unsafe fn set_banner(&mut self, msg: &str) {
+        self.banner = msg.chars().take(240).collect();
+        self.banner_seq += 1;
+        if let Some(st) = get_chat_state(self.chat) {
+            st.banner_status = self.banner.clone();
+        }
+        self.dirty = true;
+        if !self.webview_active() && !self.hwnd.is_null() {
+            InvalidateRect(self.hwnd, null(), 0);
+        }
     }
 
     unsafe fn update_status(&mut self, platform: &str, value: &str) {
@@ -1362,7 +3399,9 @@ impl App {
 
     unsafe fn layout(&self) {
         resize_webview2(self.webview_host, self.hwnd);
-        if self.webview_active() { return; }
+        if self.webview_active() {
+            return;
+        }
 
         let mut r: RECT = mem::zeroed();
         GetClientRect(self.hwnd, &mut r);
@@ -1392,12 +3431,16 @@ impl App {
 
     unsafe fn render(&mut self) {
         self.sync_web_snapshot();
-        if self.webview_active() { return; }
+        if self.webview_active() {
+            return;
+        }
 
         let query = input(self.search).trim().to_lowercase();
         let all_count = self.model.threads.len();
         let meta_count = self.model.threads.iter().filter(|t| t.platform == "messenger").count();
         let zalo_count = self.model.threads.iter().filter(|t| t.platform == "zalo").count();
+        let meta_multi = has_multiple_accounts(&self.model.threads, "messenger");
+        let zalo_multi = has_multiple_accounts(&self.model.threads, "zalo");
 
         text(self.filter_all_btn, &format!("Tất cả ({all_count})"));
         text(self.filter_meta_btn, &format!("Messenger ({meta_count})"));
@@ -1428,7 +3471,7 @@ impl App {
                 if !match_title && !match_prev { continue; }
             }
 
-            let multiple_accounts = self.model.threads.iter().any(|t| t.platform == thread.platform && t.account_id != thread.account_id);
+            let multiple_accounts = if thread.platform == "zalo" { zalo_multi } else { meta_multi };
             let account = if multiple_accounts { format!(" [{}]", thread.account_id) } else { String::new() };
             let time_s = thread.messages.last().map(|m| format_time(m.timestamp)).unwrap_or_default();
             let last_status = thread.messages.last().map(|m| m.status.as_str()).unwrap_or("");
@@ -1444,14 +3487,12 @@ impl App {
             self.visible_threads.push(real_idx);
         }
 
-        if let Some(sel_real) = self.selected {
-            if let Some(lb_idx) = self.visible_threads.iter().position(|&idx| idx == sel_real) {
-                SendMessageW(self.list, LB_SETCURSEL, lb_idx, 0);
-            }
-            self.render_chat(false);
-        } else {
-            self.render_chat(false);
+        if let Some(sel_real) = self.selected
+            && let Some(lb_idx) = self.visible_threads.iter().position(|&idx| idx == sel_real)
+        {
+            SendMessageW(self.list, LB_SETCURSEL, lb_idx, 0);
         }
+        self.render_chat_native(false);
 
         SendMessageW(self.list, LB_SETTOPINDEX, first.max(0) as usize, 0);
         SendMessageW(self.list, WM_SETREDRAW, 1, 0);
@@ -1466,21 +3507,29 @@ impl App {
         InvalidateRect(self.hwnd, null(), 0);
     }
 
-    unsafe fn render_chat(&mut self, restore_draft: bool) {
-        self.sync_web_snapshot();
-        if self.webview_active() { return; }
+    unsafe fn render_chat_native(&mut self, restore_draft: bool) {
+        if self.webview_active() || self.hwnd.is_null() {
+            return;
+        }
 
         if let Some(thread) = self.selected.and_then(|i| self.model.threads.get(i)) {
             EnableWindow(self.compose, 1);
-            let multiple_accounts = self.model.threads.iter().any(|t| t.platform == thread.platform && t.account_id != thread.account_id);
+            let multiple_accounts = has_multiple_accounts(&self.model.threads, &thread.platform);
             let account = if multiple_accounts { thread.account_id.clone() } else { String::new() };
             let online = self.online.get(&thread.platform).copied().unwrap_or(false);
 
             if let Some(st) = get_chat_state(self.chat) {
-                let thread_changed = !st.has_thread || st.title != thread.title || st.platform != thread.platform;
-                let msg_added = thread.messages.len() != st.messages.len();
+                let thread_changed = !st.has_thread
+                    || st.platform != thread.platform
+                    || st.account_id != thread.account_id
+                    || st.thread_id != thread.id;
+                let msg_added = thread.messages.len() != st.messages.len()
+                    || thread.messages.last().map(|m| m.id.as_str())
+                        != st.messages.last().map(|m| m.id.as_str());
                 st.has_thread = true;
                 st.platform = thread.platform.clone();
+                st.account_id = thread.account_id.clone();
+                st.thread_id = thread.id.clone();
                 st.title = thread.title.clone();
                 st.account = account;
                 st.online = online;
@@ -1493,13 +3542,20 @@ impl App {
                     st.scroll_y = 1_000_000;
                 }
             }
-            if restore_draft { text(self.compose, &thread.draft); }
-            EnableWindow(self.send_button, (!thread.messages.iter().any(|m| m.status == "Đang gửi")) as i32);
+            if restore_draft {
+                text(self.compose, &thread.draft);
+            }
+            EnableWindow(
+                self.send_button,
+                (!thread.messages.iter().any(|m| m.status == "Đang gửi")) as i32,
+            );
         } else {
             EnableWindow(self.compose, 0);
             EnableWindow(self.send_button, 0);
             if let Some(st) = get_chat_state(self.chat) {
                 st.has_thread = false;
+                st.thread_id.clear();
+                st.account_id.clear();
                 st.messages.clear();
                 st.scroll_y = 0;
             }
@@ -1509,100 +3565,326 @@ impl App {
         InvalidateRect(self.hwnd, null(), 0);
     }
 
+    unsafe fn render_chat(&mut self, restore_draft: bool) {
+        self.dirty = true;
+        self.render_chat_native(restore_draft);
+    }
+
     unsafe fn save_draft(&mut self) {
-        if self.webview_active() { return; }
-        if let Some(thread) = self.selected.and_then(|i| self.model.threads.get_mut(i)) { thread.draft = input(self.compose); }
+        if self.webview_active() {
+            return;
+        }
+        if let Some(thread) = self.selected.and_then(|i| self.model.threads.get_mut(i)) {
+            thread.draft = input(self.compose);
+        }
     }
+
     fn write(&mut self, platform: &str, value: &Value) -> std::io::Result<()> {
-        let worker = self.workers.get_mut(platform).ok_or_else(|| std::io::Error::other("Connector not started"))?;
-        worker.commands.try_send(value.clone()).map_err(|_| std::io::Error::other("Connector queue unavailable"))
+        let worker = self
+            .workers
+            .get_mut(platform)
+            .ok_or_else(|| std::io::Error::other("Connector not started"))?;
+        let commands = worker
+            .commands
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("Connector shutting down"))?;
+        commands
+            .try_send(value.clone())
+            .map_err(|_| std::io::Error::other("Connector queue unavailable"))
     }
+
     unsafe fn start(&mut self, platform: &str, resume: bool) {
         self.save_draft();
         self.model.fail_pending(platform);
         self.online.insert(platform.into(), false);
+        self.active_accounts.remove(platform);
+        if self.auth.platform == platform {
+            self.close_auth();
+        }
+        if self.calls.on_platform_reset(platform) {
+            self.dirty = true;
+        }
+        if platform == "zalo" {
+            self.zalo_sync = ZaloSyncState::default();
+        }
         self.render_chat(false);
         if let Some(old) = self.workers.remove(platform) {
             self.reaping.retain(|cleanup| !cleanup.is_finished());
             self.reaping.push(thread::spawn(move || drop(old)));
         }
+
+        let use_embedded_wv2 =
+            platform == "messenger" && crate::messenger_wv2::find_webview2_dll().is_some();
+
+        if platform == "messenger" {
+            if let Some(mut old_login) = self.messenger_login_host.take() {
+                old_login.close();
+            }
+            if let Some(mut old_call) = self.messenger_call_host.take() {
+                old_call.close();
+            }
+        }
+
+        // Load & validate saved session BEFORE spawning any worker process or creating temp dirs.
+        let initial_cmd = if resume {
+            let session_path = self.data.join(format!("{platform}.session"));
+            match secure::load(&session_path)
+                .and_then(|data| serde_json::from_slice::<Value>(&data).map_err(std::io::Error::other))
+            {
+                Ok(session) => json!({"cmd": "resume", "session": session}),
+                Err(_) => {
+                    self.update_status(
+                        platform,
+                        "Không đọc được phiên đã lưu. Bấm nút kết nối để đăng nhập lại.",
+                    );
+                    return;
+                }
+            }
+        } else if use_embedded_wv2 {
+            json!({"cmd": "login_webview"})
+        } else {
+            json!({"cmd": "login"})
+        };
+
         self.generation += 1;
         let generation = self.generation;
         let mut command = if platform == "zalo" {
             let mut c = Command::new("node.exe");
-            c.arg(self.root.join("workers/zalo/worker.mjs")); c
-        } else { Command::new(self.root.join("bin/messenger-browser.exe")) };
-        command.current_dir(&self.root).env("CHATHUB_DATA", &self.data)
-            .creation_flags(CREATE_NO_WINDOW_FLAG).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-        let profile = if platform == "messenger" {
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-            let path = self.data.join(format!("messenger-login-{}-{stamp}", std::process::id()));
-            if std::fs::create_dir(&path).is_err() { self.update_status(platform, "Không tạo được thư mục đăng nhập riêng."); return }
-            command.env("CHATHUB_BROWSER_PROFILE", &path); Some(path)
-        } else { None };
-        let Ok(mut child) = command.spawn() else { if let Some(p) = profile { let _ = std::fs::remove_dir(p); } self.update_status(platform, "Không chạy được bộ kết nối; xem README và chạy build.ps1."); return };
+            c.arg(self.root.join("workers/zalo/worker.mjs"));
+            c.env("CHATHUB_ZCALL_BIN", self.root.join("bin/chathub-zcall.exe"));
+            c
+        } else {
+            let mut c = Command::new(self.root.join("bin/messenger-browser.exe"));
+            if use_embedded_wv2 {
+                c.env("CHATHUB_EMBEDDED_CALL", "1");
+            }
+            c
+        };
+        command
+            .current_dir(&self.root)
+            .env("CHATHUB_DATA", &self.data)
+            .creation_flags(CREATE_NO_WINDOW_FLAG)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        // Only create temporary browser profile directory for legacy fallback Messenger login.
+        let profile = if platform == "messenger" && !resume && !use_embedded_wv2 {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = self
+                .data
+                .join(format!("messenger-login-{}-{stamp}", std::process::id()));
+            if std::fs::create_dir(&path).is_err() {
+                self.update_status(platform, "Không tạo được thư mục đăng nhập riêng.");
+                return;
+            }
+            command.env("CHATHUB_BROWSER_PROFILE", &path);
+            Some(path)
+        } else {
+            None
+        };
+
+        let Ok(mut child) = command.spawn() else {
+            if let Some(p) = profile {
+                let _ = std::fs::remove_dir(p);
+            }
+            self.update_status(
+                platform,
+                "Không chạy được bộ kết nối; xem README và chạy build.ps1.",
+            );
+            return;
+        };
         if AssignProcessToJobObject(self.job, child.as_raw_handle()) == 0 {
-            let _ = child.kill(); let _ = child.wait(); if let Some(p) = profile { let _ = std::fs::remove_dir(p); } self.update_status(platform, "Không bảo vệ được vòng đời bộ kết nối; đã dừng."); return
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(p) = profile {
+                let _ = std::fs::remove_dir(p);
+            }
+            self.update_status(
+                platform,
+                "Không bảo vệ được vòng đời bộ kết nối; đã dừng.",
+            );
+            return;
         }
-        let Ok(job) = worker_job(child.as_raw_handle()) else { let _ = child.kill(); let _ = child.wait(); if let Some(p) = profile { let _ = std::fs::remove_dir(p); } self.update_status(platform, "Không tạo được nhóm tiến trình đăng nhập riêng."); return };
-        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else { CloseHandle(job); let _ = child.kill(); let _ = child.wait(); if let Some(p) = profile { let _ = std::fs::remove_dir(p); } return };
-        let (commands, command_rx) = mpsc::sync_channel::<Value>(16);
-        self.workers.insert(platform.into(), Worker { child, commands, generation, job: job as usize, profile });
-        let writer_events = self.tx.clone(); let writer_name = platform.to_owned();
+        let Ok(job) = worker_job(child.as_raw_handle()) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(p) = profile {
+                let _ = std::fs::remove_dir(p);
+            }
+            self.update_status(platform, "Không tạo được nhóm tiến trình đăng nhập riêng.");
+            return;
+        };
+        let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+            CloseHandle(job);
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(p) = profile {
+                let _ = std::fs::remove_dir(p);
+            }
+            return;
+        };
+        let (commands, command_rx) = mpsc::sync_channel::<Value>(256);
+        self.workers.insert(
+            platform.into(),
+            Worker {
+                child,
+                commands: Some(commands),
+                generation,
+                job: job as usize,
+                profile,
+            },
+        );
+
+        let writer_events = self.tx.clone();
+        let writer_name = platform.to_owned();
         thread::spawn(move || {
+            let mut buf = Vec::with_capacity(4096);
             for command in command_rx {
-                let result = serde_json::to_writer(&mut stdin, &command).map_err(std::io::Error::other)
-                    .and_then(|_| stdin.write_all(b"\n")).and_then(|_| stdin.flush());
+                buf.clear();
+                let result = serde_json::to_writer(&mut buf, &command)
+                    .map_err(std::io::Error::other)
+                    .and_then(|_| {
+                        buf.push(b'\n');
+                        stdin.write_all(&buf)
+                    })
+                    .and_then(|_| stdin.flush());
                 if result.is_err() {
-                    let _ = writer_events.send(json!({"event":"worker_exit","platform":writer_name,"_generation":generation}));
-                    break
+                    let _ = writer_events.send(json!({
+                        "event": "worker_exit",
+                        "platform": writer_name,
+                        "_generation": generation
+                    }));
+                    break;
                 }
             }
         });
-        let sender = self.tx.clone(); let name = platform.to_owned();
+
+        let sender = self.tx.clone();
+        let priority_sender = self.priority_tx.clone();
+        let hwnd_val = self.hwnd as isize;
+        let name = platform.to_owned();
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut frame = Vec::new();
                 let read = (&mut reader).take(2_000_001).read_until(b'\n', &mut frame);
-                match read {
+                let hit_eof_without_nl = match read {
                     Ok(0) | Err(_) => break,
-                    Ok(n) if n > 2_000_000 || frame.last() != Some(&b'\n') => {
-                        let _ = sender.send(json!({"event":"error","platform":name,"text":"Bộ kết nối trả dữ liệu quá lớn hoặc lỗi giao thức.","_generation":generation})); break;
+                    Ok(n) if n > 2_000_000 => {
+                        let _ = sender.send(json!({
+                            "event": "error",
+                            "platform": name,
+                            "text": "Bộ kết nối trả dữ liệu quá lớn hoặc lỗi giao thức.",
+                            "_generation": generation
+                        }));
+                        break;
                     }
-                    _ => {}
-                }
+                    Ok(_) => frame.last() != Some(&b'\n'),
+                };
                 if let Ok(mut value) = serde_json::from_slice::<Value>(&frame) {
-                    if !value.is_object() { continue }
+                    if !value.is_object() {
+                        if hit_eof_without_nl {
+                            break;
+                        }
+                        continue;
+                    }
+                    let is_priority = matches!(
+                        value["event"].as_str(),
+                        Some(
+                            "session"
+                                | "qr"
+                                | "login"
+                                | "connected"
+                                | "zalo_sync"
+                                | "call_incoming"
+                                | "incoming_call"
+                                | "call_status"
+                                | "call_ended"
+                                | "mcall_host_open"
+                                | "mcall_host_close"
+                                | "error"
+                        )
+                    );
                     value["platform"] = json!(name);
                     value["_generation"] = json!(generation);
-                    if sender.send(value).is_err() { break }
+                    if is_priority {
+                        if priority_sender.send(value).is_err() {
+                            break;
+                        }
+                        if hwnd_val != 0 {
+                            unsafe {
+                                PostMessageW(hwnd_val as HWND, WM_TIMER, TIMER, 0);
+                            }
+                        }
+                    } else if sender.send(value).is_err() {
+                        break;
+                    }
+                }
+                if hit_eof_without_nl {
+                    break;
                 }
             }
-            let _ = sender.send(json!({"event":"worker_exit","platform":name,"_generation":generation}));
+            let _ = sender.send(json!({
+                "event": "worker_exit",
+                "platform": name,
+                "_generation": generation
+            }));
         });
-        let session = self.data.join(format!("{platform}.session"));
-        let value = if resume {
-            match secure::load(&session).and_then(|data| serde_json::from_slice::<Value>(&data).map_err(std::io::Error::other)) {
-                Ok(session) => json!({"cmd":"resume","session":session}),
-                Err(_) => { self.update_status(platform, "Không đọc được phiên đã lưu. Bấm nút kết nối để đăng nhập lại."); return }
+
+        if self.write(platform, &initial_cmd).is_err() {
+            self.update_status(platform, "Không gửi được lệnh đăng nhập.");
+        } else if platform == "messenger" && !resume && use_embedded_wv2 {
+            match MessengerLoginHost::open(self.hwnd, TIMER, &self.data, self.wv2_tx.clone()) {
+                Ok(host) => {
+                    self.messenger_login_host = Some(host);
+                    self.update_status(
+                        platform,
+                        "Đang mở cửa sổ đăng nhập Messenger trong ChatHub…",
+                    );
+                }
+                Err(msg) => {
+                    let _ = self.write(platform, &json!({"cmd": "cancel_login"}));
+                    self.update_status(platform, &msg);
+                    self.set_banner(&msg);
+                }
             }
-        } else { json!({"cmd":"login"}) };
-        if self.write(platform, &value).is_err() { self.update_status(platform, "Không gửi được lệnh đăng nhập."); }
-        else { self.update_status(platform, "Đang mở kết nối trực tiếp…"); }
+        } else {
+            self.update_status(platform, "Đang mở kết nối trực tiếp…");
+        }
     }
+
     unsafe fn close_auth(&mut self) {
         self.auth.open = false;
-        ShowWindow(self.auth.hwnd, SW_HIDE);
-        for hwnd in self.auth.children.drain(..) { DestroyWindow(hwnd); }
+        if !self.auth.hwnd.is_null() {
+            ShowWindow(self.auth.hwnd, SW_HIDE);
+        }
+        for hwnd in self.auth.children.drain(..) {
+            DestroyWindow(hwnd);
+        }
         self.auth.edits.clear();
-        if !self.auth.bitmap.is_null() { DeleteObject(self.auth.bitmap); self.auth.bitmap = null_mut(); }
-        self.sync_web_snapshot();
+        if !self.auth.bitmap.is_null() {
+            DeleteObject(self.auth.bitmap);
+            self.auth.bitmap = null_mut();
+        }
+        self.dirty = true;
     }
+
     unsafe fn cancel_auth(&mut self) {
-        if self.auth.browser { let _ = self.write("messenger", &json!({"cmd":"cancel_login"})); }
+        if let Some(mut login) = self.messenger_login_host.take() {
+            login.close();
+        }
+        if self.auth.browser {
+            let _ = self.write("messenger", &json!({"cmd": "cancel_login"}));
+        } else if self.auth.is_qr && self.auth.platform == "zalo" {
+            let _ = self.write("zalo", &json!({"cmd": "cancel_login"}));
+        }
         self.close_auth();
     }
+
     unsafe fn auth_view(&mut self, platform: &str, event: &Value) {
         self.close_auth();
         self.auth.open = true;
@@ -1613,15 +3895,37 @@ impl App {
         self.auth.account_id = event["account_id"].as_str().unwrap_or("").to_string();
         self.auth.is_qr = event["event"] == "qr";
         self.auth.is_error = event["event"] == "error" || event["step"]["type"] == "notice";
-        self.auth.instructions = event["text"].as_str().or(event["step"]["instructions"].as_str()).unwrap_or("Đăng nhập trực tiếp; không gửi mật khẩu qua chat.").to_string();
-        self.auth.submit_label = event["step"]["submit_label"].as_str().unwrap_or("Tôi đã đăng nhập").to_string();
-        self.auth.fields_json = event["step"]["user_input"]["fields"].as_array().cloned().unwrap_or_default();
-        self.sync_web_snapshot();
+        self.auth.instructions = event["text"]
+            .as_str()
+            .or(event["step"]["instructions"].as_str())
+            .unwrap_or("Đăng nhập trực tiếp; không gửi mật khẩu qua chat.")
+            .to_string();
+        self.auth.submit_label = event["step"]["submit_label"]
+            .as_str()
+            .unwrap_or("Tôi đã đăng nhập")
+            .to_string();
+        self.auth.fields_json = event["step"]["user_input"]["fields"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        self.dirty = true;
 
-        if self.webview_active() { return; }
+        if self.webview_active() || self.auth.hwnd.is_null() {
+            if self.webview_active() && !self.auth.fields_json.is_empty() {
+                focus_webview2(self.webview_host, self.hwnd);
+            }
+            return;
+        }
 
         let p_label = if platform == "zalo" { "Zalo" } else { "Messenger" };
-        text(self.auth.hwnd, &if self.auth.history {"Khôi phục lịch sử Messenger — ChatHub".into()} else {format!("Đăng nhập {p_label} — ChatHub")});
+        text(
+            self.auth.hwnd,
+            &if self.auth.history {
+                "Khôi phục lịch sử Messenger — ChatHub".into()
+            } else {
+                format!("Đăng nhập {p_label} — ChatHub")
+            },
+        );
         if self.auth.is_qr {
             let path = self.data.join("zalo-qr.png");
             let mut image = null_mut();
@@ -1631,176 +3935,1254 @@ impl App {
                     let qr = control(self.auth.hwnd, "STATIC", "", 14 | 0x200, 0);
                     MoveWindow(qr, scale(145), scale(210), scale(280), scale(280), 1);
                     SendMessageW(qr, STM_SETIMAGE, IMAGE_BITMAP as usize, bitmap as isize);
-                    self.auth.bitmap = bitmap; self.auth.children.push(qr);
+                    self.auth.bitmap = bitmap;
+                    self.auth.children.push(qr);
                 }
                 GdipDisposeImage(image);
             }
         } else if !self.auth.is_error {
             let mut y = 204;
             if let Some(fields) = event["step"]["user_input"]["fields"].as_array() {
-                if fields.len() > 6 { self.update_status(platform, "Bước đăng nhập có quá nhiều trường; bản thử chưa hỗ trợ."); return }
+                if fields.len() > 6 {
+                    self.update_status(platform, "Bước đăng nhập có quá nhiều trường; bản thử chưa hỗ trợ.");
+                    return;
+                }
                 for field in fields {
                     let id = field["id"].as_str().unwrap_or("");
-                    if id.is_empty() { continue }
+                    if id.is_empty() {
+                        continue;
+                    }
                     let name = field["name"].as_str().unwrap_or(id);
                     let label = control(self.auth.hwnd, "STATIC", name, 0, 0);
-                    MoveWindow(label, scale(32), scale(y), scale(506), scale(22), 1); self.auth.children.push(label);
+                    MoveWindow(label, scale(32), scale(y), scale(506), scale(22), 1);
+                    self.auth.children.push(label);
                     let mut style = WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32;
-                    if field["type"].as_str().unwrap_or("").contains("password") { style |= ES_PASSWORD as u32; }
-                    let edit = control(self.auth.hwnd, "EDIT", field["default_value"].as_str().unwrap_or(""), style, 210 + self.auth.edits.len());
+                    if field["type"].as_str().unwrap_or("").contains("password") {
+                        style |= ES_PASSWORD as u32;
+                    }
+                    let edit = control(
+                        self.auth.hwnd,
+                        "EDIT",
+                        field["default_value"].as_str().unwrap_or(""),
+                        style,
+                        210 + self.auth.edits.len(),
+                    );
                     MoveWindow(edit, scale(32), scale(y + 24), scale(506), scale(30), 1);
                     SendMessageW(edit, EM_SETLIMITTEXT, 4096, 0);
-                    self.auth.children.push(edit); self.auth.edits.push((id.into(), edit)); y += 62;
+                    self.auth.children.push(edit);
+                    self.auth.edits.push((id.into(), edit));
+                    y += 62;
                 }
             }
-            let submit = control(self.auth.hwnd, "BUTTON", &self.auth.submit_label, WS_TABSTOP | BS_OWNERDRAW as u32, AUTH_SUBMIT);
-            MoveWindow(submit, scale(32), scale(522), scale(210), scale(42), 1); self.auth.children.push(submit);
+            let submit = control(
+                self.auth.hwnd,
+                "BUTTON",
+                &self.auth.submit_label,
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                AUTH_SUBMIT,
+            );
+            MoveWindow(submit, scale(32), scale(522), scale(210), scale(42), 1);
+            self.auth.children.push(submit);
         }
-        let cancel = control(self.auth.hwnd, "BUTTON", "Đóng", WS_TABSTOP | BS_OWNERDRAW as u32, AUTH_CANCEL);
-        MoveWindow(cancel, scale(418), scale(522), scale(120), scale(42), 1); self.auth.children.push(cancel);
-        for child in &self.auth.children { SendMessageW(*child, WM_SETFONT, self.font as usize, 1); }
+        let cancel = control(
+            self.auth.hwnd,
+            "BUTTON",
+            "Đóng",
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+            AUTH_CANCEL,
+        );
+        MoveWindow(cancel, scale(418), scale(522), scale(120), scale(42), 1);
+        self.auth.children.push(cancel);
+        for child in &self.auth.children {
+            SendMessageW(*child, WM_SETFONT, self.font as usize, 1);
+        }
         InvalidateRect(self.auth.hwnd, null(), 1);
-        if self.auth.browser { ShowWindow(self.auth.hwnd, SW_SHOWNOACTIVATE); } else { ShowWindow(self.auth.hwnd, SW_SHOW); SetForegroundWindow(self.auth.hwnd); }
-        if let Some((_, edit)) = self.auth.edits.first() { SetFocus(*edit); }
+        if self.auth.browser {
+            ShowWindow(self.auth.hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            ShowWindow(self.auth.hwnd, SW_SHOW);
+            SetForegroundWindow(self.auth.hwnd);
+        }
+        if let Some((_, edit)) = self.auth.edits.first() {
+            SetFocus(*edit);
+        }
     }
-    unsafe fn handle_ui_action(&mut self, payload: &Value) {
+
+    unsafe fn handle_ui_action(&mut self, payload: &Value) -> Result<ActionOutcome, String> {
         match payload["action"].as_str().unwrap_or("") {
-            "restore_history" => {let _ = self.write("messenger", &json!({"cmd":"history"}));}
-            "refresh_avatars" => {let _ = self.write("messenger", &json!({"cmd":"refresh_metadata"}));}
+            "logout" => {
+                let platform = payload["platform"].as_str().unwrap_or("");
+                let targets: &[&str] = match platform {
+                    "messenger" => &["messenger"],
+                    "zalo" => &["zalo"],
+                    "all" => &["messenger", "zalo"],
+                    _ => return Err("Nền tảng đăng xuất không hợp lệ.".into()),
+                };
+                let mut errors = Vec::new();
+                for &target in targets {
+                    self.calls.on_platform_reset(target);
+                    if target == "messenger" {
+                        if let Some(mut login) = self.messenger_login_host.take() {
+                            login.close();
+                        }
+                        if let Some(mut call) = self.messenger_call_host.take() {
+                            call.close();
+                        }
+                    }
+                    if self.auth.open && self.auth.platform == target {
+                        self.close_auth();
+                    }
+                    if let Some(mut worker) = self.workers.remove(target) {
+                        if let Some(commands) = worker.commands.take() {
+                            let _ = commands.try_send(json!({"cmd": "shutdown"}));
+                        }
+                        self.reaping.retain(|cleanup| !cleanup.is_finished());
+                        self.reaping.push(thread::spawn(move || drop(worker)));
+                    }
+                    // Future workers get a fresh generation; removed workers' events are rejected.
+                    self.generation += 1;
+                    let files: &[&str] = if target == "zalo" {
+                        &["zalo.session", "zalo-qr.png"]
+                    } else {
+                        &["messenger.session"]
+                    };
+                    for file in files {
+                        if let Err(error) = std::fs::remove_file(self.data.join(file))
+                            && error.kind() != io::ErrorKind::NotFound
+                        {
+                            errors.push(format!("Không thể xóa {file}: {error}"));
+                        }
+                    }
+                    let selected = self.selected.and_then(|i| self.model.threads.get(i))
+                        .filter(|t| t.platform != target)
+                        .map(|t| (t.platform.clone(), t.account_id.clone(), t.id.clone()));
+                    self.model.clear_platform(target);
+                    self.selected = selected.and_then(|(p, a, id)| self.model.find_thread_index(&p, &a, &id));
+                    self.visible_threads.clear();
+                    self.active_accounts.remove(target);
+                    self.online.insert(target.into(), false);
+                    self.update_status(target, "Đã đăng xuất.");
+                    if target == "zalo" {
+                        self.zalo_sync = ZaloSyncState::default();
+                    }
+                }
+                self.dirty = true;
+                if !errors.is_empty() {
+                    let error = errors.join("; ");
+                    self.set_banner(&error);
+                    return Err(error);
+                }
+                self.set_banner(match platform {
+                    "messenger" => "Đã đăng xuất tài khoản Messenger.",
+                    "zalo" => "Đã đăng xuất tài khoản Zalo.",
+                    _ => "Đã đăng xuất tất cả tài khoản.",
+                });
+                Ok(ActionOutcome::default())
+            }
+            "restore_history" => self
+                .write("messenger", &json!({"cmd": "history"}))
+                .map(|()| ActionOutcome::default())
+                .map_err(|_| {
+                    let msg = "Messenger chưa kết nối để khôi phục lịch sử.";
+                    self.set_banner(msg);
+                    msg.to_owned()
+                }),
+            "retry_zalo_sync" => {
+                let account_id = self
+                    .active_accounts
+                    .get("zalo")
+                    .cloned()
+                    .or_else(|| {
+                        payload["account_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        self.model
+                            .threads
+                            .iter()
+                            .rev()
+                            .find(|t| t.platform == "zalo")
+                            .map(|t| t.account_id.clone())
+                    });
+                let zalo_online = self.online.get("zalo").copied().unwrap_or(false);
+                let Some(acc) =
+                    account_id.filter(|_| zalo_online || self.workers.contains_key("zalo"))
+                else {
+                    let msg = "Zalo chưa kết nối tài khoản để đồng bộ lại bản sao điện thoại.";
+                    self.set_banner(msg);
+                    return Err(msg.to_owned());
+                };
+                let cmd = json!({
+                    "cmd": "retry_phone_sync",
+                    "account_id": acc,
+                    "repair": true
+                });
+                self.write("zalo", &cmd).map_err(|_| {
+                    let msg = "Không gửi được yêu cầu đồng bộ lại Zalo.";
+                    self.set_banner(msg);
+                    msg.to_owned()
+                })?;
+                // Reflect preparing state synchronously on the very first click so rev updates immediately.
+                self.zalo_sync.stage = "preparing".into();
+                self.zalo_sync.message = "Đang đồng bộ lại dữ liệu Zalo…".into();
+                self.zalo_sync.reason.clear();
+                self.zalo_sync.can_retry = false;
+                self.dirty = true;
+                Ok(ActionOutcome::default())
+            }
+            "refresh_avatars" => self
+                .write("messenger", &json!({"cmd": "refresh_metadata"}))
+                .map(|()| ActionOutcome::default())
+                .map_err(|_| "Messenger chưa kết nối.".to_owned()),
             "fetch_older" | "history_latest" => {
                 let platform = payload["platform"].as_str().unwrap_or("messenger");
                 let account = payload["account_id"].as_str().unwrap_or("");
                 let id = payload["thread_id"].as_str().unwrap_or("");
-                let valid = self.model.threads.iter().any(|t| t.platform == platform && t.account_id == account && t.id == id);
-                if !valid { return; }
+                let Some(thread_idx) = self.model.find_thread_index(platform, account, id) else {
+                    return Err("Không tìm thấy hội thoại để tải lịch sử.".to_owned());
+                };
+                let thread_kind = self.model.threads[thread_idx].kind;
                 let mut command = payload.clone();
                 command["platform"] = json!(platform);
-                command["thread_type"] = json!(self.model.threads.iter().find(|t|t.platform==platform && t.account_id==account && t.id==id).unwrap().kind);
+                command["thread_type"] = json!(thread_kind);
                 if payload["action"] == "history_latest" {
                     command["event"] = json!("history_latest");
                     let _ = self.model.apply(&command);
-                } else {
-                    let before = payload["before"].as_i64().unwrap_or(0);
-                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64;
-                    if before <= 0 || before > now + 86_400_000 { return; }
-                    if self.model.threads.iter().any(|t| t.history.loading) { return; }
-                    self.request += 1;
-                    command["request_id"] = json!(format!("older-{}-{}",std::process::id(),self.request));
-                    command["event"] = json!("history_page_start");
-                    let _ = self.model.apply(&command);
-                    command["cmd"] = json!("fetch_older");
-                    if self.write(platform, &command).is_err() {
-                        command["event"] = json!("history_page");
-                        command["error"] = json!("Kênh nhắn tin chưa kết nối. Đang giữ nguyên lịch sử.");
-                        let _ = self.model.apply(&command);
-                    }
+                    self.dirty = true;
+                    return Ok(ActionOutcome::default());
                 }
-                self.sync_web_snapshot();
+                let before = payload["before"]
+                    .as_i64()
+                    .or_else(|| {
+                        payload["before"]
+                            .as_f64()
+                            .filter(|f| f.is_finite())
+                            .map(|f| f as i64)
+                    })
+                    .unwrap_or(0);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+                if before <= 0 || before > now + 86_400_000 {
+                    return Err("Mốc thời gian lịch sử không hợp lệ.".to_owned());
+                }
+                // Per-platform loading guard so Messenger backfill never blocks Zalo scroll-up.
+                if self
+                    .model
+                    .threads
+                    .iter()
+                    .any(|t| t.platform == platform && t.history.loading)
+                {
+                    return Err("Đang tải lịch sử của kênh này…".to_owned());
+                }
+                self.request += 1;
+                command["request_id"] =
+                    json!(format!("older-{}-{}", std::process::id(), self.request));
+                let mut start_event = command.clone();
+                start_event["event"] = json!("history_page_start");
+                let _ = self.model.apply(&start_event);
+
+                let mut worker_cmd = command;
+                if let Some(obj) = worker_cmd.as_object_mut() {
+                    obj.remove("event");
+                    obj.remove("action");
+                }
+                worker_cmd["cmd"] = json!("fetch_older");
+                if self.write(platform, &worker_cmd).is_err() {
+                    let mut fail_event = start_event;
+                    fail_event["event"] = json!("history_page");
+                    fail_event["error"] =
+                        json!("Kênh nhắn tin chưa kết nối. Đang giữ nguyên lịch sử.");
+                    let _ = self.model.apply(&fail_event);
+                    self.dirty = true;
+                    return Err("Kênh nhắn tin chưa kết nối. Đang giữ nguyên lịch sử.".to_owned());
+                }
+                self.dirty = true;
+                Ok(ActionOutcome::default())
+            }
+            "select" => {
+                let resolved = payload["index"]
+                    .as_u64()
+                    .map(|i| i as usize)
+                    .filter(|&i| i < self.model.threads.len())
+                    .or_else(|| {
+                        let key = payload["key"].as_str()?;
+                        let mut parts = key.splitn(3, ':');
+                        let p = parts.next()?;
+                        let a = parts.next()?;
+                        let id = parts.next()?;
+                        self.model.find_thread_index(p, a, id)
+                    });
+                if let Some(idx) = resolved {
+                    self.selected = Some(idx);
+                    self.model.mark_thread_read(idx);
+                    self.dirty = true;
+                    Ok(ActionOutcome::default())
+                } else {
+                    Err("Hội thoại không tồn tại.".to_owned())
+                }
             }
             "fetch_history" => {
-                if let Some(idx) = payload["index"].as_u64().map(|i| i as usize) {
-                    if let Some(t) = self.model.threads.get(idx) {
-                        let platform=t.platform.clone();
-                        let cmd=json!({"cmd":"fetch_history","account_id":t.account_id,"thread_id":t.id,"thread_type":t.kind});
-                        let _ = self.write(&platform, &cmd);
-                    }
+                if let Some(idx) = payload["index"].as_u64().map(|i| i as usize)
+                    && let Some(t) = self.model.threads.get(idx)
+                {
+                    let platform = t.platform.clone();
+                    let cmd = json!({
+                        "cmd": "fetch_history",
+                        "account_id": t.account_id,
+                        "thread_id": t.id,
+                        "thread_type": t.kind
+                    });
+                    return self
+                        .write(&platform, &cmd)
+                        .map(|()| ActionOutcome::default())
+                        .map_err(|_| "Kênh nhắn tin chưa kết nối để tải lịch sử.".to_owned());
                 }
+                Err("Hội thoại không tồn tại.".to_owned())
             }
             "connect" => {
                 let platform = payload["platform"].as_str().unwrap_or("");
-                if matches!(platform, "zalo" | "messenger") { self.start(platform, false); }
+                if matches!(platform, "zalo" | "messenger") {
+                    self.start(platform, false);
+                    if self.workers.contains_key(platform) {
+                        self.dirty = true;
+                        Ok(ActionOutcome::default())
+                    } else {
+                        let msg = self
+                            .statuses
+                            .get(platform)
+                            .cloned()
+                            .unwrap_or_else(|| "Không mở được kết nối tới nền tảng.".to_owned());
+                        self.set_banner(&msg);
+                        Err(msg)
+                    }
+                } else {
+                    Err("Nền tảng không hợp lệ.".to_owned())
+                }
             }
             "draft" => {
-                if let Some(idx) = payload["index"].as_u64().map(|i| i as usize) {
-                    if let Some(t) = self.model.threads.get_mut(idx) {
-                        t.draft = payload["text"].as_str().unwrap_or("").to_string();
-                        self.sync_web_snapshot();
-                    }
+                if let Some(idx) = payload["index"].as_u64().map(|i| i as usize)
+                    && let Some(t) = self.model.threads.get_mut(idx)
+                {
+                    t.draft = payload["text"].as_str().unwrap_or("").to_string();
+                    self.dirty = true;
+                    return Ok(ActionOutcome::default());
                 }
+                Err("Hội thoại không tồn tại.".to_owned())
             }
             "send" => {
-                if let Some(idx) = payload["index"].as_u64().map(|i| i as usize) {
-                    self.selected = Some(idx);
-                    let txt = payload["text"].as_str().unwrap_or("");
-                    self.send_text(idx, txt);
-                }
+                let Some(idx) = payload["index"]
+                    .as_u64()
+                    .map(|i| i as usize)
+                    .filter(|&i| i < self.model.threads.len())
+                else {
+                    let msg = "Chọn một hội thoại bên trái trước khi gửi tin nhắn.";
+                    self.set_banner(msg);
+                    return Err(msg.to_owned());
+                };
+                self.selected = Some(idx);
+                let txt = payload["text"].as_str().unwrap_or("");
+                self.send_text(idx, txt).map(|()| ActionOutcome::default())
             }
             "auth_submit" => {
-                if !self.auth.open || payload["seq"].as_u64() != Some(self.auth.seq) { return; }
+                if !self.auth.open || payload["seq"].as_u64() != Some(self.auth.seq) {
+                    return Err("Hộp xác thực đã đóng hoặc hết hạn.".to_owned());
+                }
+                if self.auth.platform == "messenger" && !self.auth.history {
+                    if let Some(login) = &self.messenger_login_host {
+                        login.focus();
+                        login.trigger_cookie_check();
+                        self.update_status("messenger", "Đang kiểm tra phiên đăng nhập Messenger…");
+                        return Ok(ActionOutcome::default());
+                    }
+                }
                 let fields = payload["fields"].clone();
                 let platform = self.auth.platform.clone();
-                let cmd = if self.auth.history { "restore_history" } else { "auth" };
-                if self.write(&platform, &json!({"cmd":cmd,"account_id":self.auth.account_id,"fields":fields})).is_err() {
-                    self.update_status(&platform, "Không gửi được bước đăng nhập. Hãy thử lại.");
-                    return;
+                let cmd = if self.auth.history {
+                    "restore_history"
+                } else {
+                    "auth"
+                };
+                if self
+                    .write(
+                        &platform,
+                        &json!({"cmd": cmd, "account_id": self.auth.account_id, "fields": fields}),
+                    )
+                    .is_err()
+                {
+                    let msg = "Không gửi được bước đăng nhập. Hãy thử lại.";
+                    self.update_status(&platform, msg);
+                    self.set_banner(msg);
+                    return Err(msg.to_owned());
                 }
                 self.close_auth();
                 self.update_status(&platform, "Đang xác minh đăng nhập…");
+                Ok(ActionOutcome::default())
             }
-            "auth_cancel" => self.cancel_auth(),
+            "focus_messenger_login" => {
+                if let Some(login) = &self.messenger_login_host {
+                    login.focus();
+                }
+                Ok(ActionOutcome::default())
+            }
+            "auth_cancel" => {
+                self.cancel_auth();
+                Ok(ActionOutcome::default())
+            }
             "copy" => {
                 if let Some(txt) = payload["text"].as_str() {
                     let _ = copy_to_clipboard(self.hwnd, txt);
                 }
+                Ok(ActionOutcome::default())
             }
-            _ => {}
+            "call" => {
+                let mode = CallMode::parse(payload["mode"].as_str()).map_err(|e| {
+                    self.set_banner(e);
+                    e.to_owned()
+                })?;
+                let resolved = payload["index"]
+                    .as_u64()
+                    .map(|i| i as usize)
+                    .filter(|&i| i < self.model.threads.len())
+                    .or_else(|| {
+                        let platform = payload["platform"].as_str()?;
+                        let thread_id = payload["thread_id"].as_str()?;
+                        let account_id = payload["account_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| self.active_accounts.get(platform).map(String::as_str))?;
+                        self.model.find_thread_index(platform, account_id, thread_id)
+                    });
+                let Some(idx) = resolved else {
+                    let msg = "Không tìm thấy hội thoại để gọi điện.";
+                    self.set_banner(msg);
+                    return Err(msg.to_owned());
+                };
+                let target = {
+                    let t = &self.model.threads[idx];
+                    CallTarget {
+                        platform: t.platform.clone(),
+                        account_id: t.account_id.clone(),
+                        thread_id: t.id.clone(),
+                        thread_kind: t.kind,
+                        title: t.title.clone(),
+                        avatar_url: t.avatar_url.clone(),
+                    }
+                };
+                let mut host = AppCallHost {
+                    online: &self.online,
+                    workers: &mut self.workers,
+                };
+                match self.calls.start_call(&mut host, &target, mode) {
+                    Ok(banner) => {
+                        self.set_banner(&banner);
+                        Ok(ActionOutcome::default())
+                    }
+                    Err(err) => {
+                        self.set_banner(&err);
+                        Err(err)
+                    }
+                }
+            }
+            "answer_call" => {
+                let req_call_id = payload["call_id"].as_str().unwrap_or("");
+                let thread_kind = self
+                    .calls
+                    .incoming_call
+                    .as_ref()
+                    .and_then(|c| {
+                        self.model
+                            .find_thread_index(&c.platform, &c.account_id, &c.thread_id)
+                    })
+                    .map(|i| self.model.threads[i].kind)
+                    .unwrap_or(0);
+                let mut host = AppCallHost {
+                    online: &self.online,
+                    workers: &mut self.workers,
+                };
+                match self.calls.answer_call(&mut host, req_call_id, thread_kind) {
+                    Ok(banner) => {
+                        self.set_banner(&banner);
+                        Ok(ActionOutcome::default())
+                    }
+                    Err(err) => {
+                        self.set_banner(&err);
+                        Err(err)
+                    }
+                }
+            }
+            "end_call" => {
+                let req_call_id = payload["call_id"].as_str().unwrap_or("");
+                if self
+                    .calls
+                    .active_call
+                    .as_ref()
+                    .is_some_and(|c| c.platform == "messenger")
+                {
+                    if let Some(mut host) = self.messenger_call_host.take() {
+                        host.close();
+                    }
+                }
+                let mut host = AppCallHost {
+                    online: &self.online,
+                    workers: &mut self.workers,
+                };
+                match self.calls.end_call(&mut host, req_call_id) {
+                    Ok(banner) => {
+                        self.set_banner(&banner);
+                        Ok(ActionOutcome::default())
+                    }
+                    Err(err) => {
+                        self.set_banner(&err);
+                        Err(err)
+                    }
+                }
+            }
+            "toggle_call_mute" => {
+                let req_call_id = payload["call_id"].as_str().unwrap_or("");
+                let req_muted = payload["muted"].as_bool();
+                let mut host = AppCallHost {
+                    online: &self.online,
+                    workers: &mut self.workers,
+                };
+                match self.calls.set_call_mute(&mut host, req_call_id, req_muted) {
+                    Ok(_) => {
+                        if let Some(active) = self.calls.active_call.as_ref()
+                            && active.platform == "messenger"
+                            && let Some(mcall) = self.messenger_call_host.as_ref()
+                        {
+                            mcall.set_mute(active.muted);
+                        }
+                        self.dirty = true;
+                        Ok(ActionOutcome::default())
+                    }
+                    Err(err) => {
+                        self.set_banner(&err);
+                        Err(err)
+                    }
+                }
+            }
+            "toggle_call_camera" => {
+                let req_call_id = payload["call_id"].as_str().unwrap_or("");
+                let req_enabled = payload["enabled"].as_bool();
+                let mut host = AppCallHost {
+                    online: &self.online,
+                    workers: &mut self.workers,
+                };
+                match self.calls.set_call_camera(&mut host, req_call_id, req_enabled) {
+                    Ok(_) => {
+                        if let Some(active) = self.calls.active_call.as_ref()
+                            && active.platform == "messenger"
+                            && let Some(mcall) = self.messenger_call_host.as_ref()
+                        {
+                            mcall.set_camera(active.camera_enabled);
+                        }
+                        self.dirty = true;
+                        Ok(ActionOutcome::default())
+                    }
+                    Err(err) => {
+                        self.set_banner(&err);
+                        Err(err)
+                    }
+                }
+            }
+            "toggle_call_screen_share" => {
+                let req_call_id = payload["call_id"].as_str().unwrap_or("");
+                let req_enabled = payload["enabled"].as_bool();
+                let req_source = payload["source"].as_str();
+                let mut host = AppCallHost {
+                    online: &self.online,
+                    workers: &mut self.workers,
+                };
+                match self.calls.set_call_screen_share(
+                    &mut host,
+                    req_call_id,
+                    req_enabled,
+                    req_source,
+                ) {
+                    Ok(_) => {
+                        self.dirty = true;
+                        Ok(ActionOutcome::default())
+                    }
+                    Err(err) => {
+                        self.set_banner(&err);
+                        Err(err)
+                    }
+                }
+            }
+            "dismiss_call" => {
+                let req_call_id = payload["call_id"].as_str().unwrap_or("");
+                if self
+                    .calls
+                    .active_call
+                    .as_ref()
+                    .is_some_and(|c| c.platform == "messenger")
+                {
+                    if let Some(mut host) = self.messenger_call_host.take() {
+                        host.close();
+                    }
+                }
+                let mut host = AppCallHost {
+                    online: &self.online,
+                    workers: &mut self.workers,
+                };
+                if self.calls.dismiss_call(&mut host, req_call_id) {
+                    self.dirty = true;
+                }
+                Ok(ActionOutcome::default())
+            }
+            "call_open_zalo_pc" => {
+                let thread_id = payload["thread_id"].as_str().unwrap_or("");
+                let kind = payload["kind"]
+                    .as_u64()
+                    .or_else(|| payload["thread_type"].as_u64())
+                    .unwrap_or(0) as u32;
+                let uri = build_zalo_call_uri(thread_id, kind).inspect_err(|e| {
+                    self.set_banner(e);
+                })?;
+                launch_os_uri(self.hwnd, &uri).map_err(|_| {
+                    let msg = "Không mở được Zalo PC. Hãy kiểm tra Zalo PC đã được cài trên máy.";
+                    self.set_banner(msg);
+                    msg.to_owned()
+                })?;
+                self.set_banner("Đang mở hội thoại trong Zalo PC…");
+                Ok(ActionOutcome::default())
+            }
+            "set_notifications" => {
+                let Some(enabled) = payload["enabled"].as_bool() else {
+                    return Err("Giá trị cài đặt thông báo không hợp lệ.".to_owned());
+                };
+                self.notifications_enabled = enabled;
+                self.dirty = true;
+                Ok(ActionOutcome::default())
+            }
+            "send_call_signal" => {
+                let sig = payload["payload"].as_str().unwrap_or("");
+                if !sig.starts_with(CALL_SIGNAL_PREFIX)
+                    || !sig.ends_with(']')
+                    || sig.len() > 8192
+                    || sig.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+                {
+                    return Err("Tín hiệu cuộc gọi P2P không hợp lệ.".to_owned());
+                }
+                let resolved = payload["index"]
+                    .as_u64()
+                    .map(|i| i as usize)
+                    .filter(|&i| i < self.model.threads.len())
+                    .or_else(|| {
+                        let platform = payload["platform"].as_str()?;
+                        let thread_id = payload["thread_id"].as_str()?;
+                        let account_id = payload["account_id"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| self.active_accounts.get(platform).map(String::as_str))?;
+                        self.model.find_thread_index(platform, account_id, thread_id)
+                    });
+                let Some(idx) = resolved else {
+                    return Err("Không tìm thấy hội thoại để gửi tín hiệu cuộc gọi.".to_owned());
+                };
+                let (platform, account_id, thread_id, thread_kind) = {
+                    let t = &self.model.threads[idx];
+                    (t.platform.clone(), t.account_id.clone(), t.id.clone(), t.kind)
+                };
+                if !self.online.get(&platform).copied().unwrap_or(false) {
+                    return Err("Kênh này chưa kết nối để gửi tín hiệu cuộc gọi P2P.".to_owned());
+                }
+                self.request += 1;
+                let req_id = format!("callsig-{}-{}", std::process::id(), self.request);
+                let cmd = json!({
+                    "cmd": "send",
+                    "platform": platform,
+                    "account_id": account_id,
+                    "thread_id": thread_id,
+                    "thread_type": thread_kind,
+                    "text": sig,
+                    "request_id": req_id,
+                });
+                self.write(&platform, &cmd)
+                    .map(|()| ActionOutcome::default())
+                    .map_err(|_| "Không gửi được tín hiệu cuộc gọi P2P tới bộ kết nối.".to_owned())
+            }
+            _ => Err("Hành động không hỗ trợ.".to_owned()),
         }
     }
+
+    unsafe fn handle_upload_attachment(
+        &mut self,
+        req: UploadAttachmentRequest,
+    ) -> Result<ActionOutcome, String> {
+        let cleanup_file = |path: &Path| {
+            let _ = std::fs::remove_file(path);
+        };
+        if !is_owned_upload_path(&self.data, &req.file_path) {
+            let msg = "Đường dẫn tệp tải lên không hợp lệ.";
+            self.set_banner(msg);
+            return Err(msg.to_owned());
+        }
+        let resolved = req
+            .index
+            .filter(|&i| i < self.model.threads.len())
+            .or_else(|| {
+                let acc = if !req.account_id.is_empty() {
+                    req.account_id.as_str()
+                } else {
+                    self.active_accounts.get(&req.platform).map(String::as_str)?
+                };
+                self.model
+                    .find_thread_index(&req.platform, acc, &req.thread_id)
+            });
+        let Some(idx) = resolved else {
+            cleanup_file(&req.file_path);
+            let msg = "Không tìm thấy hội thoại để gửi tệp đính kèm.";
+            self.set_banner(msg);
+            return Err(msg.to_owned());
+        };
+        let (platform, account_id, thread_id, thread_kind) = {
+            let t = &self.model.threads[idx];
+            (t.platform.clone(), t.account_id.clone(), t.id.clone(), t.kind)
+        };
+        if !self.online.get(&platform).copied().unwrap_or(false) {
+            cleanup_file(&req.file_path);
+            let msg = "Kênh này chưa kết nối. Hãy đăng nhập và chờ kết nối trước khi gửi tệp.";
+            self.set_banner(msg);
+            return Err(msg.to_owned());
+        }
+        self.request += 1;
+        let client_id = format!("upload-{}-{}", std::process::id(), self.request);
+        let kind = classify_attachment_kind(&req.mime, &req.filename);
+        let attachment = Attachment {
+            kind: kind.to_owned(),
+            url: String::new(),
+            preview_url: String::new(),
+            name: req.filename.clone(),
+        };
+        if let Err(err) = self
+            .model
+            .queue_attachment(idx, &client_id, &req.caption, attachment)
+        {
+            cleanup_file(&req.file_path);
+            self.set_banner(err);
+            return Err(err.to_owned());
+        }
+        let cmd = json!({
+            "cmd": "send_attachment",
+            "platform": platform,
+            "account_id": account_id,
+            "thread_id": thread_id,
+            "thread_type": thread_kind,
+            "file_path": req.file_path.to_string_lossy(),
+            "filename": req.filename,
+            "mime": req.mime,
+            "text": req.caption,
+            "client_id": client_id,
+            "request_id": client_id,
+        });
+        if self.write(&platform, &cmd).is_err() {
+            self.model.ack(&client_id, None);
+            cleanup_file(&req.file_path);
+            let msg = "Chưa kết nối; không gửi được tệp đính kèm.";
+            self.update_status(&platform, msg);
+            self.set_banner(msg);
+            self.dirty = true;
+            self.render_chat(false);
+            return Err(msg.to_owned());
+        }
+        self.selected = Some(idx);
+        self.dirty = true;
+        self.render_chat(false);
+        Ok(ActionOutcome {
+            client_id: Some(client_id),
+        })
+    }
+
     unsafe fn event(&mut self, event: Value) {
-        if event["event"] == "_ui_action" {
-            self.handle_ui_action(&event["payload"]);
+        let platform = event["platform"].as_str().unwrap_or("").to_owned();
+        if !self.workers.get(&platform).is_some_and(|worker| {
+            event["_generation"].as_u64() == Some(worker.generation)
+        }) {
             return;
         }
-        let platform = event["platform"].as_str().unwrap_or("").to_owned();
-        if event["_generation"].as_u64() != self.workers.get(&platform).map(|w| w.generation) { return }
-        let online = chat_hub::model::connection_state(self.online.get(&platform).copied().unwrap_or(false), event["event"].as_str().unwrap_or(""));
+        let event_name = event["event"].as_str().unwrap_or("");
+        if let Some(acc) = event["account_id"].as_str().filter(|s| !s.is_empty())
+            && matches!(
+                event_name,
+                "connected"
+                    | "session"
+                    | "thread"
+                    | "message"
+                    | "zalo_sync"
+                    | "history_available"
+                    | "history_done"
+                    | "call_incoming"
+                    | "incoming_call"
+            )
+        {
+            self.active_accounts.insert(platform.clone(), acc.to_owned());
+        }
+        let online = chat_hub::model::connection_state(
+            self.online.get(&platform).copied().unwrap_or(false),
+            event_name,
+        );
         self.online.insert(platform.clone(), online);
-        match event["event"].as_str().unwrap_or("") {
-            "message" | "thread" | "contact" | "reaction" | "history_page" | "history_available" => {
-                if self.model.apply(&event).is_ok() { self.dirty = true; }
+        match event_name {
+            "message"
+            | "thread"
+            | "contact"
+            | "reaction"
+            | "presence"
+            | "typing"
+            | "read"
+            | "receipt"
+            | "history_page"
+            | "history_available" => {
+                let notify_candidate = if event_name == "message"
+                    && event["history_page"].as_bool() != Some(true)
+                    && event["historical"].as_bool() != Some(true)
+                    && event["own"].as_bool() != Some(true)
+                    && event["recalled"].as_bool() != Some(true)
+                {
+                    let acc = event["account_id"].as_str().unwrap_or("");
+                    let tid = event["thread_id"].as_str().unwrap_or("");
+                    let mid = event["id"].as_str().unwrap_or("");
+                    if !acc.is_empty() && !tid.is_empty() && !mid.is_empty() {
+                        let already_seen = self
+                            .model
+                            .find_thread_index(&platform, acc, tid)
+                            .is_some_and(|idx| {
+                                self.model.threads[idx].messages.iter().any(|m| m.id == mid)
+                            });
+                        if already_seen {
+                            None
+                        } else {
+                            Some((acc.to_owned(), tid.to_owned(), mid.to_owned()))
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if self.model.apply_with_selected(&event, self.selected).is_ok() {
+                    if let Some((acc, tid, mid)) = notify_candidate
+                        && let Some(idx) = self.model.find_thread_index(&platform, &acc, &tid)
+                    {
+                        let (sender, raw_text, snippet) = {
+                            let t = &self.model.threads[idx];
+                            let msg = t.messages.iter().rev().find(|m| m.id == mid);
+                            let sender = msg
+                                .map(|m| m.sender.as_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(t.title.as_str())
+                                .to_owned();
+                            let raw_text = msg.map(|m| m.text.as_str()).unwrap_or("").to_owned();
+                            let body = if is_call_signal(&raw_text) {
+                                "📞 Cuộc gọi P2P ChatHub".to_owned()
+                            } else if !raw_text.is_empty() {
+                                raw_text.clone()
+                            } else {
+                                t.snippet.clone()
+                            };
+                            (sender, raw_text, body)
+                        };
+                        if is_call_signal(&raw_text) {
+                            if self.notifications_enabled {
+                                let body = format!("📞 Cuộc gọi P2P ChatHub đến từ {sender}");
+                                self.show_tray_balloon("Cuộc gọi đến — ChatHub", &body);
+                                self.flash_if_unfocused();
+                            }
+                        } else {
+                            self.notify_live_message(&platform, idx, &sender, &snippet);
+                        }
+                    }
+                    if event_name == "history_available" {
+                        if platform == "zalo" {
+                            self.zalo_sync_rev += 1;
+                        } else if platform == "messenger" {
+                            self.meta_sync_rev += 1;
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            "zalo_sync" => {
+                let stage = event["stage"].as_str().unwrap_or("idle").to_owned();
+                self.zalo_sync = ZaloSyncState {
+                    stage: stage.clone(),
+                    message: event["message"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(240)
+                        .collect(),
+                    reason: event["reason"]
+                        .as_str()
+                        .unwrap_or("")
+                        .chars()
+                        .take(80)
+                        .collect(),
+                    can_retry: event["can_retry"].as_bool().unwrap_or(false),
+                    imported_threads: event["imported_threads"].as_u64().unwrap_or(0),
+                    imported_messages: event["imported_messages"].as_u64().unwrap_or(0),
+                };
+                if stage == "ready" {
+                    self.zalo_sync_rev += 1;
+                }
+                self.dirty = true;
             }
             "session" => {
                 let mut saved = false;
                 if let Ok(data) = serde_json::to_vec(&event["session"]) {
-                    saved = secure::save(&self.data.join(format!("{platform}.session")), &data).is_ok();
-                    if !saved { self.update_status(&platform, "Đã nhận phiên nhưng không lưu được an toàn; lần sau cần đăng nhập lại."); }
+                    saved = secure::save(&self.data.join(format!("{platform}.session")), &data)
+                        .is_ok();
+                    if !saved {
+                        self.update_status(
+                            &platform,
+                            "Đã nhận phiên nhưng không lưu được an toàn; lần sau cần đăng nhập lại.",
+                        );
+                    }
                 }
                 if let Some(request) = event["request_id"].as_str() {
-                    let _ = self.write(&platform,&json!({"cmd":"session_saved","request_id":request,"account_id":event["account_id"],"success":saved}));
+                    let _ = self.write(
+                        &platform,
+                        &json!({
+                            "cmd": "session_saved",
+                            "request_id": request,
+                            "account_id": event["account_id"],
+                            "success": saved
+                        }),
+                    );
                 }
             }
             "history_done" => {
-                if self.auth.history && self.auth.platform == platform { self.close_auth(); }
-                self.update_status(&platform,event["text"].as_str().unwrap_or("Đã mở bộ nhớ an toàn."));
+                if self.auth.history && self.auth.platform == platform {
+                    self.close_auth();
+                }
+                if platform == "messenger" {
+                    self.meta_sync_rev += 1;
+                }
+                self.update_status(
+                    &platform,
+                    event["text"].as_str().unwrap_or("Đã mở bộ nhớ an toàn."),
+                );
             }
             "qr" | "login" => self.auth_view(&platform, &event),
             "connected" => {
-                if self.auth.platform == platform { self.close_auth(); }
-                if platform == "zalo" { let _ = std::fs::remove_file(self.data.join("zalo-qr.png")); }
+                if self.auth.platform == platform {
+                    self.close_auth();
+                }
+                if platform == "zalo" {
+                    let _ = std::fs::remove_file(self.data.join("zalo-qr.png"));
+                    self.zalo_sync_rev += 1;
+                } else if platform == "messenger" {
+                    self.meta_sync_rev += 1;
+                }
                 self.update_status(&platform, event["text"].as_str().unwrap_or("Đã kết nối."));
+                // Re-hydrate the currently selected thread on this platform if it was selected early.
+                if let Some(idx) = self.selected
+                    && let Some(t) = self.model.threads.get(idx)
+                    && t.platform == platform
+                {
+                    let cmd = json!({
+                        "cmd": "fetch_history",
+                        "account_id": t.account_id,
+                        "thread_id": t.id,
+                        "thread_type": t.kind
+                    });
+                    let _ = self.write(&platform, &cmd);
+                }
                 self.render_chat(false);
             }
-            "status" | "error" | "offline" => {
+            "status" => {
+                self.update_status(&platform, event["text"].as_str().unwrap_or("Đang cập nhật…"));
+                self.render_chat(false);
+            }
+            "error" | "offline" => {
+                self.model.fail_pending(&platform);
                 self.update_status(&platform, event["text"].as_str().unwrap_or("Lỗi kết nối."));
-                if platform == "messenger" && event["event"] == "error" { self.auth_view(&platform, &event); }
+                if platform == "messenger" && event_name == "error" {
+                    self.auth_view(&platform, &event);
+                }
+                self.dirty = true;
                 self.render_chat(false);
             }
             "sent" | "send_error" => {
                 self.save_draft();
-                let request = event["request_id"].as_str().unwrap_or("");
-                self.model.ack(request, if event["event"] == "sent" { event["id"].as_str() } else { None });
+                let request = event["request_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| event["client_id"].as_str().filter(|s| !s.is_empty()))
+                    .unwrap_or("");
+                self.model.ack(
+                    request,
+                    if event_name == "sent" {
+                        event["id"].as_str()
+                    } else {
+                        None
+                    },
+                );
                 self.dirty = true;
                 self.render_chat(true);
-                if event["event"] == "send_error" { self.update_status(&platform, event["text"].as_str().unwrap_or("Chưa xác nhận gửi.")); }
+                if event_name == "send_error" {
+                    let msg = event["text"].as_str().unwrap_or("Chưa xác nhận gửi.");
+                    self.update_status(&platform, msg);
+                    self.set_banner(msg);
+                }
+            }
+            "call_incoming" | "incoming_call" => {
+                let account_id = event["account_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| self.active_accounts.get(&platform).cloned())
+                    .unwrap_or_default();
+                let thread_id = event["thread_id"].as_str().unwrap_or("").to_owned();
+                let call_id = event["call_id"].as_str().unwrap_or("").to_owned();
+                let thread_meta = self
+                    .model
+                    .find_thread_index(&platform, &account_id, &thread_id)
+                    .map(|i| {
+                        (
+                            self.model.threads[i].title.clone(),
+                            self.model.threads[i].avatar_url.clone(),
+                        )
+                    });
+                let mut caller = event["caller"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(120)
+                    .collect::<String>();
+                if caller.is_empty() {
+                    caller = thread_meta
+                        .as_ref()
+                        .map(|(t, _)| t.clone())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or_else(|| thread_id.clone());
+                }
+                let mut caller_avatar = event["caller_avatar"].as_str().unwrap_or("").to_owned();
+                if caller_avatar.is_empty()
+                    && let Some((_, av)) = thread_meta
+                {
+                    caller_avatar = av;
+                }
+                let mode = CallMode::from_event(event["mode"].as_str(), event["video"].as_bool());
+                let raw_call_url = event["call_url"].as_str().unwrap_or("").to_owned();
+                let timestamp = event["timestamp"].as_i64().unwrap_or(0);
+                let caller_for_notify = caller.clone();
+                if self.calls.on_incoming(
+                    IncomingCallInput {
+                        platform,
+                        account_id,
+                        thread_id,
+                        call_id,
+                        caller,
+                        caller_avatar,
+                        mode,
+                        raw_call_url,
+                        timestamp,
+                    },
+                    Instant::now(),
+                ) {
+                    self.dirty = true;
+                    self.notify_incoming_call(&caller_for_notify, mode);
+                }
+            }
+            "mcall_host_open" => {
+                if let Some(mut prev) = self.messenger_call_host.take() {
+                    prev.close();
+                }
+                let call_id = event["call_id"].as_str().unwrap_or("").to_owned();
+                let thread_id = event["thread_id"].as_str().unwrap_or("").to_owned();
+                let account_id = event["account_id"].as_str().unwrap_or("").to_owned();
+                let mode = if event["mode"].as_str() == Some("video") {
+                    "video".to_owned()
+                } else {
+                    "audio".to_owned()
+                };
+                let incoming = event["incoming"].as_bool().unwrap_or(false);
+                let target_url = event["url"].as_str().unwrap_or("").to_owned();
+                let cookies: Vec<Wv2Cookie> = event["cookies"]
+                    .as_array()
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| {
+                                let name = c["name"].as_str()?.to_owned();
+                                let value = c["value"].as_str()?.to_owned();
+                                let domain = c["domain"].as_str().unwrap_or(".facebook.com").to_owned();
+                                let expires = c["expires"].as_f64().unwrap_or(-1.0);
+                                Some(Wv2Cookie {
+                                    name,
+                                    value,
+                                    domain,
+                                    expires,
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let camera_enabled = mode == "video";
+                match MessengerCallHost::start(
+                    self.hwnd,
+                    TIMER,
+                    &self.data,
+                    Arc::clone(&self.mcall_video),
+                    self.wv2_tx.clone(),
+                    MessengerCallStartParams {
+                        call_id: call_id.clone(),
+                        thread_id: thread_id.clone(),
+                        account_id,
+                        mode,
+                        incoming,
+                        target_url,
+                        cookies,
+                    },
+                ) {
+                    Ok(host) => {
+                        let vgen = host.video_gen;
+                        self.messenger_call_host = Some(host);
+                        let remote_url = if self.ui_port > 0 {
+                            format!(
+                                "http://127.0.0.1:{}/api/mcall/video/remote?token={}&g={vgen}",
+                                self.ui_port, self.ui_token
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let local_url = if self.ui_port > 0 {
+                            format!(
+                                "http://127.0.0.1:{}/api/mcall/video/local?token={}&g={vgen}",
+                                self.ui_port, self.ui_token
+                            )
+                        } else {
+                            String::new()
+                        };
+                        let _ = self.calls.on_status_update(CallStatusUpdate {
+                            platform: "messenger",
+                            call_id: &call_id,
+                            thread_id: &thread_id,
+                            ok: true,
+                            state: Some(CallState::Connecting),
+                            muted: Some(false),
+                            camera_enabled: Some(camera_enabled),
+                            screen_sharing: Some(false),
+                            remote_video_url: (!remote_url.is_empty()).then_some(remote_url.as_str()),
+                            local_video_url: (!local_url.is_empty()).then_some(local_url.as_str()),
+                            detail: "",
+                            message: "Đang kết nối cuộc gọi Messenger trong ChatHub…",
+                        });
+                        self.dirty = true;
+                    }
+                    Err(msg) => {
+                        let _ = self.calls.on_status_update(CallStatusUpdate {
+                            platform: "messenger",
+                            call_id: &call_id,
+                            thread_id: &thread_id,
+                            ok: false,
+                            state: Some(CallState::Failed),
+                            muted: Some(false),
+                            camera_enabled: Some(false),
+                            screen_sharing: Some(false),
+                            remote_video_url: Some(""),
+                            local_video_url: Some(""),
+                            detail: &msg,
+                            message: &msg,
+                        });
+                        self.set_banner(&msg);
+                    }
+                }
+            }
+            "mcall_host_close" => {
+                if let Some(mut prev) = self.messenger_call_host.take() {
+                    prev.close();
+                }
+            }
+            "call_ended" => {
+                let call_id = event["call_id"].as_str().unwrap_or("");
+                let thread_id = event["thread_id"].as_str().unwrap_or("");
+                if platform == "messenger"
+                    && self.messenger_call_host.as_ref().is_some_and(|h| {
+                        (call_id.is_empty() || h.call_id == call_id)
+                            && (thread_id.is_empty() || h.thread_id == thread_id)
+                    })
+                {
+                    if let Some(mut host) = self.messenger_call_host.take() {
+                        host.close();
+                    }
+                }
+                let detail = event["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| event["detail"].as_str().filter(|s| !s.is_empty()))
+                    .unwrap_or("");
+                let ended = self.calls.on_ended(&platform, call_id, thread_id);
+                if !detail.is_empty() {
+                    self.set_banner(detail);
+                } else if ended {
+                    self.dirty = true;
+                }
+            }
+            "call_status" => {
+                let state = event["state"].as_str().and_then(CallState::parse);
+                let ok = event["ok"]
+                    .as_bool()
+                    .unwrap_or(!matches!(state, Some(CallState::Failed)));
+                let muted = event["muted"].as_bool();
+                let camera_enabled = event["camera_enabled"].as_bool();
+                let screen_sharing = event["screen_sharing"].as_bool();
+                let remote_video_url = event["remote_video_url"].as_str();
+                let local_video_url = event["local_video_url"].as_str();
+                let call_id = event["call_id"].as_str().unwrap_or("");
+                let thread_id = event["thread_id"].as_str().unwrap_or("");
+                let detail = event["detail"].as_str().unwrap_or("");
+                let msg = event["message"].as_str().unwrap_or("");
+                if let Some(banner) = self.calls.on_status_update(CallStatusUpdate {
+                    platform: &platform,
+                    call_id,
+                    thread_id,
+                    ok,
+                    state,
+                    muted,
+                    camera_enabled,
+                    screen_sharing,
+                    remote_video_url,
+                    local_video_url,
+                    detail,
+                    message: msg,
+                }) {
+                    self.set_banner(&banner);
+                } else {
+                    self.dirty = true;
+                }
             }
             "worker_exit" => {
                 self.save_draft();
-                if self.auth.platform == platform && (platform != "messenger" || self.auth.browser) { self.close_auth(); }
+                self.active_accounts.remove(&platform);
+                if platform == "zalo" {
+                    self.zalo_sync = ZaloSyncState::default();
+                } else if platform == "messenger" {
+                    if let Some(mut login) = self.messenger_login_host.take() {
+                        login.close();
+                    }
+                    if let Some(mut call) = self.messenger_call_host.take() {
+                        call.close();
+                    }
+                }
+                self.calls.on_platform_reset(&platform);
+                if self.auth.platform == platform && (platform != "messenger" || self.auth.browser) {
+                    self.close_auth();
+                }
                 if let Some(worker) = self.workers.remove(&platform) {
                     self.reaping.retain(|cleanup| !cleanup.is_finished());
                     self.reaping.push(thread::spawn(move || drop(worker)));
                 }
-                self.update_status(&platform, "Bộ kết nối đã dừng. Bấm kết nối để đăng nhập lại.");
+                self.update_status(
+                    &platform,
+                    "Bộ kết nối đã dừng. Bấm kết nối để đăng nhập lại.",
+                );
                 self.model.fail_pending(&platform);
                 self.dirty = true;
                 self.render_chat(true);
@@ -1808,11 +5190,134 @@ impl App {
             _ => {}
         }
     }
-    unsafe fn send_text(&mut self, index: usize, value: &str) {
-        let Some(t) = self.model.threads.get(index) else { self.set_banner("Chọn một hội thoại bên trái trước khi gửi tin nhắn."); return };
+
+    unsafe fn handle_messenger_wv2_event(&mut self, ev: MessengerWv2Event) {
+        match ev {
+            MessengerWv2Event::LoginCookiesReady(cookies) => {
+                if let Some(mut login) = self.messenger_login_host.take() {
+                    login.close();
+                }
+                self.close_auth();
+                focus_webview2(self.webview_host, self.hwnd);
+                let list: Vec<Value> = cookies.iter().map(Wv2Cookie::to_json).collect();
+                if self
+                    .write("messenger", &json!({"cmd": "auth_cookies", "cookies": list}))
+                    .is_err()
+                {
+                    let msg = "Không gửi được phiên Messenger tới bộ kết nối. Hãy thử kết nối lại.";
+                    self.update_status("messenger", msg);
+                    self.set_banner(msg);
+                } else {
+                    self.update_status("messenger", "Messenger: đang xác thực phiên đã đăng nhập…");
+                }
+            }
+            MessengerWv2Event::LoginNotReady => {
+                if let Some(login) = &self.messenger_login_host {
+                    login.focus();
+                }
+                self.auth_view(
+                    "messenger",
+                    &json!({
+                        "event": "login",
+                        "step": {
+                            "type": "browser",
+                            "instructions": "Chưa xác nhận đăng nhập xong. Hãy hoàn tất mật khẩu và mã xác minh trong cửa sổ đăng nhập của ChatHub. Khi vào được Facebook/Messenger, ChatHub sẽ tự động kết nối (hoặc bấm “Tôi đã đăng nhập” lại).",
+                            "submit_label": "Tôi đã đăng nhập",
+                            "user_input": {"fields": []}
+                        }
+                    }),
+                );
+            }
+            MessengerWv2Event::LoginWindowClosed => {
+                if let Some(mut login) = self.messenger_login_host.take() {
+                    login.close();
+                }
+                let _ = self.write("messenger", &json!({"cmd": "cancel_login"}));
+                if self.auth.open && self.auth.platform == "messenger" && !self.auth.history {
+                    self.close_auth();
+                }
+                self.update_status("messenger", "Đã đóng cửa sổ đăng nhập Messenger.");
+            }
+            MessengerWv2Event::LoginFailed(msg) => {
+                if let Some(mut login) = self.messenger_login_host.take() {
+                    login.close();
+                }
+                let _ = self.write("messenger", &json!({"cmd": "cancel_login"}));
+                self.update_status("messenger", &msg);
+                self.set_banner(&msg);
+            }
+            MessengerWv2Event::CallState {
+                call_id,
+                thread_id,
+                state,
+                detail,
+            } => {
+                let parsed = CallState::parse(&state);
+                let ok = !matches!(parsed, Some(CallState::Failed));
+                let default_msg = match parsed {
+                    Some(CallState::Ringing) => "Đang đổ chuông…",
+                    Some(CallState::Open) => "Đã kết nối cuộc gọi Messenger.",
+                    Some(CallState::Failed) => "Không kết nối được cuộc gọi Messenger trong ChatHub.",
+                    _ => "Đang kết nối cuộc gọi Messenger trong ChatHub…",
+                };
+                let msg = if detail.is_empty() { default_msg } else { detail.as_str() };
+                if let Some(banner) = self.calls.on_status_update(CallStatusUpdate {
+                    platform: "messenger",
+                    call_id: &call_id,
+                    thread_id: &thread_id,
+                    ok,
+                    state: parsed,
+                    muted: None,
+                    camera_enabled: None,
+                    screen_sharing: None,
+                    remote_video_url: None,
+                    local_video_url: None,
+                    detail: &detail,
+                    message: msg,
+                }) {
+                    self.set_banner(&banner);
+                } else {
+                    self.dirty = true;
+                }
+                if !ok {
+                    if let Some(mut host) = self.messenger_call_host.take() {
+                        host.close();
+                    }
+                    let _ = self.write(
+                        "messenger",
+                        &json!({"cmd": "end_call", "call_id": call_id, "thread_id": thread_id}),
+                    );
+                }
+            }
+            MessengerWv2Event::CallEnded {
+                call_id,
+                thread_id,
+            } => {
+                if let Some(mut host) = self.messenger_call_host.take() {
+                    host.close();
+                }
+                if self.calls.on_ended("messenger", &call_id, &thread_id) {
+                    self.dirty = true;
+                }
+                let _ = self.write(
+                    "messenger",
+                    &json!({"cmd": "end_call", "call_id": call_id, "thread_id": thread_id}),
+                );
+            }
+        }
+    }
+
+    unsafe fn send_text(&mut self, index: usize, value: &str) -> Result<(), String> {
+        let Some(t) = self.model.threads.get(index) else {
+            let msg = "Chọn một hội thoại bên trái trước khi gửi tin nhắn.";
+            self.set_banner(msg);
+            return Err(msg.to_owned());
+        };
         let platform = t.platform.clone();
         if !self.online.get(&platform).copied().unwrap_or(false) {
-            self.set_banner("Kênh này chưa kết nối. Hãy đăng nhập và chờ kết nối trước khi gửi."); return
+            let msg = "Kênh này chưa kết nối. Hãy đăng nhập và chờ kết nối trước khi gửi.";
+            self.set_banner(msg);
+            return Err(msg.to_owned());
         }
         self.request += 1;
         let request_id = format!("send-{}-{}", std::process::id(), self.request);
@@ -1821,20 +5326,33 @@ impl App {
                 let platform = command["platform"].as_str().unwrap_or("");
                 if self.write(platform, &command).is_err() {
                     self.model.ack(&request_id, None);
-                    self.update_status(platform, "Chưa kết nối; giữ bản nháp. Bấm nút nền tảng để đăng nhập.");
+                    let msg = "Chưa kết nối; giữ bản nháp. Bấm nút nền tảng để đăng nhập.";
+                    self.update_status(platform, msg);
+                    self.set_banner(msg);
+                    self.dirty = true;
+                    self.render_chat(false);
+                    return Err(msg.to_owned());
                 } else if !self.webview_active() {
                     text(self.compose, "");
                 }
                 self.dirty = true;
                 self.render_chat(false);
+                Ok(())
             }
-            Err(error) => self.set_banner(error),
+            Err(error) => {
+                self.set_banner(error);
+                Err(error.to_owned())
+            }
         }
     }
+
     unsafe fn send(&mut self) {
-        let Some(index) = self.selected else { self.set_banner("Chọn một hội thoại bên trái trước khi gửi tin nhắn."); return };
+        let Some(index) = self.selected else {
+            self.set_banner("Chọn một hội thoại bên trái trước khi gửi tin nhắn.");
+            return;
+        };
         let value = input(self.compose);
-        self.send_text(index, &value);
+        let _ = self.send_text(index, &value);
     }
 }
 
@@ -1917,6 +5435,14 @@ unsafe extern "system" fn auth_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 match wp & 0xffff {
                     AUTH_CANCEL => app.cancel_auth(),
                     AUTH_SUBMIT => {
+                        if app.auth.platform == "messenger" && !app.auth.history {
+                            if let Some(login) = &app.messenger_login_host {
+                                login.focus();
+                                login.trigger_cookie_check();
+                                app.update_status("messenger", "Đang kiểm tra phiên đăng nhập Messenger…");
+                                return 0;
+                            }
+                        }
                         let fields: serde_json::Map<String, Value> = app.auth.edits.iter().map(|(id, edit)| (id.clone(), json!(input(*edit)))).collect();
                         let platform = app.auth.platform.clone();
                         let cmd = if app.auth.history {"restore_history"} else {"auth"};
@@ -1936,8 +5462,30 @@ unsafe extern "system" fn auth_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_CLOSE { DestroyWindow(hwnd); return 0 }
-    if msg == WM_DESTROY { KillTimer(hwnd, TIMER); PostQuitMessage(0); return 0 }
+    if msg == WM_CLOSE {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if msg == WM_TRAYICON {
+        let tray_event = (lp as usize) & 0xffff;
+        if tray_event == WM_LBUTTONUP as usize
+            || tray_event == WM_LBUTTONDBLCLK as usize
+            || tray_event == NIN_BALLOONUSERCLICK
+        {
+            ShowWindow(hwnd, SW_RESTORE);
+            SetForegroundWindow(hwnd);
+        }
+        return 0;
+    }
+    if msg == WM_DESTROY {
+        KillTimer(hwnd, TIMER);
+        let app_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+        if !app_ptr.is_null() {
+            (*app_ptr).cleanup_ui_handles();
+        }
+        PostQuitMessage(0);
+        return 0;
+    }
     if msg == WM_PAINT { paint_main_window(hwnd); return 0 }
     if msg == WM_ERASEBKGND { return 1 }
     if msg == WM_GETMINMAXINFO {
@@ -1975,9 +5523,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_SIZE => { app.layout(); return 0 }
             WM_COMMAND => {
                 match command {
-                    CONNECT_ZALO => app.start("zalo", false),
-                    CONNECT_META => app.start("messenger", false),
-                    SEND => app.send(),
+                    CONNECT_ZALO => { app.start("zalo", false); if app.dirty { app.dirty = false; app.render(); } }
+                    CONNECT_META => { app.start("messenger", false); if app.dirty { app.dirty = false; app.render(); } }
+                    SEND => { app.send(); if app.dirty { app.dirty = false; app.render(); } }
                     FILTER_ALL => { app.save_draft(); app.filter_mode = 0; app.render(); }
                     FILTER_META => { app.save_draft(); app.filter_mode = 1; app.render(); }
                     FILTER_ZALO => { app.save_draft(); app.filter_mode = 2; app.render(); }
@@ -1986,7 +5534,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                         app.save_draft();
                         let lb_index = SendMessageW(app.list, LB_GETCURSEL, 0, 0);
                         app.selected = if lb_index < 0 { None } else { app.visible_threads.get(lb_index as usize).copied() };
+                        if let Some(index) = app.selected {
+                            app.model.mark_thread_read(index);
+                            let _ = app.handle_ui_action(&json!({"action": "fetch_history", "index": index}));
+                        }
                         app.render_chat(true);
+                        if app.dirty { app.dirty = false; app.sync_web_snapshot(); }
                     }
                     _ => {}
                 }
@@ -1994,8 +5547,65 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             }
             WM_TIMER if wp == TIMER => {
                 app.save_draft();
-                for _ in 0..250 { match app.rx.try_recv() { Ok(event) => app.event(event), Err(_) => break } }
-                if app.dirty { app.dirty = false; app.render(); }
+                let now = Instant::now();
+                if app.calls.expire(now) {
+                    app.dirty = true;
+                }
+                if app.model.expire_typing(now) {
+                    app.dirty = true;
+                }
+                if let Some(login) = app.messenger_login_host.as_mut() {
+                    login.poll_if_due();
+                }
+                while let Ok(wv_ev) = app.wv2_rx.try_recv() {
+                    app.handle_messenger_wv2_event(wv_ev);
+                }
+                // 1. Drain high-priority worker events first so login/session/sync/calls are never delayed.
+                while let Ok(priority_ev) = app.priority_rx.try_recv() {
+                    app.event(priority_ev);
+                }
+                // 2. Drain synchronous WebView2 UI actions & uploads immediately and flush snapshot before replying.
+                while let Ok(req) = app.action_rx.try_recv() {
+                    let res = match req.kind {
+                        UiRequestKind::Action(payload) => app.handle_ui_action(&payload),
+                        UiRequestKind::Upload(upload) => app.handle_upload_attachment(upload),
+                    };
+                    if app.dirty {
+                        app.dirty = false;
+                        app.render();
+                    }
+                    let reply = match res {
+                        Ok(outcome) => ActionReply {
+                            ok: true,
+                            rev: app.state_rev,
+                            error: String::new(),
+                            client_id: outcome.client_id,
+                        },
+                        Err(message) => ActionReply {
+                            ok: false,
+                            rev: app.state_rev,
+                            error: message,
+                            client_id: None,
+                        },
+                    };
+                    let _ = req.reply.try_send(reply);
+                }
+                // 3. Drain regular worker events within a bounded frame budget.
+                let start = Instant::now();
+                for _ in 0..500 {
+                    match app.rx.try_recv() {
+                        Ok(event) => app.event(event),
+                        Err(_) => break,
+                    }
+                    if start.elapsed() >= Duration::from_millis(15) {
+                        break;
+                    }
+                }
+                // 4. Flush any remaining dirty state ONCE per timer tick.
+                if app.dirty {
+                    app.dirty = false;
+                    app.render();
+                }
                 return 0
             }
             _ => {}
@@ -2006,66 +5616,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 pub fn run() { unsafe { run_native(); } }
 
-#[cfg(test)]
-mod lifecycle_tests {
-    use super::*;
-    use std::time::{Duration,Instant};
-
-    #[test]
-    #[ignore]
-    fn worker_fixture() {
-        let role=std::env::var("CHATHUB_FIXTURE_ROLE").unwrap_or_default();
-        let marker=PathBuf::from(std::env::var_os("CHATHUB_FIXTURE_MARKER").unwrap());
-        if role=="graceful" {
-            for line in std::io::stdin().lock().lines() {
-                if line.unwrap_or_default().contains("shutdown") {std::fs::write(marker,b"closed").unwrap();return}
-            }
-        } else {
-            if role=="stuck" {
-                let mut gate=String::new();std::io::stdin().read_line(&mut gate).unwrap();
-                let leaf=Command::new(std::env::current_exe().unwrap()).args(["--ignored","--exact","ui::lifecycle_tests::worker_fixture","--nocapture"])
-                    .env("CHATHUB_FIXTURE_ROLE","leaf").env("CHATHUB_FIXTURE_MARKER",marker.with_extension("leaf"))
-                    .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-                std::fs::write(marker.with_extension("pid"),leaf.id().to_string()).unwrap();
-            }
-            std::fs::write(marker,b"ready").unwrap();
-            thread::sleep(Duration::from_secs(30));
-        }
-    }
-
-    #[test]
-    fn stopping_worker_requests_shutdown_then_cleans_owned_profile() {unsafe{ check_stop(false); }}
-    #[test]
-    fn stuck_worker_is_terminated_and_owned_profile_is_cleaned() {unsafe{ check_stop(true); }}
-
-    unsafe fn check_stop(stuck:bool) {
-        let root=std::env::temp_dir().join(format!("chathub-lifecycle-{}-{}",std::process::id(),if stuck {"stuck"} else {"graceful"}));
-        std::fs::create_dir_all(&root).unwrap();
-        let profile=root.join("messenger-login-test");std::fs::create_dir(&profile).unwrap();
-        let marker=root.join("marker");
-        let mut child=Command::new(std::env::current_exe().unwrap()).args(["--ignored","--exact","ui::lifecycle_tests::worker_fixture","--nocapture"])
-            .env("CHATHUB_FIXTURE_ROLE",if stuck {"stuck"} else {"graceful"}).env("CHATHUB_FIXTURE_MARKER",&marker)
-            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
-        let job=worker_job(child.as_raw_handle()).unwrap();
-        let process=OpenProcess(PROCESS_SYNCHRONIZE,0,child.id());
-        let mut stdin=child.stdin.take().unwrap();
-        if stuck {writeln!(stdin,"start").unwrap();}
-        let (commands,rx)=mpsc::sync_channel::<Value>(16);
-        thread::spawn(move||for value in rx {let _=writeln!(stdin,"{value}");});
-        if stuck {let deadline=Instant::now()+Duration::from_secs(3);while !marker.exists()&&Instant::now()<deadline {thread::sleep(Duration::from_millis(10));}assert!(marker.exists());}
-        let descendant=if stuck {let id=std::fs::read_to_string(marker.with_extension("pid")).unwrap().parse().unwrap();OpenProcess(PROCESS_SYNCHRONIZE,0,id)} else {null_mut()};
-        let worker=Worker{child,commands,generation:0,job:job as usize,profile:Some(profile.clone())};
-        drop(worker);
-        assert_eq!(WaitForSingleObject(process,1000),WAIT_OBJECT_0,"worker survived shutdown");CloseHandle(process);
-        if stuck {assert!(!descendant.is_null());assert_eq!(WaitForSingleObject(descendant,1000),WAIT_OBJECT_0,"browser descendant survived worker shutdown");CloseHandle(descendant);}
-        assert!(!profile.exists(),"owned temporary browser profile remains");
-        if !stuck {assert_eq!(std::fs::read(&marker).unwrap(),b"closed","graceful shutdown was skipped");}
-        std::fs::remove_dir_all(root).unwrap();
-    }
-}
-
 unsafe fn run_native() {
     SetProcessDPIAware();
+    let instance_mutex = CreateMutexW(null(), 1, wide("Local\\ChatHubSingleInstance").as_ptr());
+    if !instance_mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+        message(
+            null_mut(),
+            "ChatHub đang chạy. Vui lòng dùng cửa sổ đang mở hoặc đóng cửa sổ cũ trước khi mở lại.",
+        );
+        CloseHandle(instance_mutex);
+        return;
+    }
+
     let instance = GetModuleHandleW(null());
 
     let main_class = wide("ChatHubNative");
@@ -2078,20 +5640,32 @@ unsafe fn run_native() {
     wc.lpfnWndProc = Some(window_proc);
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
     wc.hbrBackground = (COLOR_WINDOW + 1) as HBRUSH;
-    if RegisterClassW(&wc) == 0 { return }
+    if RegisterClassW(&wc) == 0 {
+        if !instance_mutex.is_null() { CloseHandle(instance_mutex); }
+        return;
+    }
 
     wc.lpszClassName = auth_class.as_ptr();
     wc.lpfnWndProc = Some(auth_proc);
-    if RegisterClassW(&wc) == 0 { return }
+    if RegisterClassW(&wc) == 0 {
+        if !instance_mutex.is_null() { CloseHandle(instance_mutex); }
+        return;
+    }
 
     wc.style = CS_DBLCLKS;
     wc.lpszClassName = chat_class.as_ptr();
     wc.lpfnWndProc = Some(chat_proc);
-    if RegisterClassW(&wc) == 0 { return }
+    if RegisterClassW(&wc) == 0 {
+        if !instance_mutex.is_null() { CloseHandle(instance_mutex); }
+        return;
+    }
 
-    let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, main_class.as_ptr(), wide("ChatHub — Messenger & Zalo").as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+    let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, main_class.as_ptr(), wide("ChatHub").as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, scale(1180), scale(800), null_mut(), null_mut(), instance, null());
-    if hwnd.is_null() { return }
+    if hwnd.is_null() {
+        if !instance_mutex.is_null() { CloseHandle(instance_mutex); }
+        return;
+    }
     DwmSetWindowAttribute(hwnd, 35, (&WHITE as *const u32).cast(), 4);
     DwmSetWindowAttribute(hwnd, 36, (&INK as *const u32).cast(), 4);
 
@@ -2100,13 +5674,26 @@ unsafe fn run_native() {
 
     let data = match private_data_dir() {
         Ok(data) => data,
-        Err(_) => { message(hwnd, "Không tạo được thư mục dữ liệu riêng an toàn. Ứng dụng sẽ dừng."); DestroyWindow(hwnd); return }
+        Err(_) => {
+            message(hwnd, "Không tạo được thư mục dữ liệu riêng an toàn. Ứng dụng sẽ dừng.");
+            DestroyWindow(hwnd);
+            if gdiplus != 0 { GdiplusShutdown(gdiplus); }
+            if !instance_mutex.is_null() { CloseHandle(instance_mutex); }
+            return;
+        }
     };
+    sweep_stale_temp_dirs(&data);
+
     let job = CreateJobObjectW(null(), null());
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = mem::zeroed();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if job.is_null() || SetInformationJobObject(job, JobObjectExtendedLimitInformation, (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), mem::size_of_val(&limits) as u32) == 0 {
-        message(hwnd, "Không tạo được nhóm tiến trình an toàn."); if !job.is_null() { CloseHandle(job); } DestroyWindow(hwnd); return
+        message(hwnd, "Không tạo được nhóm tiến trình an toàn.");
+        if !job.is_null() { CloseHandle(job); }
+        DestroyWindow(hwnd);
+        if gdiplus != 0 { GdiplusShutdown(gdiplus); }
+        if !instance_mutex.is_null() { CloseHandle(instance_mutex); }
+        return;
     }
 
     let font = ui_font(15, 400);
@@ -2147,6 +5734,8 @@ unsafe fn run_native() {
         fonts,
         has_thread: false,
         platform: String::new(),
+        account_id: String::new(),
+        thread_id: String::new(),
         title: String::new(),
         account: String::new(),
         online: false,
@@ -2177,30 +5766,69 @@ unsafe fn run_native() {
     DwmSetWindowAttribute(auth_hwnd, 36, (&INK as *const u32).cast(), 4);
 
     let (tx, rx) = mpsc::channel();
+    let (priority_tx, priority_rx) = mpsc::channel();
+    let (action_tx, action_rx) = mpsc::channel();
+    let (wv2_tx, wv2_rx) = mpsc::channel();
+    let mcall_video = McallVideoHub::new();
     let root = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
-    let shared_state = Arc::new(Mutex::new(json!({})));
+    let shared_state: SharedState = Arc::new(Mutex::new(SnapshotCache {
+        rev: 0,
+        json: Arc::new("{}".to_owned()),
+    }));
 
-    let token = format!("ch-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+    let token = secure::random_token_hex(24).unwrap_or_else(|_| {
+        format!(
+            "ch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    });
     let demo_flag = if std::env::args().any(|a| a == "--demo") { "&demo=1" } else { "" };
     let fallback_controls = vec![meta_button, zalo_button, search, filter_all_btn, filter_meta_btn, filter_zalo_btn, list, chat, compose, send_button];
+    let mut ui_port: u16 = 0;
     let webview_host = if !std::env::args().any(|a| a == "--native-only") {
-        if let Some(port) = start_ui_server(root.clone(), data.clone(), token.clone(), Arc::clone(&shared_state), tx.clone(), hwnd as isize) {
+        if let Some(port) = start_ui_server(
+            root.clone(),
+            data.clone(),
+            token.clone(),
+            Arc::clone(&shared_state),
+            action_tx,
+            Arc::clone(&mcall_video),
+            hwnd as isize,
+        ) {
+            ui_port = port;
             let url = format!("http://127.0.0.1:{port}/?token={token}{demo_flag}");
             let wv_data = data.join("webview2-ui");
             let _ = std::fs::create_dir_all(&wv_data);
             init_webview2(hwnd, &wv_data, &url, fallback_controls)
-        } else { null_mut() }
-    } else { null_mut() };
+        } else {
+            null_mut()
+        }
+    } else {
+        null_mut()
+    };
 
     let mut app = Box::new(App {
         hwnd, list, chat, compose, search, zalo_button, meta_button, send_button,
         filter_all_btn, filter_meta_btn, filter_zalo_btn, filter_mode: 0, visible_threads: Vec::new(),
-        webview_host, shared_state,
+        webview_host, ui_port, ui_token: token, mcall_video, wv2_tx, wv2_rx,
+        messenger_login_host: None, messenger_call_host: None,
+        shared_state,
+        state_rev: 0, meta_sync_rev: 0, zalo_sync_rev: 0,
+        zalo_sync: ZaloSyncState::default(),
+        calls: CallManager::new(),
+        active_accounts: HashMap::new(),
+        banner: String::new(), banner_seq: 0,
         model: Model::default(), selected: None, workers: HashMap::new(), reaping: vec![], statuses: HashMap::new(), online: HashMap::new(),
-        tx, rx, root, data, job, font,
+        tx, rx, priority_tx, priority_rx, action_rx, root, data, job, instance_mutex, font,
         extra_fonts: vec![hero_font, title_font, section_font, bold_font, small_font, small_bold_font, tiny_font],
         auth: Auth { hwnd: auth_hwnd, open: false, seq: 0, platform: String::new(), browser: false, history: false, account_id: String::new(), is_qr: false, is_error: false, instructions: String::new(), submit_label: String::new(), fields_json: vec![], edits: vec![], children: vec![], bitmap: null_mut() },
-        generation: 0, request: 0, gdiplus, dirty: false,
+        generation: 0, request: 0, gdiplus,
+        notifications_enabled: true, tray_added: false, last_msg_notify: None, last_unread_title: 0,
+        dirty: false,
     });
     let app_ptr: *mut App = &mut *app;
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
@@ -2211,19 +5839,1501 @@ unsafe fn run_native() {
     }
     SendMessageW(search, WM_SETFONT, small_font as usize, 1);
 
+    app.add_tray_icon();
     app.layout();
     app.render();
     ShowWindow(hwnd, SW_SHOW);
     SetTimer(hwnd, TIMER, 80, None);
     if !std::env::args().any(|a| a == "--no-resume") {
-        for platform in ["messenger", "zalo"] { if app.data.join(format!("{platform}.session")).exists() { app.start(platform, true); } }
+        for platform in ["messenger", "zalo"] {
+            if app.data.join(format!("{platform}.session")).exists() {
+                app.start(platform, true);
+            }
+        }
+        if app.dirty {
+            app.dirty = false;
+            app.render();
+        }
     }
     let mut msg: MSG = mem::zeroed();
     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-        let target = if IsWindowVisible(auth_hwnd) != 0 { auth_hwnd } else { hwnd };
-        if IsDialogMessageW(target, &msg) == 0 { TranslateMessage(&msg); DispatchMessageW(&msg); }
+        let auth_visible = IsWindowVisible(auth_hwnd) != 0;
+        let use_dialog = auth_visible || !app.webview_active();
+        let handled = if use_dialog {
+            let target = if auth_visible { auth_hwnd } else { hwnd };
+            IsDialogMessageW(target, &msg) != 0
+        } else {
+            false
+        };
+        if !handled {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
     }
     SetWindowLongPtrW(auth_hwnd, GWLP_USERDATA, 0);
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
     drop(app);
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    #[ignore]
+    fn worker_fixture() {
+        let role = std::env::var("CHATHUB_FIXTURE_ROLE").unwrap_or_default();
+        let marker = PathBuf::from(std::env::var_os("CHATHUB_FIXTURE_MARKER").unwrap());
+        if role == "graceful" {
+            for line in std::io::stdin().lock().lines() {
+                if line.unwrap_or_default().contains("shutdown") {
+                    std::fs::write(marker, b"closed").unwrap();
+                    return;
+                }
+            }
+        } else {
+            let mut leaf_child = None;
+            if role == "stuck" {
+                let mut gate = String::new();
+                std::io::stdin().read_line(&mut gate).unwrap();
+                let leaf = Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--exact", "ui::lifecycle_tests::worker_fixture", "--nocapture"])
+                    .env("CHATHUB_FIXTURE_ROLE", "leaf")
+                    .env("CHATHUB_FIXTURE_MARKER", marker.with_extension("leaf"))
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                std::fs::write(marker.with_extension("pid"), leaf.id().to_string()).unwrap();
+                leaf_child = Some(leaf);
+            }
+            std::fs::write(marker, b"ready").unwrap();
+            thread::sleep(Duration::from_secs(30));
+            if let Some(mut leaf) = leaf_child {
+                let _ = leaf.kill();
+                let _ = leaf.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn stopping_worker_requests_shutdown_then_cleans_owned_profile() {
+        unsafe { check_stop(false); }
+    }
+
+    #[test]
+    fn stuck_worker_is_terminated_and_owned_profile_is_cleaned() {
+        unsafe { check_stop(true); }
+    }
+
+    unsafe fn check_stop(stuck: bool) {
+        let root = std::env::temp_dir().join(format!(
+            "chathub-lifecycle-{}-{}",
+            std::process::id(),
+            if stuck { "stuck" } else { "graceful" }
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let profile = root.join("messenger-login-test");
+        std::fs::create_dir(&profile).unwrap();
+        let marker = root.join("marker");
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "ui::lifecycle_tests::worker_fixture", "--nocapture"])
+            .env("CHATHUB_FIXTURE_ROLE", if stuck { "stuck" } else { "graceful" })
+            .env("CHATHUB_FIXTURE_MARKER", &marker)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = worker_job(child.as_raw_handle()).unwrap();
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, child.id());
+        let mut stdin = child.stdin.take().unwrap();
+        if stuck {
+            writeln!(stdin, "start").unwrap();
+        }
+        let (commands, rx) = mpsc::sync_channel::<Value>(16);
+        thread::spawn(move || {
+            for value in rx {
+                let _ = writeln!(stdin, "{value}");
+            }
+        });
+        if stuck {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !marker.exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(marker.exists());
+        }
+        let descendant = if stuck {
+            let id = std::fs::read_to_string(marker.with_extension("pid"))
+                .unwrap()
+                .parse()
+                .unwrap();
+            OpenProcess(PROCESS_SYNCHRONIZE, 0, id)
+        } else {
+            null_mut()
+        };
+        let worker = Worker {
+            child,
+            commands: Some(commands),
+            generation: 0,
+            job: job as usize,
+            profile: Some(profile.clone()),
+        };
+        drop(worker);
+        assert_eq!(WaitForSingleObject(process, 1000), WAIT_OBJECT_0, "worker survived shutdown");
+        CloseHandle(process);
+        if stuck {
+            assert!(!descendant.is_null());
+            assert_eq!(
+                WaitForSingleObject(descendant, 1000),
+                WAIT_OBJECT_0,
+                "browser descendant survived worker shutdown"
+            );
+            CloseHandle(descendant);
+        }
+        assert!(!profile.exists(), "owned temporary browser profile remains");
+        if !stuck {
+            assert_eq!(
+                std::fs::read(&marker).unwrap(),
+                b"closed",
+                "graceful shutdown was skipped"
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn http_roundtrip(port: u16, raw_request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.write_all(raw_request.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = stream.read_to_string(&mut out);
+        out
+    }
+
+    #[test]
+    fn http_bridge_supports_304_sync_actions_auth_and_concurrent_connections() {
+        let dir = std::env::temp_dir().join(format!("chathub-http-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let shared: SharedState = Arc::new(Mutex::new(SnapshotCache {
+            rev: 7,
+            json: Arc::new(json!({"rev": 7, "selected_key": null, "threads": []}).to_string()),
+        }));
+        let (action_tx, action_rx) = mpsc::channel::<UiActionRequest>();
+        let token = "tok_exact_secret_123".to_owned();
+        let port = start_ui_server(
+            dir.clone(),
+            dir.clone(),
+            token.clone(),
+            Arc::clone(&shared),
+            action_tx,
+            McallVideoHub::new(),
+            0,
+        )
+        .unwrap();
+
+        // Spawn simulated UI action processor thread (handles select + binary upload)
+        let shared_for_ui = Arc::clone(&shared);
+        let dir_for_ui = dir.clone();
+        let ui_thread = thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok(req) = action_rx.recv_timeout(Duration::from_secs(3)) {
+                    match req.kind {
+                        UiRequestKind::Action(payload) if payload["action"] == "select" => {
+                            let mut g = shared_for_ui.lock().unwrap();
+                            g.rev = 8;
+                            g.json = Arc::new(
+                                json!({"rev": 8, "selected_key": "zalo:a:1", "threads": []})
+                                    .to_string(),
+                            );
+                            let _ = req.reply.send(ActionReply {
+                                ok: true,
+                                rev: 8,
+                                error: String::new(),
+                                client_id: None,
+                            });
+                        }
+                        UiRequestKind::Upload(upload) => {
+                            assert_eq!(upload.platform, "zalo");
+                            assert_eq!(upload.account_id, "acc-1");
+                            assert_eq!(upload.thread_id, "tid-9");
+                            assert_eq!(upload.filename, "ảnh của tôi.png");
+                            assert_eq!(upload.mime, "image/png");
+                            assert_eq!(upload.caption, "Xin chào 👋");
+                            assert!(is_owned_upload_path(&dir_for_ui, &upload.file_path));
+                            assert_eq!(std::fs::read(&upload.file_path).unwrap(), b"\x89PNG\r\n\x1a\nBODY");
+                            let _ = std::fs::remove_file(&upload.file_path);
+                            let mut g = shared_for_ui.lock().unwrap();
+                            g.rev = 9;
+                            let _ = req.reply.send(ActionReply {
+                                ok: true,
+                                rev: 9,
+                                error: String::new(),
+                                client_id: Some("upload-test-1".into()),
+                            });
+                        }
+                        _ => {
+                            let _ = req.reply.send(ActionReply {
+                                ok: false,
+                                rev: 8,
+                                error: "unexpected".into(),
+                                client_id: None,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        // 1. Open an idle speculative preconnect socket — must NOT stall subsequent requests!
+        let _idle_socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+
+        // 2. Substring token & wrong Host must be rejected with 403
+        let bad_tok = http_roundtrip(
+            port,
+            &format!("GET /api/state?token={token}extra HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(bad_tok.starts_with("HTTP/1.1 403"), "expected 403 for substring token: {bad_tok}");
+
+        let bad_host = http_roundtrip(
+            port,
+            &format!("GET /api/state?token={token} HTTP/1.1\r\nHost: evil.example:80\r\n\r\n"),
+        );
+        assert!(bad_host.starts_with("HTTP/1.1 403"), "expected 403 for foreign Host: {bad_host}");
+
+        // 3. GET /api/state returns 200 + nosniff + ETag
+        let ok_state = http_roundtrip(
+            port,
+            &format!("GET /api/state?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(ok_state.starts_with("HTTP/1.1 200 OK"), "{ok_state}");
+        assert!(ok_state.contains("X-Content-Type-Options: nosniff"));
+        assert!(ok_state.contains("ETag: \"7\""));
+
+        // 4. GET /api/state?rev=7 returns 304 Not Modified with empty body
+        let not_mod = http_roundtrip(
+            port,
+            &format!("GET /api/state?token={token}&rev=7 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"),
+        );
+        assert!(not_mod.starts_with("HTTP/1.1 304 Not Modified"), "{not_mod}");
+        assert!(not_mod.ends_with("\r\n\r\n"));
+
+        // 5. Invalid JSON and oversized (>512 KiB) POST /api/action return 400 JSON error
+        let bad_json = http_roundtrip(
+            port,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ChatHub-Token: {token}\r\nContent-Length: 5\r\n\r\n{{bad!"
+            ),
+        );
+        assert!(bad_json.starts_with("HTTP/1.1 400 Bad Request"), "{bad_json}");
+        assert!(bad_json.contains("\"ok\":false"));
+
+        let oversized = http_roundtrip(
+            port,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ChatHub-Token: {token}\r\nContent-Length: 600000\r\n\r\n"
+            ),
+        );
+        assert!(oversized.starts_with("HTTP/1.1 400 Bad Request"), "{oversized}");
+
+        // 6. Valid synchronous POST /api/action returns updated rev=8 immediately
+        let body = r#"{"action":"select","index":0}"#;
+        let act = http_roundtrip(
+            port,
+            &format!(
+                "POST /api/action HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-ChatHub-Token: {token}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(act.starts_with("HTTP/1.1 200 OK"), "{act}");
+        assert!(act.contains("\"ok\":true") && act.contains("\"rev\":8"), "{act}");
+
+        // 7. Oversized (>16 MiB) and empty POST /api/upload return 400 JSON error
+        let huge_upload = http_roundtrip(
+            port,
+            &format!(
+                "POST /api/upload?token={token}&platform=zalo&thread_id=tid-9 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 17000000\r\n\r\n"
+            ),
+        );
+        assert!(huge_upload.starts_with("HTTP/1.1 400 Bad Request"), "{huge_upload}");
+        assert!(huge_upload.contains("16 MiB"), "{huge_upload}");
+
+        let empty_upload = http_roundtrip(
+            port,
+            &format!(
+                "POST /api/upload?token={token}&platform=zalo&thread_id=tid-9 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"
+            ),
+        );
+        assert!(empty_upload.starts_with("HTTP/1.1 400 Bad Request"), "{empty_upload}");
+
+        // 8. Valid binary POST /api/upload percent-decodes Vietnamese filename/caption, strips traversal, returns client_id
+        let bin_payload: &[u8] = b"\x89PNG\r\n\x1a\nBODY";
+        let upload_head = format!(
+            "POST /api/upload?token={token}&platform=zalo&account_id=acc-1&thread_id=tid-9&filename=..%2F..%2F%E1%BA%A3nh%20c%E1%BB%A7a%20t%C3%B4i.png&mime=image%2Fpng&caption=Xin%20ch%C3%A0o%20%F0%9F%91%8B HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n",
+            bin_payload.len()
+        );
+        let mut up_stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        up_stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        up_stream.write_all(upload_head.as_bytes()).unwrap();
+        up_stream.write_all(bin_payload).unwrap();
+        let mut up_resp = String::new();
+        let _ = up_stream.read_to_string(&mut up_resp);
+        assert!(up_resp.starts_with("HTTP/1.1 200 OK"), "{up_resp}");
+        assert!(
+            up_resp.contains("\"ok\":true")
+                && up_resp.contains("\"rev\":9")
+                && up_resp.contains("\"client_id\":\"upload-test-1\""),
+            "{up_resp}"
+        );
+
+        ui_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn webview2_version_sort_prefers_numeric_latest() {
+        let mut versions = ["99.0.1150.55", "131.0.2903.9", "131.0.2903.112", "130.0.2849.80"];
+        versions.sort_by_key(|v| parse_version_key(v));
+        assert_eq!(versions.last().copied(), Some("131.0.2903.112"));
+    }
+
+    fn make_headless_app(data_dir: PathBuf) -> (App, SharedState) {
+        let shared: SharedState = Arc::new(Mutex::new(SnapshotCache {
+            rev: 0,
+            json: Arc::new("{}".to_owned()),
+        }));
+        let (tx, rx) = mpsc::channel();
+        let (priority_tx, priority_rx) = mpsc::channel();
+        let (_action_tx, action_rx) = mpsc::channel();
+        let (wv2_tx, wv2_rx) = mpsc::channel();
+        let app = App {
+            hwnd: null_mut(),
+            list: null_mut(),
+            chat: null_mut(),
+            compose: null_mut(),
+            search: null_mut(),
+            zalo_button: null_mut(),
+            meta_button: null_mut(),
+            send_button: null_mut(),
+            filter_all_btn: null_mut(),
+            filter_meta_btn: null_mut(),
+            filter_zalo_btn: null_mut(),
+            filter_mode: 0,
+            visible_threads: vec![],
+            webview_host: null_mut(),
+            ui_port: 0,
+            ui_token: String::new(),
+            mcall_video: McallVideoHub::new(),
+            wv2_tx,
+            wv2_rx,
+            messenger_login_host: None,
+            messenger_call_host: None,
+            shared_state: Arc::clone(&shared),
+            state_rev: 0,
+            meta_sync_rev: 0,
+            zalo_sync_rev: 0,
+            zalo_sync: ZaloSyncState::default(),
+            calls: CallManager::new(),
+            active_accounts: HashMap::new(),
+            banner: String::new(),
+            banner_seq: 0,
+            model: Model::default(),
+            selected: None,
+            workers: HashMap::new(),
+            reaping: vec![],
+            statuses: HashMap::new(),
+            online: HashMap::new(),
+            tx,
+            rx,
+            priority_tx,
+            priority_rx,
+            action_rx,
+            root: data_dir.clone(),
+            data: data_dir,
+            job: null_mut(),
+            instance_mutex: null_mut(),
+            font: null_mut(),
+            extra_fonts: vec![],
+            auth: Auth {
+                hwnd: null_mut(),
+                open: false,
+                seq: 0,
+                platform: String::new(),
+                browser: false,
+                history: false,
+                account_id: String::new(),
+                is_qr: false,
+                is_error: false,
+                instructions: String::new(),
+                submit_label: String::new(),
+                fields_json: vec![],
+                edits: vec![],
+                children: vec![],
+                bitmap: null_mut(),
+            },
+            generation: 0,
+            request: 0,
+            gdiplus: 0,
+            notifications_enabled: true,
+            tray_added: false,
+            last_msg_notify: None,
+            last_unread_title: 0,
+            dirty: false,
+        };
+        (app, shared)
+    }
+
+    unsafe fn check_logout(platform: &str, active_platform: &str) {
+        let dir = std::env::temp_dir().join(format!(
+            "chathub-logout-{platform}-{active_platform}-{}", std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut app, shared) = make_headless_app(dir.clone());
+        let mut commands = HashMap::new();
+        for (generation, p) in [(1, "messenger"), (2, "zalo")] {
+            std::fs::write(dir.join(format!("{p}.session")), p.as_bytes()).unwrap();
+            let (worker, rx) = spawn_mock_worker(generation);
+            app.workers.insert(p.into(), worker);
+            commands.insert(p, rx);
+            app.event(json!({"event": "connected", "platform": p,
+                "account_id": p, "_generation": generation}));
+            app.model.apply(&json!({"event": "message", "platform": p,
+                "account_id": p, "thread_id": "123456789", "id": "pending",
+                "text": "retained message", "sender": "Friend", "timestamp": 1000})).unwrap();
+            app.model.contacts.insert((p.into(), p.into(), "friend".into()), Default::default());
+            let thread = app.model.threads.last_mut().unwrap();
+            thread.draft = format!("{p} draft");
+            thread.online = true;
+            thread.typing.push(("Friend".into(), Instant::now() + Duration::from_secs(8)));
+            thread.history.loading = true;
+            thread.history.request_id = format!("{p}-history");
+        }
+        app.generation = 2;
+        std::fs::write(dir.join("zalo-qr.png"), b"qr").unwrap();
+        app.zalo_sync.stage = "downloading".into();
+        app.zalo_sync.imported_messages = 42;
+        app.zalo_sync.can_retry = true;
+        // Exercise active and incoming calls in both directions, plus index remapping.
+        app.selected = app.model.find_thread_index(active_platform, active_platform, "123456789");
+        app.handle_ui_action(&json!({"action": "call", "platform": active_platform,
+            "account_id": active_platform, "thread_id": "123456789", "mode": "audio"})).unwrap();
+        commands[active_platform].try_recv().unwrap();
+        let incoming_platform = if active_platform == "zalo" { "messenger" } else { "zalo" };
+        app.event(json!({"event": "call_incoming", "platform": incoming_platform,
+            "account_id": incoming_platform, "thread_id": "123456789", "call_id": "incoming",
+            "mode": "audio", "_generation": if incoming_platform == "messenger" { 1 } else { 2 }}));
+        app.auth.open = true;
+        app.auth.platform = active_platform.into();
+        app.sync_web_snapshot();
+        let before: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+        assert_eq!(before["meta_has_session"], true);
+        assert_eq!(before["zalo_has_session"], true);
+        assert_eq!(before["meta_state"], 2);
+        assert_eq!(before["zalo_state"], 2);
+
+        let result = app.handle_ui_action(&json!({"action": "logout", "platform": platform}));
+        let invalid = platform == "invalid";
+        let reply = ActionReply {
+            ok: result.is_ok(), rev: app.state_rev,
+            error: result.err().unwrap_or_default(), client_id: None,
+        }.to_json();
+        assert_eq!(reply["ok"], !invalid);
+        if invalid { assert!(!reply["error"].as_str().unwrap().is_empty()); }
+        let targeted = |p: &str| platform == "all" || platform == p;
+        for (generation, p) in [(1, "messenger"), (2, "zalo")] {
+            if targeted(p) {
+                let shutdown = commands[p].recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(shutdown["cmd"], "shutdown");
+                assert!(!app.workers.contains_key(p));
+                assert!(!app.active_accounts.contains_key(p));
+                assert!(!app.online[p]);
+                assert!(!dir.join(format!("{p}.session")).exists());
+                assert!(app.model.threads.iter().all(|t| t.platform != p));
+                assert!(app.model.contacts.keys().all(|(platform, _, _)| platform != p));
+                // A deleted session must never be restored by queued stdout or exit events.
+                for event in [
+                    json!({"event": "session", "session": {"late": true}}),
+                    json!({"event": "connected"}),
+                    json!({"event": "worker_exit"}),
+                    json!({"event": "message", "thread_id": "late", "id": "late"}),
+                ] {
+                    let mut event = event;
+                    event["platform"] = json!(p);
+                    event["account_id"] = json!(p);
+                    event["_generation"] = json!(generation);
+                    app.event(event);
+                }
+                // Missing generations must also be rejected once worker is removed.
+                app.event(json!({"event": "session", "platform": p, "session": {"late": true}}));
+                assert!(!dir.join(format!("{p}.session")).exists());
+                assert!(!app.online[p]);
+                assert!(app.model.find_thread_index(p, p, "late").is_none());
+            } else {
+                assert_eq!(std::fs::read(dir.join(format!("{p}.session"))).unwrap(), p.as_bytes());
+                assert_eq!(app.workers[p].generation, generation);
+                assert_eq!(app.active_accounts[p], p);
+                assert!(app.online[p]);
+                assert!(commands[p].try_recv().is_err());
+                let i = app.model.find_thread_index(p, p, "123456789").unwrap();
+                let thread = &app.model.threads[i];
+                assert_eq!(thread.messages[0].text, "retained message");
+                assert_eq!(thread.draft, format!("{p} draft"));
+                assert!(thread.online);
+                assert_eq!(thread.typing.len(), 1);
+                assert!(thread.history.loading);
+                assert_eq!(thread.history.request_id, format!("{p}-history"));
+                assert!(app.model.contacts.contains_key(&(p.into(), p.into(), "friend".into())));
+            }
+        }
+        assert_eq!(app.auth.open, !targeted(active_platform));
+        assert_eq!(app.calls.active_call.is_some(), !targeted(active_platform));
+        assert_eq!(app.calls.incoming_call.is_some(), !targeted(incoming_platform));
+        if let Some(call) = &app.calls.active_call { assert_eq!(call.platform, active_platform); }
+        if let Some(call) = &app.calls.incoming_call { assert_eq!(call.platform, incoming_platform); }
+        assert_eq!(app.selected.is_some(), !targeted(active_platform));
+        if let Some(i) = app.selected { assert_eq!(app.model.threads[i].platform, active_platform); }
+        assert_eq!(dir.join("zalo-qr.png").exists(), !targeted("zalo"));
+        assert_eq!(app.zalo_sync.stage, if targeted("zalo") { "idle" } else { "downloading" });
+        assert_eq!(app.zalo_sync.imported_messages, if targeted("zalo") { 0 } else { 42 });
+        assert_eq!(app.zalo_sync.can_retry, !targeted("zalo"));
+        app.sync_web_snapshot();
+        let after: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+        for (p, prefix) in [("messenger", "meta"), ("zalo", "zalo")] {
+            assert_eq!(after[format!("{prefix}_state")], if targeted(p) { 0 } else { 2 });
+            assert_eq!(after[format!("{prefix}_has_session")], !targeted(p));
+        }
+        if !invalid {
+            assert!(app.dirty);
+            assert_eq!(app.banner, match platform {
+                "messenger" => "Đã đăng xuất tài khoản Messenger.",
+                "zalo" => "Đã đăng xuất tài khoản Zalo.",
+                _ => "Đã đăng xuất tất cả tài khoản.",
+            });
+            // Repeated logout also succeeds when session and QR files are absent.
+            app.handle_ui_action(&json!({"action": "logout", "platform": platform})).unwrap();
+        }
+        for cleanup in app.reaping.drain(..) { cleanup.join().unwrap(); }
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn logout_messenger_preserves_zalo() {
+        unsafe { for active in ["messenger", "zalo"] { check_logout("messenger", active); } }
+    }
+
+    #[test]
+    fn logout_zalo_preserves_messenger() {
+        unsafe { for active in ["messenger", "zalo"] { check_logout("zalo", active); } }
+    }
+
+    #[test]
+    fn logout_all_clears_both_platforms() {
+        unsafe { check_logout("all", "messenger"); }
+    }
+
+    #[test]
+    fn logout_invalid_platform_preserves_sessions_and_state() {
+        unsafe { check_logout("invalid", "zalo"); }
+    }
+
+    #[test]
+    fn logout_offline_saved_session_and_deletion_error_are_reported() {
+        unsafe {
+            let dir = std::env::temp_dir().join(format!("chathub-logout-offline-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (mut app, shared) = make_headless_app(dir.clone());
+            std::fs::write(dir.join("messenger.session"), b"saved").unwrap();
+            // A directory at the session path gives a deterministic deletion failure.
+            std::fs::create_dir_all(dir.join("zalo.session")).unwrap();
+            app.sync_web_snapshot();
+            let snap: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+            assert_eq!(snap["meta_state"], 0);
+            assert_eq!(snap["meta_has_session"], true);
+            for platform in [json!(null), json!(42), json!(""), json!("Messenger")] {
+                assert!(app.handle_ui_action(&json!({"action": "logout", "platform": platform})).is_err());
+                assert!(dir.join("messenger.session").exists());
+            }
+            app.handle_ui_action(&json!({"action": "logout", "platform": "messenger"})).unwrap();
+            assert!(!dir.join("messenger.session").exists());
+            assert!(dir.join("zalo.session").exists());
+            let error = app.handle_ui_action(&json!({"action": "logout", "platform": "zalo"})).unwrap_err();
+            assert!(error.contains("zalo.session"));
+            assert_eq!(app.banner, error);
+            assert!(app.dirty);
+            drop(app);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    fn spawn_mock_worker(generation: u64) -> (Worker, Receiver<Value>) {
+        // Spawn a lightweight fast-exiting placeholder process so Worker::drop completes immediately.
+        let child = Command::new("cmd.exe")
+            .args(["/C", "exit", "0"])
+            .creation_flags(CREATE_NO_WINDOW_FLAG)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (commands, rx) = mpsc::sync_channel(64);
+        (
+            Worker {
+                child,
+                commands: Some(commands),
+                generation,
+                job: 0,
+                profile: None,
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn app_sync_contract_zalo_retry_cancel_per_platform_history_and_corrupt_resume() {
+        unsafe {
+            let dir = std::env::temp_dir().join(format!("chathub-app-contract-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (mut app, shared) = make_headless_app(dir.clone());
+
+            // 1. Corrupt .session on resume must NOT leak a worker into self.workers or create temp profile dirs
+            std::fs::write(dir.join("messenger.session"), b"corrupt-bytes").unwrap();
+            app.start("messenger", true);
+            assert!(!app.workers.contains_key("messenger"), "corrupt resume leaked a worker!");
+            let login_dirs: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("messenger-login-"))
+                .collect();
+            assert!(login_dirs.is_empty(), "resume must not create messenger-login-* dir");
+
+            // 2. Attach mock Zalo and Messenger workers
+            let (z_worker, z_cmds) = spawn_mock_worker(1);
+            let (m_worker, m_cmds) = spawn_mock_worker(2);
+            app.workers.insert("zalo".into(), z_worker);
+            app.workers.insert("messenger".into(), m_worker);
+
+            // Old Zalo thread from self-1 exists, then self-2 connects and emits zalo_sync
+            app.model.apply(&json!({
+                "event": "message", "platform": "zalo", "account_id": "self-1",
+                "thread_id": "z1", "id": "m1", "text": "old acc", "timestamp": 1000
+            })).unwrap();
+            app.event(json!({
+                "event": "connected", "platform": "zalo", "account_id": "self-2",
+                "text": "Zalo đã kết nối.", "_generation": 1
+            }));
+            app.event(json!({
+                "event": "zalo_sync", "platform": "zalo", "account_id": "self-2",
+                "stage": "failed", "message": "Tải bản sao thất bại",
+                "reason": "BACKUP_DOWNLOAD", "can_retry": true,
+                "imported_threads": 0, "imported_messages": 0, "_generation": 1
+            }));
+            let prev_z_rev = app.zalo_sync_rev;
+            assert!(prev_z_rev >= 1);
+
+            // retry_zalo_sync must use active account self-2 (NOT first thread self-1) with repair=true
+            // AND synchronously flip zalo_sync.stage to "preparing" on click 1!
+            app.handle_ui_action(&json!({"action": "retry_zalo_sync"})).unwrap();
+            assert_eq!(app.zalo_sync.stage, "preparing");
+            assert!(!app.zalo_sync.can_retry);
+            let sent_retry = z_cmds.try_recv().unwrap();
+            assert_eq!(sent_retry["cmd"], "retry_phone_sync");
+            assert_eq!(sent_retry["account_id"], "self-2");
+            assert_eq!(sent_retry["repair"], true);
+
+            // zalo_sync stage == "ready" increments zalo_sync_rev
+            app.event(json!({
+                "event": "zalo_sync", "platform": "zalo", "account_id": "self-2",
+                "stage": "ready", "message": "Đã nhập xong", "reason": "",
+                "can_retry": false, "imported_threads": 12, "imported_messages": 400,
+                "_generation": 1
+            }));
+            assert_eq!(app.zalo_sync_rev, prev_z_rev + 1);
+
+            // 3. Zalo QR auth_cancel forwards {"cmd":"cancel_login"} to Zalo worker
+            app.event(json!({"event": "qr", "platform": "zalo", "text": "Quét QR", "_generation": 1}));
+            app.handle_ui_action(&json!({"action": "auth_cancel"})).unwrap();
+            let sent_cancel = z_cmds.try_recv().unwrap();
+            assert_eq!(sent_cancel["cmd"], "cancel_login");
+
+            // 4. Per-platform fetch_older: Messenger loading must NOT block Zalo, and offline clears Messenger loading
+            app.event(json!({
+                "event": "connected", "platform": "messenger", "account_id": "m-self",
+                "_generation": 2
+            }));
+            app.event(json!({
+                "event": "history_done", "platform": "messenger", "account_id": "m-self",
+                "_generation": 2
+            }));
+            assert!(app.meta_sync_rev >= 2);
+            app.model.apply(&json!({
+                "event": "message", "platform": "messenger", "account_id": "m-self",
+                "thread_id": "m1", "id": "mm1", "text": "hi", "timestamp": 5000
+            })).unwrap();
+            app.model.apply(&json!({
+                "event": "message", "platform": "zalo", "account_id": "self-2",
+                "thread_id": "z2", "id": "zm1", "text": "hi", "timestamp": 5000
+            })).unwrap();
+            app.handle_ui_action(&json!({
+                "action": "fetch_older", "platform": "messenger", "account_id": "m-self",
+                "thread_id": "m1", "before": 5000
+            })).unwrap();
+            assert!(m_cmds.try_recv().unwrap()["cmd"] == "fetch_older");
+            // Zalo fetch_older must succeed while Messenger is still loading!
+            app.handle_ui_action(&json!({
+                "action": "fetch_older", "platform": "zalo", "account_id": "self-2",
+                "thread_id": "z2", "before": 5000
+            })).unwrap();
+            assert!(z_cmds.try_recv().unwrap()["cmd"] == "fetch_older");
+
+            // Messenger offline must call fail_pending and clear Messenger history.loading without touching Zalo
+            app.event(json!({
+                "event": "offline", "platform": "messenger", "text": "Mất mạng", "_generation": 2
+            }));
+            assert!(!app.model.threads.iter().any(|t| t.platform == "messenger" && t.history.loading));
+            assert!(app.model.threads.iter().any(|t| t.platform == "zalo" && t.history.loading));
+
+            // 5. Out-of-bounds send must NOT corrupt selected and must increment banner_seq
+            app.handle_ui_action(&json!({"action": "select", "index": 0})).unwrap();
+            assert_eq!(app.selected, Some(0));
+            let res = app.handle_ui_action(&json!({"action": "send", "index": 999, "text": "hi"}));
+            assert!(res.is_err());
+            assert_eq!(app.selected, Some(0), "out-of-bounds send corrupted self.selected");
+            assert!(app.banner_seq >= 1);
+
+            // 6. Snapshot contains all required cross-layer contract fields
+            app.sync_web_snapshot();
+            let snap_str = shared.lock().unwrap().json.clone();
+            let snap: Value = serde_json::from_str(&snap_str).unwrap();
+            assert!(snap["rev"].as_u64().unwrap() >= 1);
+            assert_eq!(snap["selected_key"], "zalo:self-1:z1");
+            assert_eq!(snap["zalo_sync"]["stage"], "ready");
+            assert_eq!(snap["zalo_sync"]["imported_threads"], 12);
+            assert_eq!(snap["zalo_sync"]["imported_messages"], 400);
+            assert!(snap["meta_sync_rev"].as_u64().unwrap() >= 2);
+            assert!(snap["zalo_sync_rev"].as_u64().unwrap() >= 2);
+            assert!(snap["banner_seq"].as_u64().unwrap() >= 1);
+            assert!(!snap["banner"].as_str().unwrap().is_empty());
+
+            // 7. Zalo worker_exit resets active zalo_sync stage and fetch_history fails when disconnected
+            app.event(json!({
+                "event": "zalo_sync", "platform": "zalo", "account_id": "self-2",
+                "stage": "downloading", "message": "Đang tải…", "reason": "",
+                "can_retry": false, "imported_threads": 0, "imported_messages": 0,
+                "_generation": 1
+            }));
+            assert_eq!(app.zalo_sync.stage, "downloading");
+            app.event(json!({
+                "event": "worker_exit", "platform": "zalo", "_generation": 1
+            }));
+            assert_eq!(app.zalo_sync.stage, "idle", "worker_exit must reset stuck zalo_sync stage");
+            assert!(
+                app.handle_ui_action(&json!({"action": "fetch_history", "index": 0})).is_err(),
+                "fetch_history must return Err when worker is not connected"
+            );
+
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn sweep_stale_temp_dirs_removes_staging_but_preserves_published_zalo_history() {
+        let dir = std::env::temp_dir().join(format!("chathub-sweep-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("messenger-login-123-456")).unwrap();
+        std::fs::create_dir_all(dir.join("messenger-call-profile")).unwrap();
+        std::fs::create_dir_all(dir.join("zalo-phone-staging-1")).unwrap();
+        std::fs::create_dir_all(dir.join("zalo-history-999")).unwrap();
+        std::fs::write(dir.join("zalo-qr.png"), b"png").unwrap();
+        std::fs::write(dir.join("zalo-qr.png.tmp"), b"tmp").unwrap();
+        std::fs::write(dir.join("zalo.session"), b"enc").unwrap();
+        std::fs::write(dir.join("messenger-keys.db"), b"db").unwrap();
+
+        sweep_stale_temp_dirs(&dir);
+
+        assert!(!dir.join("messenger-login-123-456").exists());
+        assert!(!dir.join("zalo-phone-staging-1").exists());
+        assert!(!dir.join("zalo-qr.png").exists());
+        assert!(!dir.join("zalo-qr.png.tmp").exists());
+        assert!(dir.join("messenger-call-profile").exists(), "messenger-call-profile must be preserved!");
+        assert!(dir.join("zalo-history-999").exists(), "published zalo-history cache must be preserved!");
+        assert!(dir.join("zalo.session").exists());
+        assert!(dir.join("messenger-keys.db").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn messenger_url_allowlist_and_upload_filename_sanitization_reject_injection() {
+        use chat_hub::call::is_allowed_messenger_call_url;
+
+        assert!(is_allowed_messenger_call_url("https://www.facebook.com/messages/e2ee/t/12345/"));
+        assert!(is_allowed_messenger_call_url("https://www.messenger.com/t/12345/"));
+        for bad_url in [
+            "",
+            "http://www.facebook.com/messages/t/123",
+            "https://evil.example/facebook.com",
+            "javascript:alert(1)",
+            "file:///C:/Windows/calc.exe",
+            "https://www.facebook.com/messages/t/123 \"--flag",
+            "https://www.facebook.com/messages/t/123\n",
+        ] {
+            assert!(!is_allowed_messenger_call_url(bad_url), "should reject {bad_url:?}");
+        }
+
+        assert_eq!(
+            percent_decode("Xin%20ch%C3%A0o+1%25.png"),
+            "Xin chào+1%.png"
+        );
+        assert_eq!(
+            sanitize_upload_filename("../../evil\\sub/photo:1?.png", "image/png"),
+            "photo1.png"
+        );
+        assert_eq!(
+            sanitize_upload_filename("...///...", "image/jpeg"),
+            "image.jpg"
+        );
+        let base = PathBuf::from(r"C:\Temp\ChatHub");
+        assert!(is_owned_upload_path(&base, &base.join("uploads").join("abc_test.png")));
+        assert!(!is_owned_upload_path(&base, &base.join("zalo.session")));
+        assert!(!is_owned_upload_path(&base, &base.join("uploads").join("sub").join("x.png")));
+    }
+
+    #[test]
+    fn calling_standalone_in_app_session_end_call_answer_dismiss_and_expiry() {
+        unsafe {
+            let dir = std::env::temp_dir().join(format!("chathub-call-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (mut app, shared) = make_headless_app(dir.clone());
+
+            let (m_worker, m_cmds) = spawn_mock_worker(1);
+            app.workers.insert("messenger".into(), m_worker);
+            app.event(json!({
+                "event": "connected", "platform": "messenger", "account_id": "m-self",
+                "_generation": 1
+            }));
+            app.model.apply(&json!({
+                "event": "message", "platform": "messenger", "account_id": "m-self",
+                "thread_id": "555", "id": "m1", "sender": "Minh",
+                "sender_avatar": "https://example.test/m.jpg", "text": "Hi", "timestamp": 1000
+            })).unwrap();
+
+            // 1. Outbound Messenger video call forwards open_call AND sets calls.active
+            app.handle_ui_action(&json!({
+                "action": "call", "platform": "messenger", "account_id": "m-self",
+                "thread_id": "555", "mode": "video"
+            })).unwrap();
+            let open_cmd = m_cmds.try_recv().unwrap();
+            assert_eq!(open_cmd["cmd"], "open_call");
+            assert_eq!(open_cmd["account_id"], "m-self");
+            assert_eq!(open_cmd["thread_id"], "555");
+            assert_eq!(open_cmd["mode"], "video");
+            let active = app.calls.active_call.as_ref().unwrap();
+            assert_eq!(active.title, "Minh");
+            assert_eq!(active.avatar_url, "https://example.test/m.jpg");
+            assert_eq!(active.mode, CallMode::Video);
+            assert!(!active.status_note.is_empty());
+            let cid = active.call_id.clone();
+
+            // Invalid mode rejected
+            assert!(app.handle_ui_action(&json!({
+                "action": "call", "platform": "messenger", "account_id": "m-self",
+                "thread_id": "555", "mode": "bad"
+            })).is_err());
+
+            // 2. end_call terminates active in-app session cleanly and forwards end_call to Messenger worker
+            app.handle_ui_action(&json!({"action": "end_call", "call_id": cid})).unwrap();
+            assert!(app.calls.active_call.is_none());
+            let end_cmd = m_cmds.try_recv().unwrap();
+            assert_eq!(end_cmd["cmd"], "end_call");
+
+            // 3. call_incoming populates BOTH snapshot incoming_call and unified calls.{incoming, capabilities}
+            app.event(json!({
+                "event": "call_incoming", "platform": "messenger", "account_id": "m-self",
+                "thread_id": "555", "call_id": "c-1", "caller": "Minh",
+                "caller_avatar": "https://example.test/a.jpg", "mode": "video",
+                "call_url": "https://www.facebook.com/messages/e2ee/t/555/",
+                "timestamp": 2000, "_generation": 1
+            }));
+            app.sync_web_snapshot();
+            let snap: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+            assert_eq!(snap["incoming_call"]["call_id"], "c-1");
+            assert_eq!(snap["incoming_call"]["mode"], "video");
+            assert_eq!(snap["calls"]["incoming"]["call_id"], "c-1");
+            assert_eq!(snap["calls"]["capabilities"]["messenger"]["can_answer_in_app"], true);
+            assert_eq!(snap["calls"]["capabilities"]["messenger"]["can_reject"], true);
+            assert_eq!(snap["calls"]["capabilities"]["zalo"]["can_answer_in_app"], true);
+
+            // 4. answer_call transitions into active_call AND forwards open_call with call_url for Messenger
+            app.handle_ui_action(&json!({"action": "answer_call", "call_id": "c-1"})).unwrap();
+            let ans_cmd = m_cmds.try_recv().unwrap();
+            assert_eq!(ans_cmd["cmd"], "open_call");
+            assert_eq!(ans_cmd["call_id"], "c-1");
+            assert_eq!(ans_cmd["call_url"], "https://www.facebook.com/messages/e2ee/t/555/");
+            assert!(app.calls.incoming_call.is_none());
+            assert_eq!(app.calls.active_call.as_ref().unwrap().call_id, "c-1");
+            assert_eq!(app.calls.active_call.as_ref().unwrap().title, "Minh");
+
+            // 5. dismiss_call still forwards reject_call to Messenger worker and strips disallowed call_url
+            app.event(json!({
+                "event": "call_incoming", "platform": "messenger", "account_id": "m-self",
+                "thread_id": "555", "call_id": "c-2", "mode": "audio",
+                "call_url": "https://evil.example/hijack", "_generation": 1
+            }));
+            assert_eq!(
+                app.calls.incoming_call.as_ref().unwrap().call_url,
+                "",
+                "disallowed call_url must be stripped"
+            );
+            app.handle_ui_action(&json!({"action": "dismiss_call", "call_id": "c-2"})).unwrap();
+            let rej_cmd = m_cmds.try_recv().unwrap();
+            assert_eq!(rej_cmd["cmd"], "reject_call");
+            assert_eq!(rej_cmd["call_id"], "c-2");
+            assert_eq!(rej_cmd["thread_id"], "555");
+            assert!(app.calls.incoming_call.is_none());
+
+            // 6. call_ended clears matching incoming & active call, and 60s expiry clears stale call
+            app.event(json!({
+                "event": "call_incoming", "platform": "messenger", "account_id": "m-self",
+                "thread_id": "555", "call_id": "c-3", "mode": "audio", "_generation": 1
+            }));
+            app.event(json!({
+                "event": "call_ended", "platform": "messenger", "call_id": "c-3",
+                "thread_id": "555", "_generation": 1
+            }));
+            assert!(app.calls.incoming_call.is_none());
+
+            app.event(json!({
+                "event": "call_incoming", "platform": "messenger", "account_id": "m-self",
+                "thread_id": "555", "call_id": "c-4", "mode": "audio", "_generation": 1
+            }));
+            assert!(!app.calls.expire(Instant::now() + Duration::from_secs(30)));
+            assert!(app.calls.incoming_call.is_some());
+            assert!(app.calls.expire(Instant::now() + Duration::from_secs(61)));
+            assert!(app.calls.incoming_call.is_none());
+
+            // 7. call_status error clears active_call and surfaces in banner/banner_seq
+            let prev_seq = app.banner_seq;
+            app.event(json!({
+                "event": "call_status", "platform": "messenger", "ok": false,
+                "message": "Cuộc gọi bị gián đoạn", "_generation": 1
+            }));
+            assert_eq!(app.banner, "Cuộc gọi bị gián đoạn");
+            assert_eq!(app.banner_seq, prev_seq + 1);
+            assert!(app.calls.active_call.is_none());
+
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn zalo_standalone_voice_call_lifecycle_and_mute_forwarding() {
+        unsafe {
+            let dir = std::env::temp_dir().join(format!("chathub-zalo-call-test-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (mut app, shared) = make_headless_app(dir.clone());
+
+            let (z_worker, z_cmds) = spawn_mock_worker(1);
+            app.workers.insert("zalo".into(), z_worker);
+            app.event(json!({
+                "event": "connected", "platform": "zalo", "account_id": "z-self",
+                "_generation": 1
+            }));
+            app.model.apply(&json!({
+                "event": "message", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "123456789", "id": "zm1", "sender": "Nguyễn An",
+                "sender_avatar": "https://example.test/z.jpg", "text": "Alo", "timestamp": 1000
+            })).unwrap();
+
+            // 1. Video mode now succeeds in Phase 2 and forwards start_call + camera/screen-share controls
+            app.handle_ui_action(&json!({
+                "action": "call", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "123456789", "mode": "video"
+            })).unwrap();
+            let vid_cmd = z_cmds.try_recv().unwrap();
+            assert_eq!(vid_cmd["cmd"], "start_call");
+            assert_eq!(vid_cmd["mode"], "video");
+            app.handle_ui_action(&json!({"action": "toggle_call_camera", "enabled": false})).unwrap();
+            assert_eq!(z_cmds.try_recv().unwrap()["cmd"], "set_call_camera");
+            app.handle_ui_action(&json!({"action": "toggle_call_screen_share", "enabled": true})).unwrap();
+            assert_eq!(z_cmds.try_recv().unwrap()["cmd"], "set_call_screen_share");
+            app.handle_ui_action(&json!({"action": "end_call"})).unwrap();
+            assert_eq!(z_cmds.try_recv().unwrap()["cmd"], "end_call");
+
+            // 2. Outbound 1:1 audio forwards start_call to zalo worker
+            app.handle_ui_action(&json!({
+                "action": "call", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "123456789", "mode": "audio"
+            })).unwrap();
+            let start_cmd = z_cmds.try_recv().unwrap();
+            assert_eq!(start_cmd["cmd"], "start_call");
+            assert_eq!(start_cmd["account_id"], "z-self");
+            assert_eq!(start_cmd["thread_id"], "123456789");
+            assert_eq!(start_cmd["mode"], "audio");
+            assert_eq!(app.calls.active_call.as_ref().unwrap().state, CallState::Connecting);
+            assert_eq!(app.calls.active_call.as_ref().unwrap().muted, false);
+
+            // 3. call_status updates server call_id, ringing -> open, detail, muted
+            app.event(json!({
+                "event": "call_status", "platform": "zalo", "call_id": "z-777",
+                "thread_id": "123456789", "ok": true, "state": "ringing",
+                "detail": "Đang đổ chuông…", "_generation": 1
+            }));
+            assert_eq!(app.calls.active_call.as_ref().unwrap().call_id, "z-777");
+            assert_eq!(app.calls.active_call.as_ref().unwrap().state, CallState::Ringing);
+
+            app.event(json!({
+                "event": "call_status", "platform": "zalo", "call_id": "z-777",
+                "thread_id": "123456789", "ok": true, "state": "open", "muted": false,
+                "detail": "Đã kết nối thoại Zalo.", "_generation": 1
+            }));
+            assert_eq!(app.calls.active_call.as_ref().unwrap().state, CallState::Open);
+
+            // 4. toggle_call_mute forwards set_call_mute and updates snapshot
+            app.handle_ui_action(&json!({"action": "toggle_call_mute", "call_id": "z-777"})).unwrap();
+            let mute_cmd = z_cmds.try_recv().unwrap();
+            assert_eq!(mute_cmd["cmd"], "set_call_mute");
+            assert_eq!(mute_cmd["call_id"], "z-777");
+            assert_eq!(mute_cmd["muted"], true);
+            app.sync_web_snapshot();
+            let snap: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+            assert_eq!(snap["calls"]["active"]["muted"], true);
+            assert_eq!(snap["calls"]["capabilities"]["zalo"]["can_reject"], true);
+            assert_eq!(snap["calls"]["capabilities"]["zalo"]["has_incoming_ring"], true);
+
+            // 5. end_call notifies zalo worker and clears active_call
+            app.handle_ui_action(&json!({"action": "end_call", "call_id": "z-777"})).unwrap();
+            let end_cmd = z_cmds.try_recv().unwrap();
+            assert_eq!(end_cmd["cmd"], "end_call");
+            assert_eq!(end_cmd["call_id"], "z-777");
+            assert_eq!(end_cmd["thread_id"], "123456789");
+            assert!(app.calls.active_call.is_none());
+
+            // 6. incoming_call -> answer_call -> call_ended
+            app.event(json!({
+                "event": "incoming_call", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "123456789", "call_id": "z-in-1", "caller": "Nguyễn An",
+                "mode": "audio", "timestamp": 3000, "_generation": 1
+            }));
+            assert_eq!(app.calls.incoming_call.as_ref().unwrap().call_id, "z-in-1");
+
+            app.handle_ui_action(&json!({"action": "answer_call", "call_id": "z-in-1"})).unwrap();
+            let ans_cmd = z_cmds.try_recv().unwrap();
+            assert_eq!(ans_cmd["cmd"], "answer_call");
+            assert_eq!(ans_cmd["call_id"], "z-in-1");
+            assert_eq!(ans_cmd["thread_id"], "123456789");
+            assert!(app.calls.incoming_call.is_none());
+            assert_eq!(app.calls.active_call.as_ref().unwrap().call_id, "z-in-1");
+
+            app.event(json!({
+                "event": "call_ended", "platform": "zalo", "call_id": "z-in-1",
+                "thread_id": "123456789", "message": "Đầu kia đã kết thúc cuộc gọi.",
+                "_generation": 1
+            }));
+            assert!(app.calls.active_call.is_none());
+            assert_eq!(app.banner, "Đầu kia đã kết thúc cuộc gọi.");
+
+            // 7. incoming_call -> dismiss_call forwards reject_call to zalo worker
+            app.event(json!({
+                "event": "incoming_call", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "123456789", "call_id": "z-in-2", "caller": "Nguyễn An",
+                "mode": "audio", "timestamp": 4000, "_generation": 1
+            }));
+            app.handle_ui_action(&json!({"action": "dismiss_call", "call_id": "z-in-2"})).unwrap();
+            let rej_cmd = z_cmds.try_recv().unwrap();
+            assert_eq!(rej_cmd["cmd"], "reject_call");
+            assert_eq!(rej_cmd["call_id"], "z-in-2");
+            assert_eq!(rej_cmd["thread_id"], "123456789");
+            assert!(app.calls.incoming_call.is_none());
+
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn attachment_upload_end_to_end_presence_typing_and_unread_selection() {
+        unsafe {
+            let dir = std::env::temp_dir().join(format!("chathub-p4-e2e-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let uploads_dir = dir.join("uploads");
+            std::fs::create_dir_all(&uploads_dir).unwrap();
+            let (mut app, shared) = make_headless_app(dir.clone());
+
+            let (z_worker, z_cmds) = spawn_mock_worker(1);
+            app.workers.insert("zalo".into(), z_worker);
+
+            // Create thread via historical sync -> unread_count MUST stay 0
+            app.event(json!({
+                "event": "thread", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "peer-9", "thread_type": 0, "title": "Hoa",
+                "timestamp": 1_710_000_000, "unread_count": 0, "_generation": 1
+            }));
+            app.event(json!({
+                "event": "message", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "peer-9", "id": "h1", "sender": "Hoa",
+                "historical": true, "text": "Tin cũ", "timestamp": 1_710_000_000_000i64,
+                "_generation": 1
+            }));
+            assert_eq!(app.model.threads[0].unread_count, 0);
+
+            // Live presence, typing, and live unselected message
+            app.event(json!({
+                "event": "presence", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "peer-9", "online": true, "last_active_ts": 1_710_000_005,
+                "_generation": 1
+            }));
+            app.event(json!({
+                "event": "typing", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "peer-9", "sender_id": "peer-9", "sender": "Hoa",
+                "active": true, "_generation": 1
+            }));
+            app.sync_web_snapshot();
+            let snap: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+            assert_eq!(snap["threads"][0]["online"], true);
+            assert_eq!(snap["threads"][0]["last_active_ts"], 1_710_000_005_000i64);
+            assert_eq!(snap["threads"][0]["typing"], json!(["Hoa"]));
+
+            app.event(json!({
+                "event": "message", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "peer-9", "id": "live-1", "sender_id": "peer-9", "sender": "Hoa",
+                "text": "Chào bạn", "timestamp": 1_710_000_010_000i64, "_generation": 1
+            }));
+            assert_eq!(app.model.threads[0].unread_count, 1);
+            assert!(app.model.threads[0].typing.is_empty());
+
+            // Selecting thread clears unread_count immediately
+            app.handle_ui_action(&json!({"action": "select", "index": 0})).unwrap();
+            assert_eq!(app.model.threads[0].unread_count, 0);
+
+            // Upload while OFFLINE must fail AND remove staged temp file
+            let offline_file = uploads_dir.join("aaa_offline.png");
+            std::fs::write(&offline_file, b"pngdata").unwrap();
+            let err = app.handle_upload_attachment(UploadAttachmentRequest {
+                index: None,
+                platform: "zalo".into(),
+                account_id: "z-self".into(),
+                thread_id: "peer-9".into(),
+                file_path: offline_file.clone(),
+                filename: "offline.png".into(),
+                mime: "image/png".into(),
+                caption: String::new(),
+            });
+            assert!(err.is_err());
+            assert!(!offline_file.exists(), "failed upload must clean up staged file");
+
+            // Connect Zalo, then upload succeeds, sends send_attachment, and client_id acks cleanly
+            app.event(json!({
+                "event": "connected", "platform": "zalo", "account_id": "z-self", "_generation": 1
+            }));
+            let _ = z_cmds.try_recv(); // drain connected re-hydrate fetch_history
+            let staged_file = uploads_dir.join("bbb_photo.png");
+            std::fs::write(&staged_file, b"pngdata").unwrap();
+            let outcome = app
+                .handle_upload_attachment(UploadAttachmentRequest {
+                    index: None,
+                    platform: "zalo".into(),
+                    account_id: "z-self".into(),
+                    thread_id: "peer-9".into(),
+                    file_path: staged_file.clone(),
+                    filename: "photo.png".into(),
+                    mime: "image/png".into(),
+                    caption: "Gửi ảnh".into(),
+                })
+                .unwrap();
+            let cid = outcome.client_id.unwrap();
+            let send_cmd = z_cmds.try_recv().unwrap();
+            assert_eq!(send_cmd["cmd"], "send_attachment");
+            assert_eq!(send_cmd["account_id"], "z-self");
+            assert_eq!(send_cmd["thread_id"], "peer-9");
+            assert_eq!(send_cmd["filename"], "photo.png");
+            assert_eq!(send_cmd["mime"], "image/png");
+            assert_eq!(send_cmd["text"], "Gửi ảnh");
+            assert_eq!(send_cmd["client_id"], cid);
+            assert_eq!(send_cmd["request_id"], cid);
+
+            // Worker ack using only client_id confirms the optimistic attachment message
+            app.event(json!({
+                "event": "sent", "platform": "zalo", "client_id": cid, "id": "z-att-1",
+                "_generation": 1
+            }));
+            let last_msg = app.model.threads[0].messages.last().unwrap();
+            assert_eq!(last_msg.id, "z-att-1");
+            assert_eq!(last_msg.status, "Đã gửi");
+
+            // sweep_stale_uploads removes stale files and preserves fresh ones
+            sweep_stale_uploads(&uploads_dir, Duration::from_secs(3600));
+            assert!(staged_file.exists(), "fresh upload must not be swept");
+            sweep_stale_uploads(&uploads_dir, Duration::ZERO);
+            assert!(!staged_file.exists(), "aged upload must be swept");
+
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn com_handler_checks_full_guid_and_refcounts_safely() {
+        unsafe {
+            let host = Box::into_raw(Box::new(WebViewHost {
+                vtbl: &WV_VTBL,
+                ref_count: AtomicU32::new(1),
+                closed: AtomicBool::new(false),
+                stage: 0,
+                hwnd: null_mut(),
+                controller: null_mut(),
+                webview: null_mut(),
+                url: vec![0],
+                fallback_controls: vec![],
+            }));
+            let mut out: *mut c_void = null_mut();
+            // Same first u32 as IUnknown (0), wrong trailing bytes -> must reject!
+            let bogus = ComGuid(0x0000_0000, 0x1234, 0x5678, [0; 8]);
+            assert_ne!(wv_query_interface(host.cast(), &bogus, &mut out), 0);
+            assert!(out.is_null());
+
+            // Valid IID_IUNKNOWN increments refcount to 2
+            assert_eq!(wv_query_interface(host.cast(), &IID_IUNKNOWN, &mut out), 0);
+            assert_eq!(out, host.cast());
+            assert_eq!((*host).ref_count.load(Ordering::Acquire), 2);
+
+            // Closing while COM still holds a ref drops App's ref (2 -> 1), does not UAF
+            close_webview2(host);
+            assert_eq!((*host).ref_count.load(Ordering::Acquire), 1);
+            assert!((*host).closed.load(Ordering::Acquire));
+
+            // Final COM Release frees host cleanly (1 -> 0)
+            assert_eq!(wv_release(host.cast()), 0);
+        }
+    }
+
+    #[test]
+    fn notifications_toggle_window_title_unread_and_zalo_pc_validation() {
+        unsafe {
+            assert_eq!(format_window_title(0), "ChatHub");
+            assert_eq!(format_window_title(3), "(3) ChatHub");
+
+            let dir = std::env::temp_dir().join(format!("chathub-p5-notify-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (mut app, shared) = make_headless_app(dir.clone());
+
+            assert!(app.notifications_enabled);
+            app.sync_web_snapshot();
+            let snap: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+            assert_eq!(snap["notifications_enabled"], true);
+
+            // Toggle notifications off and verify snapshot reflects it
+            app.handle_ui_action(&json!({"action": "set_notifications", "enabled": false}))
+                .unwrap();
+            assert!(!app.notifications_enabled);
+            app.sync_web_snapshot();
+            let snap2: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+            assert_eq!(snap2["notifications_enabled"], false);
+            assert!(
+                app.handle_ui_action(&json!({"action": "set_notifications", "enabled": "yes"}))
+                    .is_err()
+            );
+
+            // Unread count updates last_unread_title for dynamic window title
+            let (z_worker, _z_cmds) = spawn_mock_worker(1);
+            app.workers.insert("zalo".into(), z_worker);
+            app.event(json!({
+                "event": "message", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "123", "id": "m-live-1", "sender": "Lan", "text": "Hi",
+                "timestamp": 1_710_000_000_000i64, "_generation": 1
+            }));
+            app.sync_web_snapshot();
+            assert_eq!(app.last_unread_title, 1);
+
+            app.handle_ui_action(&json!({"action": "select", "index": 0}))
+                .unwrap();
+            app.sync_web_snapshot();
+            assert_eq!(app.last_unread_title, 0);
+
+            // call_open_zalo_pc strictly rejects non-digit / injection thread IDs
+            for bad in ["", "abc", "123&exec=calc", "g12345", "123\" --evil"] {
+                assert!(
+                    app.handle_ui_action(&json!({
+                        "action": "call_open_zalo_pc",
+                        "thread_id": bad,
+                        "kind": 0
+                    }))
+                    .is_err(),
+                    "should reject {bad:?}"
+                );
+            }
+
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn media_proxy_url_allowlist_and_http_rejection() {
+        // Allowed CDN hosts
+        let z1 = validate_media_proxy_url("https://f10-zpg-r.zdn.vn/12345/pic.jpg?v=1").unwrap();
+        assert!(z1.is_zalo_cdn);
+        assert_eq!(z1.host, "f10-zpg-r.zdn.vn");
+        assert_eq!(z1.path_and_query, "/12345/pic.jpg?v=1");
+
+        let z2 = validate_media_proxy_url("https://s120-ava-talk.zadn.vn/a.png").unwrap();
+        assert!(z2.is_zalo_cdn);
+
+        let z3 = validate_media_proxy_url("https://chat.zalo.me/img.webp").unwrap();
+        assert!(z3.is_zalo_cdn);
+
+        let m1 = validate_media_proxy_url("https://scontent.xx.fbcdn.net/v/t1.jpg").unwrap();
+        assert!(!m1.is_zalo_cdn);
+
+        let m2 = validate_media_proxy_url("https://cdn.fbsbx.com/v/t59.gif").unwrap();
+        assert!(!m2.is_zalo_cdn);
+
+        // Rejected URLs (non-HTTPS, localhost, private IPs, credentials, ports, foreign domains, suffix spoofing)
+        for bad in [
+            "",
+            "http://f10-zpg-r.zdn.vn/pic.jpg",
+            "https://localhost/secret",
+            "https://127.0.0.1/secret",
+            "https://[::1]/secret",
+            "https://169.254.169.254/latest/meta-data",
+            "https://evil.example/pic.jpg",
+            "https://f10.zdn.vn.evil.com/pic.jpg",
+            "https://notzdn.vn/pic.jpg",
+            "https://user:pass@f10.zdn.vn/pic.jpg",
+            "https://f10.zdn.vn:8443/pic.jpg",
+            "https://f10.zdn.vn/pic.jpg#frag",
+            "https://f10.zdn.vn/pic.jpg\r\nX-Inject: 1",
+        ] {
+            assert!(
+                validate_media_proxy_url(bad).is_err(),
+                "media proxy must reject {bad:?}"
+            );
+        }
+
+        // Verify live HTTP bridge rejects disallowed /api/media URL with 403 Forbidden
+        let dir = std::env::temp_dir().join(format!("chathub-media-http-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let shared: SharedState = Arc::new(Mutex::new(SnapshotCache {
+            rev: 1,
+            json: Arc::new("{}".to_owned()),
+        }));
+        let (action_tx, _action_rx) = mpsc::channel::<UiActionRequest>();
+        let token = "tok_media_test_456".to_owned();
+        let port = start_ui_server(
+            dir.clone(),
+            dir.clone(),
+            token.clone(),
+            shared,
+            action_tx,
+            McallVideoHub::new(),
+            0,
+        )
+        .unwrap();
+        let resp = http_roundtrip(
+            port,
+            &format!(
+                "GET /api/media?token={token}&url=http%3A%2F%2F127.0.0.1%2Fsecret HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ),
+        );
+        assert!(resp.starts_with("HTTP/1.1 403"), "expected 403: {resp}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn send_call_signal_validates_and_forwards_without_polluting_draft_or_messages() {
+        unsafe {
+            let dir = std::env::temp_dir().join(format!("chathub-p6-sig-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (mut app, _shared) = make_headless_app(dir.clone());
+
+            let (z_worker, z_cmds) = spawn_mock_worker(1);
+            app.workers.insert("zalo".into(), z_worker);
+            app.model
+                .apply(&json!({
+                    "event": "thread", "platform": "zalo", "account_id": "z-self",
+                    "thread_id": "777", "thread_type": 0, "title": "Tuấn Minh",
+                    "timestamp": 1_710_000_000_000i64
+                }))
+                .unwrap();
+            app.model.threads[0].draft = "Đang gõ dở".into();
+
+            let valid_sig = "[CHATHUB_CALL:v1:j:eyJ0Ijoib2ZmZXIiLCJjaWQiOiJjMSJ9]";
+
+            // Offline rejected
+            assert!(
+                app.handle_ui_action(&json!({
+                    "action": "send_call_signal",
+                    "platform": "zalo",
+                    "account_id": "z-self",
+                    "thread_id": "777",
+                    "payload": valid_sig
+                }))
+                .is_err()
+            );
+
+            // Connect Zalo
+            app.event(json!({
+                "event": "connected", "platform": "zalo", "account_id": "z-self", "_generation": 1
+            }));
+
+            // Invalid prefix, oversized (>8192), or newline rejected
+            let oversized = format!("[CHATHUB_CALL:v1:{}]", "A".repeat(8200));
+            for bad in ["hello", "[CHATHUB_CALL:v1:unclosed", "[CHATHUB_CALL:v1:a\nb]", &oversized] {
+                assert!(
+                    app.handle_ui_action(&json!({
+                        "action": "send_call_signal",
+                        "platform": "zalo",
+                        "account_id": "z-self",
+                        "thread_id": "777",
+                        "payload": bad
+                    }))
+                    .is_err(),
+                    "should reject invalid signal"
+                );
+            }
+
+            // Valid signal forwards as normal worker `send` WITHOUT touching draft or messages
+            app.handle_ui_action(&json!({
+                "action": "send_call_signal",
+                "platform": "zalo",
+                "account_id": "z-self",
+                "thread_id": "777",
+                "payload": valid_sig
+            }))
+            .unwrap();
+            let sent = z_cmds.try_recv().unwrap();
+            assert_eq!(sent["cmd"], "send");
+            assert_eq!(sent["account_id"], "z-self");
+            assert_eq!(sent["thread_id"], "777");
+            assert_eq!(sent["thread_type"], 0);
+            assert_eq!(sent["text"], valid_sig);
+            assert!(sent["request_id"].as_str().unwrap().starts_with("callsig-"));
+            assert_eq!(app.model.threads[0].draft, "Đang gõ dở");
+            assert!(
+                app.model.threads[0].messages.is_empty(),
+                "send_call_signal must not inject raw base64 into optimistic thread.messages"
+            );
+
+            // Incoming live call signal masks snippet cleanly while preserving raw message text
+            app.event(json!({
+                "event": "message", "platform": "zalo", "account_id": "z-self",
+                "thread_id": "777", "id": "in-sig-1", "sender": "Tuấn Minh",
+                "text": valid_sig, "timestamp": 1_710_000_005_000i64, "_generation": 1
+            }));
+            assert_eq!(app.model.threads[0].snippet, "📞 Cuộc gọi P2P ChatHub");
+            assert_eq!(app.model.threads[0].messages[0].text, valid_sig);
+
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
