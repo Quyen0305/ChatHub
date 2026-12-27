@@ -563,6 +563,7 @@ export function attachCallSignaling(
     screenSharing,
     remoteVideoUrl,
     localVideoUrl,
+    screenVideoUrl,
     detail = '',
     message = '',
   }) {
@@ -580,6 +581,7 @@ export function attachCallSignaling(
     if (typeof screenSharing === 'boolean') payload.screen_sharing = screenSharing;
     if (typeof remoteVideoUrl === 'string') payload.remote_video_url = sanitizeLocalVideoUrl(remoteVideoUrl);
     if (typeof localVideoUrl === 'string') payload.local_video_url = sanitizeLocalVideoUrl(localVideoUrl);
+    if (typeof screenVideoUrl === 'string') payload.screen_video_url = sanitizeLocalVideoUrl(screenVideoUrl);
     safeEmit(payload);
   }
 
@@ -691,6 +693,11 @@ export function attachCallSignaling(
   function handleEngineEvent(call, ev) {
     if (!isCurrent(call.gen)) return;
     if (ev.event === 'error') {
+      if (ev.code === 'screen_capture_failed' && call.screenSharing) {
+        void setCallScreenShare({call_id:call.callId, enabled:false});
+        emitCallStatus({callId:call.callId, threadId:call.threadId, state:publicCallState(call.state),
+          screenSharing:false, detail:'Đã dừng chia sẻ vì không còn lấy được hình từ nguồn đã chọn.'});
+      }
       appendCallDiag({
         ev: 'engine_error',
         callId: call.callId,
@@ -704,6 +711,7 @@ export function attachCallSignaling(
       const localUrl = sanitizeLocalVideoUrl(ev.local_video_url || '');
       if (remoteUrl) call.remoteVideoUrl = remoteUrl;
       if (localUrl) call.localVideoUrl = localUrl;
+      call.screenVideoUrl = sanitizeLocalVideoUrl(ev.screen_video_url || '');
       if (typeof ev.camera_enabled === 'boolean') call.cameraEnabled = ev.camera_enabled;
       if (typeof ev.screen_sharing === 'boolean') call.screenSharing = ev.screen_sharing;
       emitCallStatus({
@@ -716,6 +724,7 @@ export function attachCallSignaling(
         screenSharing: call.screenSharing,
         remoteVideoUrl: call.remoteVideoUrl,
         localVideoUrl: call.localVideoUrl,
+        screenVideoUrl: call.screenVideoUrl,
       });
       return;
     }
@@ -737,6 +746,7 @@ export function attachCallSignaling(
           screenSharing: call.screenSharing,
           remoteVideoUrl: call.remoteVideoUrl,
           localVideoUrl: call.localVideoUrl,
+          screenVideoUrl: call.screenVideoUrl,
           detail: call.mode === 'video' ? 'Đã kết nối cuộc gọi video.' : 'Đã kết nối cuộc gọi thoại.',
         });
       } else if (ev.state === 'failed') {
@@ -752,6 +762,7 @@ export function attachCallSignaling(
           screenSharing: call.screenSharing,
           remoteVideoUrl: call.remoteVideoUrl,
           localVideoUrl: call.localVideoUrl,
+          screenVideoUrl: call.screenVideoUrl,
           detail: typeof ev.detail === 'string' ? ev.detail : '',
         });
       }
@@ -889,6 +900,7 @@ export function attachCallSignaling(
       screenSharing: false,
       remoteVideoUrl: '',
       localVideoUrl: '',
+      screenVideoUrl: '',
       connectedAt: 0,
       engine: null,
       ringTimer: null,
@@ -1020,6 +1032,7 @@ export function attachCallSignaling(
             screenSharing: call.screenSharing,
             remoteVideoUrl: call.remoteVideoUrl,
             localVideoUrl: call.localVideoUrl,
+            screenVideoUrl: call.screenVideoUrl,
             detail: 'Đang nối máy đến người nhận…',
           });
         }
@@ -1192,6 +1205,7 @@ export function attachCallSignaling(
           screenSharing: call.screenSharing,
           remoteVideoUrl: call.remoteVideoUrl,
           localVideoUrl: call.localVideoUrl,
+          screenVideoUrl: call.screenVideoUrl,
           detail: isVideo ? 'Đã kết nối cuộc gọi video.' : 'Đã kết nối cuộc gọi thoại.',
         });
       }
@@ -1353,6 +1367,7 @@ export function attachCallSignaling(
       screenSharing: call.screenSharing,
       remoteVideoUrl: call.remoteVideoUrl,
       localVideoUrl: call.localVideoUrl,
+      screenVideoUrl: call.screenVideoUrl,
       detail: call.muted ? 'Đã tắt micro.' : 'Đã bật micro.',
     });
     return true;
@@ -1398,6 +1413,7 @@ export function attachCallSignaling(
       screenSharing: call.screenSharing,
       remoteVideoUrl: call.remoteVideoUrl,
       localVideoUrl: call.localVideoUrl,
+      screenVideoUrl: call.screenVideoUrl,
       detail: call.cameraEnabled ? 'Đã bật camera.' : 'Đã tắt camera.',
     });
     return true;
@@ -1463,6 +1479,7 @@ export function attachCallSignaling(
       screenSharing: call.screenSharing,
       remoteVideoUrl: call.remoteVideoUrl,
       localVideoUrl: call.localVideoUrl,
+      screenVideoUrl: call.screenVideoUrl,
       detail: call.screenSharing ? 'Đang chia sẻ màn hình…' : 'Đã dừng chia sẻ màn hình.',
     });
     return true;
@@ -1555,6 +1572,7 @@ export function attachCallSignaling(
         screenSharing: false,
         remoteVideoUrl: '',
         localVideoUrl: '',
+        screenVideoUrl: '',
         connectedAt: 0,
         engine: null,
         ringTimer: null,
@@ -1702,6 +1720,7 @@ export function attachCallSignaling(
           screenSharing: call.screenSharing,
           remoteVideoUrl: call.remoteVideoUrl,
           localVideoUrl: call.localVideoUrl,
+          screenVideoUrl: call.screenVideoUrl,
           detail: call.mode === 'video' ? 'Đã kết nối cuộc gọi video.' : 'Đã kết nối cuộc gọi thoại.',
         });
       } else {
@@ -1856,6 +1875,7 @@ export function attachCallSignaling(
             screen_sharing: activeCall.screenSharing,
             remote_video_url: activeCall.remoteVideoUrl,
             local_video_url: activeCall.localVideoUrl,
+            screen_video_url: activeCall.screenVideoUrl,
           }
         : null,
     idle: async () => {

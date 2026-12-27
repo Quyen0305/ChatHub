@@ -1,14 +1,16 @@
-import { Zalo, LoginQRCallbackEventType } from 'zca-js';
+import { Zalo, LoginQRCallbackEventType, MuteAction, MuteDuration } from 'zca-js';
 import { createInterface } from 'node:readline';
 import { writeFile, mkdir, rename, rm } from 'node:fs/promises';
 import { join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   normalizeMessage,
+  normalizeMuteList,
   normalizeReactions,
   normalizeUndo,
   normalizeTyping,
   normalizeReceipts,
+  seenMessageParams,
   normalizeOnlineFriends,
   normalizeTimestampMs,
   sanitizeMediaUrl,
@@ -25,6 +27,7 @@ import { attachHistory } from './history.mjs';
 import { attachPhoneSync } from './phone-sync.mjs';
 import { attachCallSignaling, resolveEngineBinPath } from './call-signaling.mjs';
 import { openMessageStore } from './message-store.mjs';
+import { startZaloPhotos } from './photos.mjs';
 const { decodeEventData } = await import(new URL('./utils.js', import.meta.resolve('zca-js')));
 
 // Stdout is a private NDJSON protocol. Upstream debug output is never forwarded.
@@ -35,12 +38,18 @@ const MAX_STICKER_CACHE = 1_000;
 const MAX_QR_RETRIES = 3;
 // Verified against Zalo-26.11.20 (app.asar iqBP + live WS capture):
 // Zalo servers only push incoming VoIP `act: "request"` frames to Zalo PC sessions (zpw_type=24), not Zalo Web (30).
+// When the official Zalo PC desktop app is also open on the same machine, Zalo closes the duplicate type-24 socket
+// with code 3000/3003; we automatically fail over to Zalo Web (zpw_type=30) so both apps stay online side-by-side.
 const ZALO_PC_API_TYPE = 24;
 const ZALO_PC_API_VERSION = 698;
 const ZALO_PC_USER_AGENT = 'ZaloPC-win32-24v698';
+const ZALO_WEB_API_TYPE = 30;
+const ZALO_WEB_API_VERSION = 685;
+const ZALO_WEB_DEFAULT_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0';
 
 let account = '';
 let messageStore;
+let photos;
 let replayingCache = false;
 let cacheErrorReported = false;
 
@@ -85,6 +94,8 @@ let loginGeneration = 0;
 let connectStartedAt = 0;
 let connectedAt = 0;
 let shuttingDown = false;
+let webFallbackInProgress = false;
+let initialMetadataSynced = false;
 
 function reportCacheError() {
   if (!cacheErrorReported) {
@@ -126,7 +137,31 @@ let presenceBusy = false;
 let presenceGeneration = 0;
 let onlineFriends = new Set();
 
+let muteTimer;
+let muteVersion = 0;
+let knownMutes = new Map();
+
+async function refreshMutes(source) {
+  const version = ++muteVersion;
+  try {
+    const next = normalizeMuteList(await withDeadline(() => source.getMute(), 12000));
+    if (!next || api !== source || version !== muteVersion) return;
+    for (const [key, row] of next) {
+      if (knownMutes.get(key)?.mute_until !== row.mute_until) emit({ event:'thread_mute', ...row });
+    }
+    for (const [key, row] of knownMutes) {
+      if (!next.has(key)) emit({ event:'thread_mute', ...row, mute_until:0 });
+    }
+    knownMutes = next;
+  } catch {
+    // Keep the last confirmed list while the profile service is unavailable.
+  }
+}
+
 function stopPresence() {
+  clearInterval(muteTimer);
+  muteTimer = undefined;
+  muteVersion++;
   clearInterval(presenceTimer);
   presenceTimer = undefined;
   clearInterval(keepAliveTimer);
@@ -136,6 +171,12 @@ function stopPresence() {
 }
 
 function startPresence() {
+  if (!muteTimer && typeof api?.getMute === 'function') {
+    const source = api;
+    void refreshMutes(source);
+    muteTimer = setInterval(() => { if (source === api) void refreshMutes(source); }, 60_000);
+    muteTimer.unref();
+  }
   if (!keepAliveTimer && typeof api?.keepAlive === 'function') {
     const source = api;
     keepAliveTimer = setInterval(() => {
@@ -214,6 +255,8 @@ async function savePending(pending) {
 let connecting = false;
 const names = new Map();
 const avatars = new Map();
+const covers = new Map();
+const recentSeenParams = new Map();
 const lastActiveTimes = new Map();
 const latestThreadTs = new Map();
 const pendingUsers = new Set();
@@ -230,6 +273,20 @@ const zalo = new Zalo({
   apiVersion: ZALO_PC_API_VERSION,
   imageMetadataGetter,
 });
+const zaloWeb = new Zalo({
+  selfListen: true,
+  checkUpdate: false,
+  logging: false,
+  apiType: ZALO_WEB_API_TYPE,
+  apiVersion: ZALO_WEB_API_VERSION,
+  imageMetadataGetter,
+});
+
+function pickZaloWebUserAgent(session) {
+  const ua = typeof session?.userAgent === 'string' ? session.userAgent.trim() : '';
+  if (ua && !/^ZaloPC/i.test(ua)) return ua;
+  return ZALO_WEB_DEFAULT_UA;
+}
 
 function boundedSet(map, key, value, maxSize) {
   if (map.has(key)) map.delete(key);
@@ -248,6 +305,8 @@ function resetCaches() {
   profileBatchTimer = undefined;
   names.clear();
   avatars.clear();
+  covers.clear();
+  recentSeenParams.clear();
   lastActiveTimes.clear();
   latestThreadTs.clear();
   pendingUsers.clear();
@@ -258,12 +317,17 @@ function resetCaches() {
   rejectPendingSessionSaves();
 }
 
-function recordContact(id, name, avatarUrl, { preferExistingHighRes = false } = {}) {
+function recordContact(id, name, avatarUrl, { preferExistingHighRes = false, cover = '' } = {}) {
   const uid = String(id || '').trim();
   if (!uid) return;
   const cleanName = String(name || '').trim();
   const cleanAvatar = sanitizeMediaUrl(avatarUrl);
   let changed = false;
+  const cleanCover = sanitizeMediaUrl(cover);
+  if (cleanCover && cleanCover !== covers.get(uid)) {
+    boundedSet(covers, uid, cleanCover, MAX_CACHE_ENTRIES);
+    changed = true;
+  }
   if (cleanName && cleanName !== uid && !(uid === account && cleanName === 'Bạn') && names.get(uid) !== cleanName) {
     boundedSet(names, uid, cleanName, MAX_CACHE_ENTRIES);
     changed = true;
@@ -280,6 +344,7 @@ function recordContact(id, name, avatarUrl, { preferExistingHighRes = false } = 
       id: uid,
       name: names.get(uid) || cleanName || uid,
       avatar_url: avatars.get(uid) || cleanAvatar || '',
+      cover_url: covers.get(uid) || '',
     });
   }
 }
@@ -309,7 +374,7 @@ async function flushProfileQueue() {
         resolvedSet.add(resolvedId);
         const displayName = profile?.displayName || profile?.zaloName || profile?.username || '';
         const avatarUrl = profile?.avatar || '';
-        recordContact(resolvedId, displayName, avatarUrl);
+        recordContact(resolvedId, displayName, avatarUrl, { cover: profile?.cover || profile?.bgavatar });
         const lastTs = normalizeTimestampMs(profile?.lastActionTime);
         if (lastTs > 0) {
           boundedSet(lastActiveTimes, resolvedId, lastTs, MAX_CACHE_ENTRIES);
@@ -332,10 +397,10 @@ async function flushProfileQueue() {
   }
 }
 
-function ensureUserProfile(uid) {
+function ensureUserProfile(uid, includeCover = false) {
   const id = String(uid || '').trim();
   if (!id || id === '0' || !/^\d{1,40}$/.test(id) || !api || pendingUsers.has(id) || profileQueue.has(id)) return;
-  if (names.has(id) && avatars.has(id)) return;
+  if (names.has(id) && avatars.has(id) && (!includeCover || covers.has(id))) return;
   const lastFail = failedUsers.get(id);
   if (lastFail && Date.now() - lastFail < 5 * 60_000) return;
   profileQueue.add(id);
@@ -399,8 +464,25 @@ async function resolveStickerIfNeeded(rawMsg, normalized, { isPaged = false } = 
 
 function handleMessageEvent(message, historical = false, page = {}, { skipCacheWrite = false } = {}) {
   try {
-    const normalized = normalizeMessage(message);
-    if (!replayingCache && !skipCacheWrite) saveCache(() => messageStore?.put(message));
+    if (page.request_id?.startsWith('media-')) {
+      const normalized = normalizeMessage(messageStore?.recalledCopy(message) || message);
+      photos?.attach(normalized);
+      if (normalized.attachments.length || /https?:\/\//i.test(normalized.text) || normalized.text === '[Tin nhắn đã được thu hồi]') {
+        emit({ ...normalized, ...page, historical: true });
+      }
+      return;
+    }
+    let normalized = normalizeMessage(message);
+    if (!replayingCache && messageStore) {
+      saveCache(() => {
+        if (!skipCacheWrite && messageStore.put(message)) return;
+        const recalled = messageStore.recalledCopy(message);
+        if (recalled) {
+          message = recalled;
+          normalized = normalizeMessage(recalled);
+        }
+      });
+    }
     Object.assign(normalized, page);
     if (historical) normalized.historical = true;
     if (normalized.timestamp > 0) {
@@ -451,6 +533,7 @@ function handleMessageEvent(message, historical = false, page = {}, { skipCacheW
       if (cachedDetail) stickerApplied = applyStickerDetail(normalized, cachedDetail);
     }
 
+    photos?.attach(normalized);
     emit(normalized);
     if (isSticker && !stickerApplied) {
       void resolveStickerIfNeeded(message, normalized, { isPaged: Boolean(page?.history_page) });
@@ -474,7 +557,14 @@ function handleUndoEvent(undo) {
   try {
     const norm = normalizeUndo(undo);
     if (!norm) return;
-    saveCache(() => messageStore?.markRecalled(norm.thread_id, norm.thread_type, norm.id));
+    photos?.forget(norm);
+    recentSeenParams.delete(`${norm.thread_type}:${norm.thread_id}:${norm.id}`);
+    saveCache(() => {
+      if (!messageStore?.markRecalled(norm.thread_id, norm.thread_type, norm.id)) return;
+      const copy = messageStore.recalledCopy({ threadId: norm.thread_id, type: norm.thread_type, data: { msgId: norm.id } });
+      if (copy?.recalled_text) norm.recalled_text = copy.recalled_text;
+      if (copy) norm.timestamp = copy.data.ts;
+    });
     const senderName = names.get(norm.sender_id);
     if (senderName) norm.sender = senderName;
     const threadName = names.get(norm.thread_id);
@@ -531,7 +621,7 @@ async function resolveMissingMemberProfiles(source, memberIds) {
           if (!resolvedId) continue;
           const displayName = profile?.displayName || profile?.zaloName || profile?.username || '';
           const avatarUrl = profile?.avatar || '';
-          recordContact(resolvedId, displayName, avatarUrl);
+          recordContact(resolvedId, displayName, avatarUrl, { cover: profile?.cover || profile?.bgavatar });
           const lastTs = normalizeTimestampMs(profile?.lastActionTime);
           if (lastTs > 0) boundedSet(lastActiveTimes, resolvedId, lastTs, MAX_CACHE_ENTRIES);
         }
@@ -615,9 +705,263 @@ async function fetchGroupBatches(source, allGroupIds) {
   return failedBatches;
 }
 
+async function attachAndStartZaloSession(activeApi, myGen, mode) {
+  activeApi.listener.on('message', (message) => {
+    const threadId = String(message.threadId);
+    const params = seenMessageParams(message, threadId, message.type, account);
+    if (params) boundedSet(recentSeenParams, `${message.type}:${threadId}:${params.msgId}`, params, 1000);
+    const catchup = isStartupCatchupMessage(message?.data?.ts, connectStartedAt, connectedAt);
+    handleMessageEvent(message, catchup);
+  });
+  activeApi.listener.on('undo', (undo) => handleUndoEvent(undo));
+  activeApi.listener.on('group_event', (groupEvent) => handleGroupEvent(groupEvent));
+  activeApi.listener.on('typing', (typing) => {
+    const event = normalizeTyping(typing, account, names);
+    if (event) emit(event);
+  });
+  activeApi.listener.on('seen_messages', (receipts) => {
+    for (const event of normalizeReceipts(receipts, 'read', account)) emit(event);
+  });
+  activeApi.listener.on('delivered_messages', (receipts) => {
+    for (const event of normalizeReceipts(receipts, 'delivered', account)) emit(event);
+    for (const event of normalizeReceipts(receipts, 'read', account)) emit(event);
+  });
+
+  phoneSync = attachPhoneSync(
+    activeApi,
+    (message) => handleMessageEvent(message, true, {}, { skipCacheWrite: true }),
+    emit,
+    {
+      decodeEventData,
+      dataRoot: process.env.CHATHUB_DATA,
+      fetch: fetchDirect,
+      pendingTransfer: savedSession?.chathub_phone_pending,
+      savePending,
+    }
+  );
+  history = attachHistory(activeApi, (message, page) => handleMessageEvent(message, true, page), emit, {
+    archive: phoneSync.archive,
+    cache: () => ({ page: readCache }),
+    phonePending: phoneSync.pending,
+  });
+  callSignaling = attachCallSignaling(activeApi, emit, {
+    decodeEventData,
+    names,
+    avatars,
+    ensureUserProfile,
+    engineBinPath: resolveEngineBinPath(process.env, import.meta.url),
+  });
+
+  activeApi.listener.on('reaction', (reaction) => handleReactionEvent(reaction));
+  activeApi.listener.on('old_reactions', (reactions) => {
+    if (!Array.isArray(reactions)) return;
+    for (const r of reactions) handleReactionEvent(r);
+  });
+  // Non-fatal WS parse errors must NOT mark Zalo offline while the socket stays connected.
+  activeApi.listener.on('error', () =>
+    emit({ event: 'status', text: 'Zalo gặp lỗi tạm thời khi đọc sự kiện; đang duy trì kết nối.' })
+  );
+  activeApi.listener.on('disconnected', () => {
+    stopPresence();
+    emit({ event: 'offline', text: 'Zalo đang kết nối lại…' });
+  });
+  activeApi.listener.on('closed', (closeCode) => {
+    stopPresence();
+    const wasActive = api === activeApi;
+    if (wasActive) {
+      api = undefined;
+      history?.close();
+      history = undefined;
+      void phoneSync?.close().catch(() => {});
+      phoneSync = undefined;
+      void callSignaling?.close().catch(() => {});
+      callSignaling = undefined;
+    }
+    const isConflict = closeCode === 3000 || closeCode === 3003;
+    if (
+      wasActive &&
+      mode === 'pc' &&
+      isConflict &&
+      savedSession &&
+      !shuttingDown &&
+      myGen === loginGeneration &&
+      !webFallbackInProgress
+    ) {
+      webFallbackInProgress = true;
+      emit({
+        event: 'status',
+        text: 'Zalo PC đang mở trên máy; tự chuyển ChatHub sang kênh song song…',
+      });
+      void (async () => {
+        try {
+          const { chathub_phone_pending, chathub_account_id, ...credentials } = savedSession;
+          const webApi = await zaloWeb.login({
+            ...credentials,
+            userAgent: pickZaloWebUserAgent(savedSession),
+          });
+          if (shuttingDown || myGen !== loginGeneration) {
+            try {
+              webApi.listener?.stop?.();
+            } catch {}
+            return;
+          }
+          api = webApi;
+          await attachAndStartZaloSession(webApi, myGen, 'web');
+          if (!initialMetadataSynced && api === webApi) {
+            await syncInitialMetadata(webApi);
+          }
+        } catch {
+          if (!shuttingDown && myGen === loginGeneration) {
+            emit({
+              event: 'offline',
+              text: 'Zalo PC đang dùng cùng phiên nên đã ngắt kết nối. Tắt Zalo PC hoặc bấm Kết nối lại.',
+            });
+          }
+        } finally {
+          webFallbackInProgress = false;
+        }
+      })();
+      return;
+    }
+    if (wasActive) {
+      const msg = isConflict
+        ? 'Zalo đã ngắt vì có phiên Zalo Web khác đang mở. Bấm Kết nối lại để giành lại phiên.'
+        : 'Zalo bị ngắt kết nối. Bấm Kết nối lại để kết nối lại.';
+      emit({ event: 'offline', text: msg });
+    }
+  });
+  activeApi.listener.on('connected', () => {
+    if (!connectedAt) connectedAt = Date.now();
+    emit({
+      event: 'connected',
+      account_id: account,
+      text: mode === 'web' ? 'Zalo đã kết nối (song song với Zalo PC).' : 'Zalo đã kết nối.',
+    });
+    startPresence();
+  });
+  if (mode === 'pc') {
+    activeApi.listener.userAgent = ZALO_PC_USER_AGENT;
+  }
+  activeApi.listener.start({ retryOnClose: true });
+}
+
+async function syncInitialMetadata(activeApi) {
+  const friendsRequest = activeApi.getAllFriends(20_000).catch(() => null);
+  const groupsRequest = activeApi.getAllGroups().catch(() => null);
+  try {
+    const ownProfile = await activeApi.fetchAccountInfo();
+    const profile = ownProfile?.profile ?? ownProfile;
+    if (profile && activeApi === api) {
+      recordContact(account, profile.displayName || profile.zaloName || account, profile.avatar || '');
+    }
+  } catch {
+    // Ignore own profile fetch failure.
+  }
+
+  let partialMetadataFailure = false;
+  try {
+    const friends = await friendsRequest;
+    if (!friends) throw new Error('Friends unavailable');
+    if (activeApi === api) {
+      const applyFriends = () => {
+        for (const friend of friends ?? []) {
+          const id = String(friend.userId);
+          const title = String(friend.displayName || friend.zaloName || friend.username || id).trim() || id;
+          const avatarUrl = sanitizeMediaUrl(friend.avatar || '');
+          const lastTs = normalizeTimestampMs(friend.lastActionTime);
+          if (lastTs > 0) boundedSet(lastActiveTimes, id, lastTs, MAX_CACHE_ENTRIES);
+          recordContact(id, title, avatarUrl, { cover: friend.cover || friend.bgavatar });
+          emit({
+            event: 'thread',
+            thread_id: id,
+            thread_type: 0,
+            title,
+            avatar_url: avatarUrl,
+            cover_url: covers.get(id) || '',
+            timestamp: latestThreadTs.get(`0:${id}`) || 0,
+            unread_count: 0,
+            online: onlineFriends.has(id),
+            last_active_ts: lastTs,
+          });
+          if (lastTs > 0 || onlineFriends.has(id)) {
+            const presenceEv = buildPresenceEvent(id, onlineFriends.has(id), lastTs);
+            if (presenceEv) emit(presenceEv);
+          }
+        }
+      };
+      if (messageStore) saveCache(() => messageStore.transaction(applyFriends));
+      else applyFriends();
+    }
+  } catch {
+    partialMetadataFailure = true;
+  }
+
+  try {
+    const groups = await groupsRequest;
+    if (!groups) throw new Error('Groups unavailable');
+    if (activeApi === api) {
+      const allGroupIds = Object.keys(groups?.gridVerMap ?? {});
+      const failedBatches = await fetchGroupBatches(activeApi, allGroupIds);
+      if (failedBatches > 0) partialMetadataFailure = true;
+    }
+  } catch {
+    partialMetadataFailure = true;
+  }
+
+  if (activeApi === api) {
+    initialMetadataSynced = !partialMetadataFailure;
+    if (partialMetadataFailure) {
+      emit({ event: 'status', text: 'Chưa tải được đầy đủ danh bạ Zalo; tin mới vẫn hiện khi nhận.' });
+    }
+  }
+}
+
+async function restoreLocalMessages(gen) {
+  photos?.close();
+  photos = await startZaloPhotos(account).catch(() => undefined);
+  if (shuttingDown || gen !== loginGeneration) {
+    photos?.close();
+    return;
+  }
+  closeCache();
+  cacheErrorReported = false;
+  try {
+    await mkdir(process.env.CHATHUB_DATA, { recursive: true });
+    messageStore = openMessageStore(process.env.CHATHUB_DATA, account);
+    replayingCache = true;
+    try {
+      for (const event of messageStore.events()) {
+        if (event.event === 'contact') {
+          recordContact(event.id, event.name, event.avatar_url, { cover: event.cover_url });
+        } else if (event.event === 'thread') {
+          if (event.thread_type === 1) {
+            if (event.title) boundedSet(names, String(event.thread_id), String(event.title), MAX_CACHE_ENTRIES);
+            if (event.avatar_url) boundedSet(avatars, String(event.thread_id), String(event.avatar_url), MAX_CACHE_ENTRIES);
+          } else {
+            recordContact(event.thread_id, event.title, event.avatar_url);
+          }
+          emit({
+            ...event,
+            timestamp: normalizeTimestampMs(event.timestamp),
+            unread_count: 0,
+          });
+        }
+      }
+      for (const message of messageStore.startup()) handleMessageEvent(message, true);
+    } finally {
+      replayingCache = false;
+    }
+  } catch {
+    closeCache();
+    reportCacheError();
+  }
+}
+
 async function connect(command) {
   if (connecting || api) return;
   connecting = true;
+  webFallbackInProgress = false;
+  initialMetadataSynced = false;
   qrCancelled = false;
   connectStartedAt = Date.now();
   connectedAt = 0;
@@ -636,9 +980,21 @@ async function connect(command) {
     savedSession = undefined;
     resetCaches();
 
+    let restored = false;
     if (command.cmd === 'resume') {
-      const { chathub_phone_pending, ...credentials } = command.session;
-      api = await zalo.login({ ...credentials, userAgent: ZALO_PC_USER_AGENT });
+      const { chathub_phone_pending, chathub_account_id, ...credentials } = command.session;
+      restored = typeof chathub_account_id === 'string' && /^\d{1,40}$/.test(chathub_account_id);
+      if (restored) {
+        if (account !== chathub_account_id) knownMutes.clear();
+        account = chathub_account_id;
+      }
+      const [login] = await Promise.all([
+        zalo.login({ ...credentials, userAgent: ZALO_PC_USER_AGENT }).then(value => ({ value }), error => ({ error })),
+        restored && restoreLocalMessages(myGen),
+      ]);
+      if (!login.value) throw login.error;
+      if (restored && String(login.value.getOwnId()) !== account) throw new Error('Zalo account mismatch');
+      api = login.value;
       savedSession = command.session;
     } else {
       await mkdir(process.env.CHATHUB_DATA, { recursive: true });
@@ -701,178 +1057,19 @@ async function connect(command) {
     }
 
     qrCancel = null;
+    if (account !== String(api.getOwnId())) knownMutes.clear();
     account = String(api.getOwnId());
-    closeCache();
-    cacheErrorReported = false;
-    try {
-      await mkdir(process.env.CHATHUB_DATA, { recursive: true });
-      messageStore = openMessageStore(process.env.CHATHUB_DATA, account);
-      replayingCache = true;
-      try {
-        for (const event of messageStore.events()) {
-          if (event.event === 'contact') {
-            recordContact(event.id, event.name, event.avatar_url);
-          } else if (event.event === 'thread') {
-            if (event.thread_type === 1) {
-              if (event.title) boundedSet(names, String(event.thread_id), String(event.title), MAX_CACHE_ENTRIES);
-              if (event.avatar_url) boundedSet(avatars, String(event.thread_id), String(event.avatar_url), MAX_CACHE_ENTRIES);
-            } else {
-              recordContact(event.thread_id, event.title, event.avatar_url);
-            }
-            emit({
-              ...event,
-              timestamp: normalizeTimestampMs(event.timestamp),
-              unread_count: 0,
-            });
-          }
-        }
-        for (const message of messageStore.latest()) handleMessageEvent(message, true);
-      } finally {
-        replayingCache = false;
-      }
-    } catch {
-      closeCache();
-      reportCacheError();
+    if (!restored || !messageStore) await restoreLocalMessages(myGen);
+    if (shuttingDown || myGen !== loginGeneration) return;
+    if (savedSession && savedSession.chathub_account_id !== account) {
+      savedSession = { ...savedSession, chathub_account_id: account };
+      emit({ event: 'session', session: savedSession });
     }
 
     const activeApi = api;
-    activeApi.listener.on('message', (message) => {
-      const catchup = isStartupCatchupMessage(message?.data?.ts, connectStartedAt, connectedAt);
-      handleMessageEvent(message, catchup);
-    });
-    activeApi.listener.on('undo', (undo) => handleUndoEvent(undo));
-    activeApi.listener.on('group_event', (groupEvent) => handleGroupEvent(groupEvent));
-    activeApi.listener.on('typing', (typing) => {
-      const event = normalizeTyping(typing, account, names);
-      if (event) emit(event);
-    });
-    activeApi.listener.on('seen_messages', (receipts) => {
-      for (const event of normalizeReceipts(receipts, 'read', account)) emit(event);
-    });
-    activeApi.listener.on('delivered_messages', (receipts) => {
-      for (const event of normalizeReceipts(receipts, 'delivered', account)) emit(event);
-    });
-
-    phoneSync = attachPhoneSync(
-      activeApi,
-      (message) => handleMessageEvent(message, true, {}, { skipCacheWrite: true }),
-      emit,
-      {
-        decodeEventData,
-        dataRoot: process.env.CHATHUB_DATA,
-        fetch: fetchDirect,
-        pendingTransfer: savedSession?.chathub_phone_pending,
-        savePending,
-      }
-    );
-    history = attachHistory(activeApi, (message, page) => handleMessageEvent(message, true, page), emit, {
-      archive: phoneSync.archive,
-      cache: () => ({ page: readCache }),
-      phonePending: phoneSync.pending,
-    });
-    callSignaling = attachCallSignaling(activeApi, emit, {
-      decodeEventData,
-      names,
-      avatars,
-      ensureUserProfile,
-      engineBinPath: resolveEngineBinPath(process.env, import.meta.url),
-    });
-
-    activeApi.listener.on('reaction', (reaction) => handleReactionEvent(reaction));
-    activeApi.listener.on('old_reactions', (reactions) => {
-      if (!Array.isArray(reactions)) return;
-      for (const r of reactions) handleReactionEvent(r);
-    });
-    // Non-fatal WS parse errors must NOT mark Zalo offline while the socket stays connected.
-    activeApi.listener.on('error', () =>
-      emit({ event: 'status', text: 'Zalo gặp lỗi tạm thời khi đọc sự kiện; đang duy trì kết nối.' })
-    );
-    activeApi.listener.on('disconnected', () => {
-      stopPresence();
-      emit({ event: 'offline', text: 'Zalo đang kết nối lại…' });
-    });
-    activeApi.listener.on('closed', () => {
-      stopPresence();
-      if (api === activeApi) {
-        api = undefined;
-        history?.close();
-        history = undefined;
-        void phoneSync?.close().catch(() => {});
-        phoneSync = undefined;
-        void callSignaling?.close().catch(() => {});
-        callSignaling = undefined;
-      }
-      emit({ event: 'offline', text: 'Zalo đã ngắt. Có thể do mở một phiên Zalo Web khác.' });
-    });
-    activeApi.listener.on('connected', () => {
-      if (!connectedAt) connectedAt = Date.now();
-      emit({ event: 'connected', account_id: account, text: 'Zalo đã kết nối.' });
-      startPresence();
-    });
-    activeApi.listener.userAgent = ZALO_PC_USER_AGENT;
-    activeApi.listener.start({ retryOnClose: true });
+    await attachAndStartZaloSession(activeApi, myGen, 'pc');
     emit({ event: 'status', text: 'Zalo đã đăng nhập; đang mở kênh nhận tin…' });
-
-    try {
-      const ownProfile = await activeApi.fetchAccountInfo();
-      const profile = ownProfile?.profile ?? ownProfile;
-      if (profile && activeApi === api) {
-        recordContact(account, profile.displayName || profile.zaloName || account, profile.avatar || '');
-      }
-    } catch {
-      // Ignore own profile fetch failure.
-    }
-
-    let partialMetadataFailure = false;
-    try {
-      const friends = await activeApi.getAllFriends(20_000);
-      if (activeApi === api) {
-        const applyFriends = () => {
-          for (const friend of friends ?? []) {
-            const id = String(friend.userId);
-            const title = String(friend.displayName || friend.zaloName || friend.username || id).trim() || id;
-            const avatarUrl = sanitizeMediaUrl(friend.avatar || '');
-            const lastTs = normalizeTimestampMs(friend.lastActionTime);
-            if (lastTs > 0) boundedSet(lastActiveTimes, id, lastTs, MAX_CACHE_ENTRIES);
-            recordContact(id, title, avatarUrl);
-            emit({
-              event: 'thread',
-              thread_id: id,
-              thread_type: 0,
-              title,
-              avatar_url: avatarUrl,
-              timestamp: latestThreadTs.get(`0:${id}`) || 0,
-              unread_count: 0,
-              online: onlineFriends.has(id),
-              last_active_ts: lastTs,
-            });
-            if (lastTs > 0 || onlineFriends.has(id)) {
-              const presenceEv = buildPresenceEvent(id, onlineFriends.has(id), lastTs);
-              if (presenceEv) emit(presenceEv);
-            }
-          }
-        };
-        if (messageStore) saveCache(() => messageStore.transaction(applyFriends));
-        else applyFriends();
-      }
-    } catch {
-      partialMetadataFailure = true;
-    }
-
-    try {
-      const groups = await activeApi.getAllGroups();
-      if (activeApi === api) {
-        const allGroupIds = Object.keys(groups?.gridVerMap ?? {});
-        const failedBatches = await fetchGroupBatches(activeApi, allGroupIds);
-        if (failedBatches > 0) partialMetadataFailure = true;
-      }
-    } catch {
-      partialMetadataFailure = true;
-    }
-
-    if (partialMetadataFailure && activeApi === api) {
-      emit({ event: 'status', text: 'Chưa tải được đầy đủ danh bạ Zalo; tin mới vẫn hiện khi nhận.' });
-    }
+    await syncInitialMetadata(activeApi);
   } catch (err) {
     qrCancel = null;
     if (qrDeclined) {
@@ -898,6 +1095,7 @@ async function connect(command) {
 async function gracefulShutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  photos?.close();
   qrCancelled = true;
   clearTimeout(profileBatchTimer);
   profileBatchTimer = undefined;
@@ -986,11 +1184,53 @@ async function handle(command) {
     }
     return;
   }
+  if (command.cmd === 'viewed_messages') {
+    try {
+      validateAccount(command, account);
+      const {thread_id: threadId, thread_type: type, message_ids: ids} = command;
+      if (!api || ![0, 1].includes(type) || !/^\d{1,40}$/.test(threadId) ||
+          !Array.isArray(ids) || ids.length > 50) return;
+      const messages = [...new Set(ids)].filter(id => typeof id === 'string' && /^\d{1,40}$/.test(id))
+        .map(id => {
+          const cached = messageStore?.getMessage(threadId, type, id);
+          return cached ? seenMessageParams(cached, threadId, type, account)
+            : recentSeenParams.get(`${type}:${threadId}:${id}`);
+        }).filter(Boolean);
+      if (messages.length) await api.sendSeenEvent(messages, type);
+    } catch {
+      // Visibility and this best-effort receipt do not affect message sync.
+    }
+    return;
+  }
+  if (command.cmd === 'set_thread_mute') {
+    const source = api;
+    try {
+      validateAccount(command, account);
+      const {thread_id, thread_type, enabled} = command;
+      if (!source || !/^\d{1,40}$/.test(thread_id) || ![0,1].includes(thread_type) || typeof enabled !== 'boolean')
+        throw new Error('Invalid mute target');
+      ++muteVersion;
+      await withDeadline(() => source.setMute({
+        action: enabled ? MuteAction.MUTE : MuteAction.UNMUTE, duration:MuteDuration.FOREVER,
+      }, thread_id, thread_type), 12000);
+      if (source !== api) return;
+      const row = {thread_id,thread_type,mute_until:enabled ? -1 : 0};
+      const key = thread_type + ':' + thread_id;
+      if (enabled) knownMutes.set(key,row);
+      else knownMutes.delete(key);
+      emit({event:'thread_mute', ...row});
+    } catch {
+      if (source === api) emit({event:'status',text:'Zalo: chưa xác nhận thay đổi thông báo.'});
+    }
+    if (source && source === api) void refreshMutes(source);
+    return;
+  }
   if (command.cmd === 'fetch_history' || command.cmd === 'fetch_older') {
     try {
       validateAccount(command, account);
       if (!api || !history) throw new Error('Offline');
       if (command.cmd === 'fetch_history') {
+        if (command.thread_type === 0) ensureUserProfile(command.thread_id, true);
         const cachedPage = readCache({
           thread_id: command.thread_id,
           thread_type: command.thread_type,
@@ -1003,12 +1243,10 @@ async function handle(command) {
         } finally {
           replayingCache = false;
         }
-        try {
-          await phoneSync?.openThread(command.thread_id, command.thread_type);
-        } catch {
-          // Archive failure must never block opening server group history.
-        }
-        if (command.thread_type === 1) await history.openGroup(command.thread_id);
+        await Promise.all([
+          phoneSync?.openThread(command.thread_id, command.thread_type).catch(() => {}),
+          command.thread_type === 1 ? history.openGroup(command.thread_id) : undefined,
+        ]);
       } else {
         await history.load(command);
       }

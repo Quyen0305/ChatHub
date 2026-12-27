@@ -406,6 +406,27 @@ func TestEmbeddedCallHostModeEmitsHostEventsWithoutEdge(t *testing.T) {
 	}
 }
 
+func TestIncomingListenerDoesNotDialOrReplaceAnActiveCall(t *testing.T) {
+	t.Setenv("CHATHUB_EMBEDDED_CALL", "1")
+	w := newWorker()
+	defer w.close()
+	w.userID = 111
+	w.sessionCookies = &cookies.Cookies{}
+	out := captureMetadataEvents(t, func() {
+		w.openCall(command{Cmd: "listen_calls", AccountID: "111"})
+		if w.embeddedCallID != "" {
+			t.Fatal("listener registered as call")
+		}
+		w.openCall(command{Cmd: "open_call", AccountID: "111", CallID: "web-123", ThreadID: "web-123", Incoming: true, Mode: "video"})
+		w.openCall(command{Cmd: "listen_calls", AccountID: "111"})
+		w.endCall(command{CallID: "web-123"})
+	})
+	if len(out) != 4 || out[0]["listening"] != true || out[1]["incoming"] != true || out[1]["call_id"] != "web-123" ||
+		out[2]["event"] != "mcall_host_close" || out[3]["event"] != "call_ended" {
+		t.Fatal("unexpected order of listener, answer and hangup")
+	}
+}
+
 func TestWebViewLoginPromptMentionsNoEdge(t *testing.T) {
 	w := newWorker()
 	defer w.close()

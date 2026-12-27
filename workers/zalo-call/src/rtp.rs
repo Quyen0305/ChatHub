@@ -480,6 +480,7 @@ mod tests {
         assert!(jb.pop().is_none()); // not primed yet
         jb.push(mk(1));
         jb.push(mk(0));
+        assert_eq!(jb.len(), 3);
         assert_eq!(jb.pop().unwrap().sequence_number, 65535);
         assert_eq!(jb.pop().unwrap().sequence_number, 0);
         assert_eq!(jb.pop().unwrap().sequence_number, 1);

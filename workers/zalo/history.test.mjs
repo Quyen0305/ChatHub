@@ -13,6 +13,70 @@ function fixture(pages,options={}) {
 }
 const msg=(thread,id,ts,type=1)=>({threadId:thread,type,data:{msgId:String(id),ts}});
 
+test('gallery accepts older photos beside a system row and stops on a repeated final boundary',async()=>{
+  const f=fixture((type,cursor)=>cursor==='80' ? [msg('g',80,800)] :
+    [msg('g',90,900),msg('g',0,890),msg('g',80,800)]);
+  const request={thread_id:'g',thread_type:1,before:900,request_id:'media-paging',cursor:'server:90'};
+  await f.history.load(request);
+  assert.deepEqual(f.messages.map(x=>x.m.data.msgId),['80']);
+  assert.equal(f.results.at(-1).cursor,'server:80');
+  await f.history.load({...request,cursor:'server:80'});
+  assert.equal(f.results.at(-1).has_more,false);
+  assert.equal(f.results.at(-1).error,undefined);
+  assert.equal(f.messages.length,1);
+  f.history.close();
+});
+
+test('switching Zalo galleries shares the account page and reconnect invalidates it',async()=>{
+  const f=fixture(()=>[msg('a',30,300),msg('b',20,200)]);
+  const load=(id)=>f.history.load({thread_id:id,thread_type:1,before:4000,request_id:'media-'+id});
+  await load('a');
+  await load('b');
+  assert.deepEqual(f.requests,[[1,null]]);
+  assert.deepEqual(f.messages.map(x=>[x.m.threadId,x.page.request_id]),[['a','media-a'],['b','media-b']]);
+  f.listener.emit('disconnected');
+  await load('a');
+  assert.equal(f.requests.length,2);
+  f.history.close();
+});
+
+test('a new gallery waits for the outstanding response and ignores the released gallery',async()=>{
+  const f=fixture(()=>[msg('a',30,300),msg('b',20,200)]);
+  const load=id=>f.history.load({thread_id:id,thread_type:1,before:4000,request_id:'media-'+id});
+  const a=load('a');
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(f.requests.length,1);
+  await Promise.all([a,load('b')]);
+  assert.equal(f.requests.length,1);
+  assert.deepEqual(f.messages.map(x=>x.m.threadId),['b']);
+  assert.equal(f.results.at(-1).error,undefined);
+  f.history.close();
+});
+
+test('gallery scans the server independently of full local pages and ignores unrelated chats',async()=>{
+  const rows=Array.from({length:101},(_,i)=>msg('g',300-i,3000-i));
+  const archive={page:async c=>{
+    const remaining=rows.filter(m=>m.data.ts<c.before);
+    return {messages:remaining.slice(0,100),has_more:remaining.length>100};
+  }};
+  const f=fixture((type,cursor)=>cursor===null?[msg('other',360,3500)]:cursor==='360'?
+    [msg('g',330,3300)]:cursor==='330'?[msg('g',1,10)]:[],{archive:()=>archive});
+  let c={thread_id:'g',thread_type:1,before:4000,request_id:'media-test'};
+  for(let i=0;i<5;i++){
+    await f.history.load(c);
+    const result=f.results.at(-1);
+    assert.equal(result.error,undefined);
+    assert.equal(result.has_more,i!==4);
+    c={...c,...result};
+  }
+  assert.deepEqual(f.requests,[[1,null],[1,'360'],[1,'330'],[1,'1']]);
+  assert.equal(f.messages.length,103);
+  assert.ok(f.messages.every(x=>x.page?.request_id==='media-test' && x.m.threadId==='g'));
+  assert.deepEqual(f.messages.slice(-3).map(x=>x.m.data.msgId),['200','330','1']);
+  f.history.close();
+});
+
 test('cipher key automatically requests personal and group history; selecting group fetches its history',async()=>{
   const f=fixture((type)=>[msg(type===1?'g':'u',type===1?80:90,900,type)]);
   f.listener.emit('cipher_key','fixture');await f.history.ready();

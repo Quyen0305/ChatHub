@@ -16,6 +16,7 @@ use std::{
     net::TcpStream,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    rc::Rc,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -200,7 +201,7 @@ unsafe fn load_create_env_fn() -> Option<CreateEnvFn> {
             .as_ptr()
             .cast(),
     )?;
-    Some(mem::transmute(proc))
+    Some(mem::transmute::<unsafe extern "system" fn() -> isize, CreateEnvFn>(proc))
 }
 
 fn diag_log(data_dir: &Path, line: &str) {
@@ -241,10 +242,19 @@ pub enum MessengerWv2Event {
     LoginNotReady,
     LoginWindowClosed,
     LoginFailed(String),
+    Ring { generation: u64, id: String, caller: String, video: bool, ended: bool },
     CallState {
         call_id: String,
         thread_id: String,
         state: String,
+        detail: String,
+    },
+    ScreenShare {
+        call_id: String,
+        id: String,
+        answer: Option<String>,
+        sharing: Option<bool>,
+        via_camera: bool,
         detail: String,
     },
     CallEnded {
@@ -347,7 +357,7 @@ pub fn filter_facebook_session_cookies(raw: &[Wv2Cookie], now_unix_secs: f64) ->
 
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     let bytes = input.as_bytes();
-    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+    if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
         return None;
     }
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
@@ -376,7 +386,7 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
 
 pub fn decode_valid_jpeg_base64(b64: &str) -> Option<Vec<u8>> {
     let data = decode_base64(b64)?;
-    if data.len() < 4 || data.len() > 1_200_000 {
+    if data.len() < 4 || data.len() > 3 * 1024 * 1024 {
         return None;
     }
     if data[0] != 0xFF || data[1] != 0xD8 {
@@ -389,6 +399,7 @@ pub fn decode_valid_jpeg_base64(b64: &str) -> Option<Vec<u8>> {
 }
 
 struct FrameSlot {
+    last_frame: Option<Instant>,
     seq: u64,
     jpeg: Arc<Vec<u8>>,
 }
@@ -412,10 +423,12 @@ impl McallVideoHub {
                 generation: 0,
                 active: false,
                 remote: FrameSlot {
+                    last_frame: None,
                     seq: 0,
                     jpeg: Arc::new(Vec::new()),
                 },
                 local: FrameSlot {
+                    last_frame: None,
                     seq: 0,
                     jpeg: Arc::new(Vec::new()),
                 },
@@ -429,10 +442,12 @@ impl McallVideoHub {
         g.generation = g.generation.wrapping_add(1).max(1);
         g.active = true;
         g.remote = FrameSlot {
+            last_frame: None,
             seq: 0,
             jpeg: Arc::new(Vec::new()),
         };
         g.local = FrameSlot {
+            last_frame: None,
             seq: 0,
             jpeg: Arc::new(Vec::new()),
         };
@@ -457,12 +472,20 @@ impl McallVideoHub {
             return;
         }
         let slot = if is_local { &mut g.local } else { &mut g.remote };
+        slot.last_frame = Some(Instant::now());
         slot.seq = slot.seq.wrapping_add(1);
         slot.jpeg = Arc::new(jpeg);
         self.cv.notify_all();
     }
 
-    pub fn serve_mjpeg(&self, stream: &mut TcpStream, is_local: bool) {
+    pub fn live_streams(&self, now: Instant) -> (bool, bool) {
+        let g = self.inner.lock().unwrap();
+        let live = |s: &FrameSlot| g.active && s.last_frame.is_some_and(|t|
+            now.saturating_duration_since(t) <= Duration::from_secs(2));
+        (live(&g.local), live(&g.remote))
+    }
+
+    pub fn serve_mjpeg(&self, stream: &mut TcpStream, is_local: bool, generation: u64) {
         let _ = stream.set_nodelay(true);
         let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
         let head = b"HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: multipart/x-mixed-replace; boundary=chathubframe\r\nConnection: close\r\n\r\n";
@@ -472,10 +495,6 @@ impl McallVideoHub {
         let _ = stream.flush();
 
         let mut last_seq = 0u64;
-        let mut session_gen = {
-            let g = self.inner.lock().unwrap();
-            g.generation
-        };
         let mut out_buf: Vec<u8> = Vec::with_capacity(96 * 1024);
 
         loop {
@@ -484,7 +503,7 @@ impl McallVideoHub {
                 let wait_res = self
                     .cv
                     .wait_timeout_while(g, Duration::from_millis(250), |st| {
-                        if !st.active || (session_gen != 0 && st.generation != session_gen) {
+                        if !st.active || st.generation != generation {
                             return false;
                         }
                         let slot = if is_local { &st.local } else { &st.remote };
@@ -495,15 +514,13 @@ impl McallVideoHub {
                 if !g.active {
                     return;
                 }
-                if session_gen == 0 {
-                    session_gen = g.generation;
-                } else if g.generation != session_gen {
-                    return;
-                }
+                if g.generation != generation { return; }
                 let slot = if is_local { &g.local } else { &g.remote };
                 if slot.seq != last_seq && !slot.jpeg.is_empty() {
                     last_seq = slot.seq;
                     Some(Arc::clone(&slot.jpeg))
+                } else if slot.last_frame.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+                    return;
                 } else {
                     None
                 }
@@ -844,7 +861,7 @@ impl LoginState {
 }
 
 pub struct MessengerLoginHost {
-    state: Arc<Mutex<LoginState>>,
+    state: Rc<Mutex<LoginState>>,
     last_poll: Instant,
 }
 
@@ -858,23 +875,23 @@ unsafe extern "system" fn login_window_proc(
     if !ptr.is_null() {
         match msg {
             WM_SIZE => {
-                if let Ok(st) = (*ptr).lock() {
-                    if !st.closed.load(Ordering::Acquire) && !st.controller.is_null() {
-                        let mut r: RECT = mem::zeroed();
-                        GetClientRect(hwnd, &mut r);
-                        let vtbl = *(st.controller as *const *const usize);
-                        let put_bounds: unsafe extern "system" fn(*mut c_void, RECT) -> i32 =
-                            mem::transmute(*vtbl.add(6));
-                        let _ = put_bounds(st.controller, r);
-                    }
+                if let Ok(st) = (*ptr).lock()
+                    && !st.closed.load(Ordering::Acquire) && !st.controller.is_null()
+                {
+                    let mut r: RECT = mem::zeroed();
+                    GetClientRect(hwnd, &mut r);
+                    let vtbl = *(st.controller as *const *const usize);
+                    let put_bounds: unsafe extern "system" fn(*mut c_void, RECT) -> i32 =
+                        mem::transmute(*vtbl.add(6));
+                    let _ = put_bounds(st.controller, r);
                 }
                 return 0;
             }
             WM_CLOSE => {
-                if let Ok(st) = (*ptr).lock() {
-                    if !st.closed.load(Ordering::Acquire) {
-                        st.emit(MessengerWv2Event::LoginWindowClosed);
-                    }
+                if let Ok(st) = (*ptr).lock()
+                    && !st.closed.load(Ordering::Acquire)
+                {
+                    st.emit(MessengerWv2Event::LoginWindowClosed);
                 }
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
@@ -894,16 +911,15 @@ unsafe fn ensure_login_class() -> bool {
     wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.hInstance = GetModuleHandleW(null());
     wc.lpszClassName = class_w.as_ptr();
+    wc.hIcon = crate::ui::app_icon();
     wc.lpfnWndProc = Some(login_window_proc);
     wc.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
     wc.hbrBackground = (COLOR_WINDOW + 1) as HBRUSH;
-    if RegisterClassW(&wc) != 0 {
-        LOGIN_CLASS_REGISTERED.store(true, Ordering::Release);
-        true
-    } else {
-        LOGIN_CLASS_REGISTERED.store(true, Ordering::Release);
-        true
+    if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        return false;
     }
+    LOGIN_CLASS_REGISTERED.store(true, Ordering::Release);
+    true
 }
 
 impl MessengerLoginHost {
@@ -970,7 +986,7 @@ impl MessengerLoginHost {
             mem::size_of::<i32>() as u32,
         );
 
-        let state = Arc::new(Mutex::new(LoginState {
+        let state = Rc::new(Mutex::new(LoginState {
             closed: AtomicBool::new(false),
             in_flight_check: AtomicBool::new(false),
             hwnd,
@@ -983,24 +999,24 @@ impl MessengerLoginHost {
             events,
         }));
 
-        // Keep an Arc raw pointer in GWLP_USERDATA; freed cleanly on close().
-        let user_ptr = Arc::into_raw(Arc::clone(&state));
+        // Keep a strong reference in GWLP_USERDATA; freed cleanly on close().
+        let user_ptr = Rc::into_raw(Rc::clone(&state));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, user_ptr as isize);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         let _ = SetForegroundWindow(hwnd);
 
-        let env_state = Arc::clone(&state);
+        let env_state = Rc::clone(&state);
         let env_handler = make_com_handler(IID_WV2_ENV_COMPLETED, move |hr_u, env_u| {
             let hr = hr_u as i32;
             let env = env_u as *mut c_void;
             if hr != S_OK || env.is_null() {
-                if let Ok(st) = env_state.lock() {
-                    if !st.closed.load(Ordering::Acquire) {
-                        st.emit(MessengerWv2Event::LoginFailed(
-                            "WebView2 không khởi tạo được môi trường đăng nhập Messenger.".to_owned(),
-                        ));
-                    }
+                if let Ok(st) = env_state.lock()
+                    && !st.closed.load(Ordering::Acquire)
+                {
+                    st.emit(MessengerWv2Event::LoginFailed(
+                        "WebView2 không khởi tạo được môi trường đăng nhập Messenger.".to_owned(),
+                    ));
                 }
                 return;
             }
@@ -1013,17 +1029,17 @@ impl MessengerLoginHost {
                 st.env = env;
                 st.hwnd
             };
-            let ctrl_state = Arc::clone(&env_state);
+            let ctrl_state = Rc::clone(&env_state);
             let ctrl_handler = make_com_handler(IID_WV2_CTRL_COMPLETED, move |hr2_u, ctrl_u| {
                 let hr2 = hr2_u as i32;
                 let ctrl = ctrl_u as *mut c_void;
                 if hr2 != S_OK || ctrl.is_null() {
-                    if let Ok(st) = ctrl_state.lock() {
-                        if !st.closed.load(Ordering::Acquire) {
-                            st.emit(MessengerWv2Event::LoginFailed(
-                                "WebView2 không tạo được khung đăng nhập Messenger.".to_owned(),
-                            ));
-                        }
+                    if let Ok(st) = ctrl_state.lock()
+                        && !st.closed.load(Ordering::Acquire)
+                    {
+                        st.emit(MessengerWv2Event::LoginFailed(
+                            "WebView2 không tạo được khung đăng nhập Messenger.".to_owned(),
+                        ));
                     }
                     return;
                 }
@@ -1090,7 +1106,7 @@ impl MessengerLoginHost {
                 com_release(nw_handler);
 
                 // Check Facebook session cookies automatically after each navigation.
-                let nav_state = Arc::clone(&ctrl_state);
+                let nav_state = Rc::clone(&ctrl_state);
                 let nav_handler = make_com_handler(IID_NAV_COMPLETED, move |_sender_u, _args_u| {
                     check_login_cookies_internal(&nav_state, false);
                 });
@@ -1134,12 +1150,15 @@ impl MessengerLoginHost {
     }
 
     pub unsafe fn focus(&self) {
-        if let Ok(st) = self.state.lock() {
-            if !st.closed.load(Ordering::Acquire) && IsWindow(st.hwnd) != 0 {
-                ShowWindow(st.hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(st.hwnd);
-            }
+        let Ok(st) = self.state.lock() else { return };
+        let hwnd = st.hwnd;
+        if st.closed.load(Ordering::Acquire) || IsWindow(hwnd) == 0 {
+            return;
         }
+        // ShowWindow may synchronously dispatch WM_SIZE, which locks the same state.
+        drop(st);
+        ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
     }
 
     pub unsafe fn poll_if_due(&mut self) {
@@ -1177,7 +1196,7 @@ impl MessengerLoginHost {
             let old = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const Mutex<LoginState>;
             DestroyWindow(hwnd);
             if !old.is_null() {
-                drop(Arc::from_raw(old));
+                drop(Rc::from_raw(old));
             }
         }
         remove_dir_async(profile_dir);
@@ -1192,7 +1211,7 @@ impl Drop for MessengerLoginHost {
     }
 }
 
-unsafe fn check_login_cookies_internal(state: &Arc<Mutex<LoginState>>, force_report: bool) {
+unsafe fn check_login_cookies_internal(state: &Rc<Mutex<LoginState>>, force_report: bool) {
     let wv = {
         let Ok(st) = state.lock() else { return };
         if st.closed.load(Ordering::Acquire) || st.webview.is_null() {
@@ -1229,7 +1248,7 @@ unsafe fn check_login_cookies_internal(state: &Arc<Mutex<LoginState>>, force_rep
         return;
     }
 
-    let cb_state = Arc::clone(state);
+    let cb_state = Rc::clone(state);
     let handler = make_com_handler(IID_GET_COOKIES_COMPLETED, move |hr_u, list_u| {
         let hr = hr_u as i32;
         let list = list_u as *mut c_void;
@@ -1263,12 +1282,12 @@ unsafe fn check_login_cookies_internal(state: &Arc<Mutex<LoginState>>, force_rep
     let hr = get_cookies(cm, uri_w.as_ptr(), handler);
     com_release(handler);
     com_release(cm);
-    if hr != S_OK {
-        if let Ok(st) = state.lock() {
-            st.in_flight_check.store(false, Ordering::Release);
-            if force_report {
-                st.emit(MessengerWv2Event::LoginNotReady);
-            }
+    if hr != S_OK
+        && let Ok(st) = state.lock()
+    {
+        st.in_flight_check.store(false, Ordering::Release);
+        if force_report {
+            st.emit(MessengerWv2Event::LoginNotReady);
         }
     }
 }
@@ -1290,6 +1309,7 @@ struct CallHostState {
     thread_id: String,
     mode: String,
     incoming: bool,
+    listening: bool,
     muted: bool,
     camera_enabled: bool,
     target_url: String,
@@ -1302,6 +1322,9 @@ struct CallHostState {
     events: Sender<MessengerWv2Event>,
     env: *mut c_void,
     slots: Vec<CallWebViewSlot>,
+    connected_webview: *mut c_void,
+    leaving: bool,
+    pending_leave: usize,
     remote_frames: AtomicU64,
     local_frames: AtomicU64,
 }
@@ -1320,6 +1343,7 @@ impl CallHostState {
         let cfg = json!({
             "mode": self.mode,
             "incoming": self.incoming,
+            "listening": self.listening,
             "muted": self.muted,
             "cameraEnabled": self.camera_enabled,
         });
@@ -1331,7 +1355,7 @@ pub struct MessengerCallHost {
     pub call_id: String,
     pub thread_id: String,
     pub video_gen: u64,
-    state: Arc<Mutex<CallHostState>>,
+    state: Rc<Mutex<CallHostState>>,
 }
 
 unsafe extern "system" fn call_host_wnd_proc(
@@ -1391,11 +1415,11 @@ unsafe fn create_hidden_call_hwnd() -> HWND {
     hwnd
 }
 
-unsafe fn wire_call_webview(state: &Arc<Mutex<CallHostState>>, wv: *mut c_void, init_script: &str) {
+unsafe fn wire_call_webview(state: &Rc<Mutex<CallHostState>>, wv: *mut c_void, init_script: &str) {
     let wv_vtbl = *(wv as *const *const usize);
 
     // 1. Auto-grant Microphone / Camera / Autoplay ONLY for facebook.com & messenger.com.
-    let perm_state = Arc::clone(state);
+    let perm_state = Rc::clone(state);
     let perm_handler = make_com_handler(IID_PERMISSION_REQUESTED, move |_sender_u, args_u| {
         let args = args_u as *mut c_void;
         if args.is_null() {
@@ -1415,6 +1439,7 @@ unsafe fn wire_call_webview(state: &Arc<Mutex<CallHostState>>, wv: *mut c_void, 
         let _ = get_kind(args, &mut kind);
         let uri = take_co_wide(uri_p);
         let allow = is_meta_https_host(&uri)
+            && perm_state.lock().is_ok_and(|st| !st.listening && !st.leaving && !st.closed.load(Ordering::Acquire))
             && matches!(
                 kind,
                 PERMISSION_KIND_MICROPHONE | PERMISSION_KIND_CAMERA | PERMISSION_KIND_AUTOPLAY
@@ -1431,9 +1456,10 @@ unsafe fn wire_call_webview(state: &Arc<Mutex<CallHostState>>, wv: *mut c_void, 
     com_release(perm_handler);
 
     // 2. Receive call events & video frames via window.chrome.webview.postMessage(...).
-    let msg_state = Arc::clone(state);
-    let msg_handler = make_com_handler(IID_WEB_MESSAGE_RECEIVED, move |sender_u, args_u| {
-        let sender = sender_u as *mut c_void;
+    let msg_state = Rc::clone(state);
+    let msg_handler = make_com_handler(IID_WEB_MESSAGE_RECEIVED, move |_sender_u, args_u| {
+        // The slot holds this reference for the entire controller lifetime.
+        let sender = wv;
         let args = args_u as *mut c_void;
         if args.is_null() {
             return;
@@ -1465,7 +1491,7 @@ unsafe fn wire_call_webview(state: &Arc<Mutex<CallHostState>>, wv: *mut c_void, 
 
     // 3. Intercept Facebook call popups (window.open('/groupcall/...')) into a SECOND hidden
     //    DWM-cloaked WebView2 controller on the same environment — ZERO visible popup window!
-    let nw_state = Arc::clone(state);
+    let nw_state = Rc::clone(state);
     let nw_handler = make_com_handler(IID_NEW_WINDOW_REQUESTED, move |_sender_u, args_u| {
         let args = args_u as *mut c_void;
         if args.is_null() {
@@ -1492,7 +1518,7 @@ unsafe fn wire_call_webview(state: &Arc<Mutex<CallHostState>>, wv: *mut c_void, 
 
         let (env_ptr, data_dir_log) = {
             let Ok(st) = nw_state.lock() else { return };
-            if st.closed.load(Ordering::Acquire) || st.env.is_null() || st.slots.len() >= 4 {
+            if st.listening || st.leaving || st.closed.load(Ordering::Acquire) || st.env.is_null() || st.slots.len() >= 4 {
                 let _ = put_handled(args, 1);
                 return;
             }
@@ -1522,7 +1548,7 @@ unsafe fn wire_call_webview(state: &Arc<Mutex<CallHostState>>, wv: *mut c_void, 
             return;
         }
 
-        let pop_state = Arc::clone(&nw_state);
+        let pop_state = Rc::clone(&nw_state);
         let args_usize = args as usize;
         let def_usize = deferral as usize;
         let popup_hwnd_usize = popup_hwnd as usize;
@@ -1558,7 +1584,7 @@ unsafe fn wire_call_webview(state: &Arc<Mutex<CallHostState>>, wv: *mut c_void, 
                             let _ = put_h(args_p, 1);
                             return;
                         };
-                        if st.closed.load(Ordering::Acquire) {
+                        if st.leaving || st.closed.load(Ordering::Acquire) {
                             None
                         } else {
                             com_add_ref(ctrl);
@@ -1619,7 +1645,7 @@ unsafe fn wire_call_webview(state: &Arc<Mutex<CallHostState>>, wv: *mut c_void, 
 }
 
 unsafe fn handle_call_web_message(
-    state: &Arc<Mutex<CallHostState>>,
+    state: &Rc<Mutex<CallHostState>>,
     sender_wv: *mut c_void,
     raw: &str,
 ) {
@@ -1627,6 +1653,36 @@ unsafe fn handle_call_web_message(
         return;
     };
     let channel = val["__chathub"].as_str().unwrap_or("");
+    if state.lock().is_ok_and(|st| st.leaving) {
+        if channel == "event" && val["kind"] == "diag"
+            && let Some(msg @ ("hangup_clicked" | "hangup_button_missing" | "hangup_complete")) = val["msg"].as_str()
+            && let Ok(mut st) = state.lock()
+        {
+            diag_log(&st.data_dir, msg);
+            if msg == "hangup_complete" { st.pending_leave = st.pending_leave.saturating_sub(1); }
+        }
+        return;
+    }
+    if let Ok(st) = state.lock() && st.listening {
+        if channel != "event" || st.closed.load(Ordering::Acquire)
+            || st.slots.first().is_none_or(|s| s.webview != sender_wv) { return; }
+        match val["kind"].as_str() {
+            Some(kind @ ("ring" | "ring_end")) if is_meta_https_host(&wv_get_source(sender_wv)) => {
+                let Some(id) = val["id"].as_str().filter(|id| id.starts_with("web-") && id.len() == 40
+                    && id.bytes().skip(4).all(|b| b.is_ascii_hexdigit() || b == b'-')) else { return };
+                diag_log(&st.data_dir, kind);
+                st.emit(MessengerWv2Event::Ring {
+                    generation: st.video_gen, id: id.into(), ended: kind == "ring_end",
+                    caller: val["caller"].as_str().unwrap_or("Messenger").chars().take(120).collect(),
+                    video: val["video"] == true,
+                });
+            }
+            Some("waiting") if is_meta_https_host(&wv_get_source(sender_wv)) => diag_log(&st.data_dir, "listener_ready"),
+            Some("diag") if val["msg"] == "login_redirect" => diag_log(&st.data_dir, "listener_login_redirect"),
+            _ => {}
+        }
+        return;
+    }
     if channel == "frame" {
         let kind = val["kind"].as_str().unwrap_or("");
         let b64 = val["b64"].as_str().unwrap_or("");
@@ -1666,6 +1722,22 @@ unsafe fn handle_call_web_message(
         }
         return;
     }
+    if kind == "share" {
+        if let Ok(st) = state.lock()
+            && !st.closed.load(Ordering::Acquire) && st.connected_webview == sender_wv
+            && let Some(id) = val["id"].as_str()
+        {
+            st.emit(MessengerWv2Event::ScreenShare {
+                call_id: st.call_id.clone(),
+                id: id.to_owned(),
+                answer: val["answer"].as_str().filter(|s| s.len() <= 65536).map(str::to_owned),
+                sharing: val["sharing"].as_bool(),
+                via_camera: val["via_camera"] == true,
+                detail: val["detail"].as_str().unwrap_or("").chars().take(180).collect(),
+            });
+        }
+        return;
+    }
     if kind == "ready" {
         let sync_js = {
             let Ok(st) = state.lock() else { return };
@@ -1688,9 +1760,17 @@ unsafe fn handle_call_web_message(
     if ev_state.is_empty() {
         return;
     }
-    if let Ok(st) = state.lock() {
+    if let Ok(mut st) = state.lock() {
         if st.closed.load(Ordering::Acquire) {
             return;
+        }
+        if !st.connected_webview.is_null()
+            && (sender_wv != st.connected_webview || matches!(ev_state, "connecting" | "ringing" | "failed"))
+        {
+            return;
+        }
+        if ev_state == "open" {
+            st.connected_webview = sender_wv;
         }
         diag_log(&st.data_dir, &format!("bridge_state state={ev_state}"));
         if ev_state == "ended" {
@@ -1715,6 +1795,7 @@ pub struct MessengerCallStartParams {
     pub account_id: String,
     pub mode: String,
     pub incoming: bool,
+    pub listening: bool,
     pub target_url: String,
     pub cookies: Vec<Wv2Cookie>,
 }
@@ -1757,23 +1838,19 @@ impl MessengerCallHost {
 
         let video_gen = video_hub.begin_session();
         let camera_enabled = params.mode == "video";
-        diag_log(
-            data_dir,
-            &format!(
-                "call_start call_id={} mode={} incoming={} cookies={}",
-                params.call_id,
-                params.mode,
-                params.incoming,
-                params.cookies.len()
-            ),
-        );
+        if params.listening {
+            diag_log(data_dir, "listener_start");
+        } else {
+            diag_log(data_dir, &format!("call_start mode={} incoming={}", params.mode, params.incoming));
+        }
 
-        let state = Arc::new(Mutex::new(CallHostState {
+        let state = Rc::new(Mutex::new(CallHostState {
             closed: AtomicBool::new(false),
             call_id: params.call_id.clone(),
             thread_id: params.thread_id.clone(),
             mode: params.mode,
             incoming: params.incoming,
+            listening: params.listening,
             muted: false,
             camera_enabled,
             target_url: params.target_url,
@@ -1786,27 +1863,30 @@ impl MessengerCallHost {
             events,
             env: null_mut(),
             slots: Vec::new(),
+            connected_webview: null_mut(),
+            leaving: false,
+            pending_leave: 0,
             remote_frames: AtomicU64::new(0),
             local_frames: AtomicU64::new(0),
         }));
 
-        let env_state = Arc::clone(&state);
+        let env_state = Rc::clone(&state);
         let hwnd_usize = main_call_hwnd as usize;
         let env_handler = make_com_handler(IID_WV2_ENV_COMPLETED, move |hr_u, env_u| {
             let hr = hr_u as i32;
             let env = env_u as *mut c_void;
             let hwnd_c = hwnd_usize as HWND;
             if hr != S_OK || env.is_null() {
-                if let Ok(st) = env_state.lock() {
-                    if !st.closed.load(Ordering::Acquire) {
-                        diag_log(&st.data_dir, &format!("env_create_failed hr={hr:#x}"));
-                        st.emit(MessengerWv2Event::CallState {
-                            call_id: st.call_id.clone(),
-                            thread_id: st.thread_id.clone(),
-                            state: "failed".to_owned(),
-                            detail: "Không khởi tạo được WebView2 cho cuộc gọi Messenger.".to_owned(),
-                        });
-                    }
+                if let Ok(st) = env_state.lock()
+                    && !st.closed.load(Ordering::Acquire)
+                {
+                    diag_log(&st.data_dir, &format!("env_create_failed hr={hr:#x}"));
+                    st.emit(MessengerWv2Event::CallState {
+                        call_id: st.call_id.clone(),
+                        thread_id: st.thread_id.clone(),
+                        state: "failed".to_owned(),
+                        detail: "Không khởi tạo được WebView2 cho cuộc gọi Messenger.".to_owned(),
+                    });
                 }
                 if !hwnd_c.is_null() && IsWindow(hwnd_c) != 0 {
                     DestroyWindow(hwnd_c);
@@ -1825,21 +1905,21 @@ impl MessengerCallHost {
                 st.env = env;
             }
 
-            let ctrl_state = Arc::clone(&env_state);
+            let ctrl_state = Rc::clone(&env_state);
             let ctrl_handler = make_com_handler(IID_WV2_CTRL_COMPLETED, move |hr2_u, ctrl_u| {
                 let hr2 = hr2_u as i32;
                 let ctrl = ctrl_u as *mut c_void;
                 if hr2 != S_OK || ctrl.is_null() {
-                    if let Ok(st) = ctrl_state.lock() {
-                        if !st.closed.load(Ordering::Acquire) {
-                            diag_log(&st.data_dir, &format!("ctrl_create_failed hr={hr2:#x}"));
-                            st.emit(MessengerWv2Event::CallState {
-                                call_id: st.call_id.clone(),
-                                thread_id: st.thread_id.clone(),
-                                state: "failed".to_owned(),
-                                detail: "Không mở được phiên gọi Messenger ẩn trong ChatHub.".to_owned(),
-                            });
-                        }
+                    if let Ok(st) = ctrl_state.lock()
+                        && !st.closed.load(Ordering::Acquire)
+                    {
+                        diag_log(&st.data_dir, &format!("ctrl_create_failed hr={hr2:#x}"));
+                        st.emit(MessengerWv2Event::CallState {
+                            call_id: st.call_id.clone(),
+                            thread_id: st.thread_id.clone(),
+                            state: "failed".to_owned(),
+                            detail: "Không mở được phiên gọi Messenger ẩn trong ChatHub.".to_owned(),
+                        });
                     }
                     if !hwnd_c.is_null() && IsWindow(hwnd_c) != 0 {
                         DestroyWindow(hwnd_c);
@@ -1871,7 +1951,7 @@ impl MessengerCallHost {
                     let Ok(mut st) = ctrl_state.lock() else {
                         return;
                     };
-                    if st.closed.load(Ordering::Acquire) {
+                    if st.leaving || st.closed.load(Ordering::Acquire) {
                         None
                     } else {
                         com_add_ref(ctrl);
@@ -1933,6 +2013,30 @@ impl MessengerCallHost {
         })
     }
 
+    pub unsafe fn respond(&mut self, id: &str, video: bool, accept: bool) -> Result<(), String> {
+        let expired = || "Cuộc gọi đến đã kết thúc.".to_owned();
+        let view = {
+            let mut st = self.state.lock().map_err(|_| expired())?;
+            let view = st.slots.first().ok_or_else(expired)?.webview;
+            if !st.listening || st.closed.load(Ordering::Acquire) || !is_meta_https_host(&wv_get_source(view)) {
+                return Err(expired());
+            }
+            if accept {
+                st.listening = false;
+                st.incoming = true;
+                st.camera_enabled = video;
+                st.mode = if video { "video" } else { "audio" }.into();
+                self.call_id = id.into();
+                self.thread_id = id.into();
+                st.call_id = self.call_id.clone();
+                st.thread_id = self.thread_id.clone();
+            }
+            view
+        };
+        wv_execute_script(view, &format!("window.__chathubBridge?.respond({},{accept})", json!(id)));
+        Ok(())
+    }
+
     pub unsafe fn set_mute(&self, muted: bool) {
         let wvs: Vec<*mut c_void> = {
             let Ok(mut st) = self.state.lock() else { return };
@@ -1963,6 +2067,42 @@ impl MessengerCallHost {
         }
     }
 
+    pub unsafe fn screen_share(&self, id: &str, offer: Option<&str>, via_camera: bool) -> Result<(), String> {
+        let wv = self.state.lock().ok()
+            .filter(|s| !s.leaving && !s.closed.load(Ordering::Acquire))
+            .map(|s| s.connected_webview)
+            .unwrap_or(null_mut());
+        if wv.is_null() || !is_meta_https_host(&wv_get_source(wv)) {
+            return Err("Chờ cuộc gọi Messenger kết nối trước khi chia sẻ.".into());
+        }
+        let js = match offer {
+            Some(sdp) => format!("window.__chathubBridge?.startShare({},{},{via_camera})", json!(id), json!(sdp)),
+            None => format!("window.__chathubBridge?.stopShare({})", json!(id)),
+        };
+        wv_execute_script(wv, &js);
+        Ok(())
+    }
+
+    // ExecuteScript only queues work. Keep the controllers alive and pump UI
+    // messages until the bridge has let Messenger signal the remote endpoint.
+    pub unsafe fn begin_hangup(&self) {
+        let views: Vec<_> = {
+            let Ok(mut st) = self.state.lock() else { return };
+            if st.leaving || st.closed.load(Ordering::Acquire) { return; }
+            st.leaving = true;
+            st.pending_leave = st.slots.len();
+            st.video_hub.end_session(st.video_gen);
+            st.slots.iter().rev().map(|s| s.webview).collect()
+        };
+        for view in views {
+            wv_execute_script(view, "window.__chathubBridge?.hangup()");
+        }
+    }
+
+    pub fn hangup_complete(&self) -> bool {
+        self.state.lock().is_ok_and(|s| s.leaving && s.pending_leave == 0)
+    }
+
     pub unsafe fn close(&mut self) {
         let (slots, env_ptr, video_hub, video_gen, data_dir) = {
             let Ok(mut st) = self.state.lock() else {
@@ -1985,12 +2125,6 @@ impl MessengerCallHost {
         diag_log(&data_dir, &format!("call_close slots={}", slots.len()));
         video_hub.end_session(video_gen);
         for mut slot in slots {
-            if !slot.webview.is_null() {
-                wv_execute_script(
-                    slot.webview,
-                    "window.__chathubBridge && window.__chathubBridge.hangup()",
-                );
-            }
             close_controller_and_wv(&mut slot.controller, &mut slot.webview);
             if !slot.hwnd.is_null() && IsWindow(slot.hwnd) != 0 {
                 DestroyWindow(slot.hwnd);
@@ -2013,6 +2147,25 @@ impl Drop for MessengerCallHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn call_streams_wait_for_frames_and_expire_across_camera_off_or_redial() {
+        let hub = McallVideoHub::new();
+        let first = hub.begin_session();
+        assert_eq!(hub.live_streams(Instant::now()), (false, false));
+        hub.push_frame(first, true, vec![1]);
+        assert_eq!(hub.live_streams(Instant::now()), (true, false));
+        hub.push_frame(first, false, vec![2]);
+        assert_eq!(hub.live_streams(Instant::now()), (true, true));
+        assert_eq!(hub.live_streams(Instant::now() + Duration::from_secs(3)), (false, false));
+        let second = hub.begin_session();
+        hub.push_frame(first, true, vec![1]);
+        hub.end_session(first);
+        hub.push_frame(second, false, vec![2]);
+        assert_eq!(hub.live_streams(Instant::now()), (false, true));
+        hub.end_session(second);
+        assert_eq!(hub.live_streams(Instant::now()), (false, false));
+    }
 
     #[test]
     fn meta_https_host_validation() {

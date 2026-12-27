@@ -7,7 +7,7 @@ toolchain go1.27.3
 require (
 	github.com/mattn/go-sqlite3 v1.14.52
 	github.com/rs/zerolog v1.35.1
-	go.mau.fi/mautrix-meta v0.0.0
+	go.mau.fi/mautrix-meta v0.2610.1-0.20261107144730-d9c56fd312df
 	go.mau.fi/whatsmeow v0.0.0-20261027104441-1eec1136a50b
 )
 
@@ -59,7 +59,5 @@ require (
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	maunium.net/go/mautrix v0.32.1-0.20261105233647-a3fe62a69fe2 // indirect
 )
-
-replace go.mau.fi/mautrix-meta => ../../research/mautrix-meta
 
 replace github.com/imroc/req/v3 => github.com/beeper/req/v3 v3.0.0-20260925135712-b49593750e56

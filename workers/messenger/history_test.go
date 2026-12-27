@@ -135,14 +135,18 @@ func TestInitialHistoryWaitsForBusyHistoryOperation(t *testing.T) {
 func TestArchivePaginationStopsBadCursorAndBoundsNeverEndingArchive(t *testing.T) {
 	for _, stuck := range []bool{true, false} {
 		calls, consumed := 0, 0
-		err := readArchivePages(context.Background(), func(_ context.Context, before int64) (*securehistory.MessageRange, error) {
-			calls++
-			next := before - 1
-			if stuck {
-				next = before
-			}
-			return &securehistory.MessageRange{Range: &securehistory.MessageRangeInfo{HasMoreBefore: proto.Bool(true), Before: next}}, nil
-		}, func(_ *securehistory.MessageRange) error { consumed++; return nil })
+		var progress archiveProgress
+		var err error
+		for more := true; more && calls < 5; {
+			more, err = progress.advance(context.Background(), func(_ context.Context, before int64) (*securehistory.MessageRange, error) {
+				calls++
+				next := before - 1
+				if stuck {
+					next = before
+				}
+				return &securehistory.MessageRange{Range: &securehistory.MessageRangeInfo{HasMoreBefore: proto.Bool(true), Before: next}}, nil
+			}, func(_ *securehistory.MessageRange) error { consumed++; return nil })
+		}
 		if stuck {
 			if err == nil || calls != 1 {
 				t.Fatalf("bad cursor loop: %d %v", calls, err)
@@ -150,6 +154,27 @@ func TestArchivePaginationStopsBadCursorAndBoundsNeverEndingArchive(t *testing.T
 		} else if err != nil || calls != 3 || consumed != 3 {
 			t.Fatalf("unbounded archive: %d %d %v", calls, consumed, err)
 		}
+	}
+}
+
+func TestArchiveResumeAfterInteractiveYield(t *testing.T) {
+	var p archiveProgress
+	fetch := func(_ context.Context, before int64) (*securehistory.MessageRange, error) {
+		if p.pages > 0 && before != 1000 {
+			t.Fatalf("unexpected restart at %d", before)
+		}
+		return &securehistory.MessageRange{Range: &securehistory.MessageRangeInfo{Before: 1000 - int64(p.pages), HasMoreBefore: proto.Bool(true)}}, nil
+	}
+	consume := func(*securehistory.MessageRange) error { return nil }
+	if more, err := p.advance(context.Background(), fetch, consume); err != nil || !more {
+		t.Fatal(err, more)
+	}
+	_, err := p.advance(context.Background(), fetch, func(*securehistory.MessageRange) error { return errInteractiveYield })
+	if err != errInteractiveYield || p.pages != 1 || p.before != 1000 {
+		t.Fatal(err, p)
+	}
+	if _, err = p.advance(context.Background(), fetch, consume); err != nil || p.before != 999 {
+		t.Fatal(err, p)
 	}
 }
 

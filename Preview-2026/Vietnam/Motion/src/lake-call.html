@@ -1,0 +1,26 @@
+<dialog id="bayCall" aria-labelledby="trialTitle" aria-describedby="trialPrivacy">
+  <div class="stage-scenery" aria-hidden="true"><div class="sparkles"></div></div>
+  <div class="stage-top">
+    <div class="stage-brand"><span class="stage-platform" aria-hidden="true"></span><span class="stage-info"></span></div>
+    <div class="stage-options"><button data-bay="compact" aria-label="Thu nhỏ" title="Thu nhỏ"></button><button data-bay="expand" aria-pressed="false" aria-label="Mở rộng" title="Mở rộng hoặc thu gọn"></button></div>
+  </div>
+  <div class="stage-center">
+    <div class="stage-avatar"><div class="stage-photo"></div><div class="signal-muted" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 2l20 20M9 5a3 3 0 0 1 6 0v4M9 9v3a3 3 0 0 0 5 2M5 10v2a7 7 0 0 0 12 5m2-4v-3m-7 9v3"/></svg></div></div>
+    <div class="stage-name"><h2 class="caller-name" id="trialTitle"></h2>
+    <div class="stage-stats"><span class="stage-live" hidden></span><span class="stage-status" role="status"></span><span class="bay-time"></span></div></div>
+    <div class="voice-meter" aria-hidden="true"></div>
+  </div>
+  <div class="stage-pip" role="group" tabindex="0" aria-label="Video của bạn. Kéo hoặc dùng phím mũi tên để di chuyển" title="Kéo để di chuyển" hidden><div class="pip-label"></div></div>
+  <div class="stage-footer">
+    <div class="stage-actions">
+      <button data-bay="mic"></button><button data-bay="sound"></button><button data-bay="camera"></button>
+      <button data-bay="dismiss"></button><button data-bay="again"></button>
+      <button data-bay="end"></button><button data-bay="accept"></button>
+    </div>
+    <span class="privacy-hint" id="trialPrivacy"><span class="stage-mode"></span> · Không dùng mic hoặc camera thật</span>
+  </div>
+</dialog>
+<div id="bayMini" hidden>
+  <button data-mini="return" title="Nhấn để mở lại, kéo hoặc dùng phím mũi tên để di chuyển"><span class="mini-photo"></span><span><b></b><time></time></span></button>
+  <button data-mini="end" aria-label="Kết thúc cuộc gọi mẫu"><svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none"><path d="M2 14Q1 11 4 10Q12 6 20 10Q23 11 22 14L21 16 16 14 16 12Q12 11 8 12L8 14 3 16Z"/></svg></button>
+</div>

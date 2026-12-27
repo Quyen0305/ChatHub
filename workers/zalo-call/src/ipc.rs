@@ -223,6 +223,7 @@ pub enum EngineEvent {
         call_id: String,
         remote_video_url: String,
         local_video_url: String,
+        screen_video_url: String,
         camera_enabled: bool,
         screen_sharing: bool,
     },
@@ -437,6 +438,7 @@ mod video_contract_tests {
             call_id: "c".into(),
             remote_video_url: "http://127.0.0.1:1/remote?token=t".into(),
             local_video_url: "http://127.0.0.1:1/local?token=t".into(),
+            screen_video_url: "http://127.0.0.1:1/screen?token=t".into(),
             camera_enabled: false,
             screen_sharing: true,
         };

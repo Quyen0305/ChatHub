@@ -199,9 +199,54 @@ func TestArmadilloAndPlainCallXMAParsing(t *testing.T) {
 	if pcOngoing["mode"] != "video" || pcOngoing["state"] != "ongoing" {
 		t.Fatalf("bad plain ongoing call: %v", pOngoing)
 	}
+	plainRing := metadataEvent(t, eventsOut, "call_incoming", "call_id", "plain-ongoing")
+	if plainRing["mode"] != "video" || plainRing["call_url"] != "https://www.messenger.com/groupcall/G100/" {
+		t.Fatalf("missing plain call invitation: %v", plainRing)
+	}
 	pArticle := metadataEvent(t, eventsOut, "message", "id", "plain-article")
 	if _, hasCall := pArticle["call"]; hasCall {
 		t.Fatalf("external article misclassified as call: %v", pArticle)
+	}
+}
+
+func TestMobileCallOnPlainRoomKeepsEncryptedThread(t *testing.T) {
+	w := newWorker()
+	defer w.close()
+	w.userID = 1
+	w.kinds["42"] = table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+	w.metadata["42"] = threadMetadata{sourceID: "777", route: true}
+	invite := &table.LSTable{LSUpdateOrInsertThread: []*table.LSUpdateOrInsertThread{
+		{ThreadKey: 42, ThreadType: table.ONE_TO_ONE, OngoingCallState: 1, OngoingCallTimestampMS: 30000},
+	}}
+	end := &table.LSTable{LSDeleteRtcRoomOnThread: []*table.LSDeleteRtcRoomOnThread{{ThreadKey: 42}}}
+	out := captureMetadataEvents(t, func() {
+		w.handleTableHistory(invite, true)
+		w.handleTable(invite)
+		w.handleTableHistory(end, true)
+		w.handleTable(invite)
+		w.handleTable(end)
+	})
+	if len(out) != 2 || out[0]["event"] != "call_incoming" || out[0]["call_url"] != "https://www.facebook.com/messages/e2ee/t/777/" ||
+		out[1]["event"] != "call_ended" || out[1]["call_id"] != out[0]["call_id"] || w.kinds["42"] != table.ENCRYPTED_OVER_WA_ONE_TO_ONE {
+		t.Fatalf("unexpected room lifecycle: %v", out)
+	}
+}
+
+func TestEncryptedThreadReceivesOnlyCompletedLSCallCard(t *testing.T) {
+	w := newWorker()
+	defer w.close()
+	w.userID = 1
+	w.kinds["777"] = table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+	w.kinds["42"] = table.ENCRYPTED_OVER_WA_ONE_TO_ONE
+	w.metadata["777"] = threadMetadata{peerID: "42"}
+	w.metadata["42"] = threadMetadata{sourceID: "777", route: true}
+	out := captureMetadataEvents(t, func() {
+		w.emitPlain(777, "placeholder", 42, "placeholder", 0, 1000, false, nil, "")
+		w.emitPlainFull(777, "rtc", 42, "placeholder", 0, 2000, false, false, true, nil,
+			"Cuộc gọi thoại nhỡ", &callInfo{Mode: "audio", State: "missed"})
+	})
+	if len(out) != 1 || out[0]["thread_id"] != "42" || out[0]["text"] != "Cuộc gọi thoại nhỡ" || out[0]["call"] == nil {
+		t.Fatalf("unexpected LS events: %v", out)
 	}
 }
 
@@ -265,7 +310,7 @@ func TestCallOfferNoticeTerminateRejectAndLSOngoingCall(t *testing.T) {
 		t.Fatalf("bad CallOffer event: %v", inc1)
 	}
 	end1 := metadataEvent(t, eventsOut, "call_ended", "call_id", "call-1")
-	if end1["thread_id"] != "42" {
+	if end1["thread_id"] != "42" || end1["reason"] != "missed" {
 		t.Fatalf("bad CallTerminate event: %v", end1)
 	}
 	inc2 := metadataEvent(t, eventsOut, "call_incoming", "call_id", "call-grp-2")
@@ -273,7 +318,7 @@ func TestCallOfferNoticeTerminateRejectAndLSOngoingCall(t *testing.T) {
 		t.Fatalf("bad CallOfferNotice event: %v", inc2)
 	}
 	end2 := metadataEvent(t, eventsOut, "call_ended", "call_id", "call-grp-2")
-	if end2["thread_id"] != "999" {
+	if end2["thread_id"] != "999" || end2["reason"] != "rejected" {
 		t.Fatalf("rejectCall did not emit call_ended: %v", end2)
 	}
 	incLS := metadataEvent(t, eventsOut, "call_incoming", "thread_id", "300")
@@ -419,5 +464,133 @@ func TestOpenCallProfileAccountSwitchAndCDPCookieSeeding(t *testing.T) {
 	defer mu.Unlock()
 	if len(seededCookies) != 3 || navigatedURL != "https://www.facebook.com/messages/e2ee/t/888/" || broughtToFront {
 		t.Fatalf("unexpected CDP call sequence: cookies=%v nav=%q front=%v", seededCookies, navigatedURL, broughtToFront)
+	}
+}
+
+func TestRichFacebookPostXMAAttachmentMetadata(t *testing.T) {
+	w := newWorker()
+	defer w.close()
+	w.userID = 1
+	eventsOut := captureMetadataEvents(t, func() {
+		w.handleTable(&table.LSTable{
+			LSDeleteThenInsertThread: []*table.LSDeleteThenInsertThread{
+				{ThreadKey: 200, ThreadType: table.ONE_TO_ONE, ThreadName: "Minh"},
+			},
+			LSInsertAttachment: []*table.LSInsertAttachment{
+				{
+					ThreadKey:      200,
+					MessageId:      "fb-share-att",
+					HasXma:         true,
+					ImageUrl:       "https://scontent.xx.fbcdn.net/v/post-thumb.jpg",
+					HeaderTitle:    "Bùi Văn Nguyện",
+					HeaderImageUrl: "https://scontent.xx.fbcdn.net/v/avatar.jpg",
+					TitleText:      "Share về để nhớ: Dành 20% quota",
+					SubtitleText:   "Facebook",
+					TargetId:       1234567890,
+				},
+			},
+			LSInsertXmaAttachment: []*table.LSInsertXmaAttachment{
+				{
+					ThreadKey:      200,
+					MessageId:      "fb-share-xma",
+					PreviewUrl:     "https://scontent.xx.fbcdn.net/v/xma-thumb.jpg",
+					HeaderTitle:    "Bùi Văn Nguyện",
+					HeaderImageUrl: "https://scontent.xx.fbcdn.net/v/avatar.jpg",
+					TitleText:      "Bài viết chia sẻ trên Facebook",
+					SourceText:     "Facebook",
+					TargetId:       9876543210,
+				},
+			},
+			LSInsertMessage: []*table.LSInsertMessage{
+				{ThreadKey: 200, SenderId: 42, MessageId: "fb-share-att", TimestampMs: 1000},
+				{ThreadKey: 200, SenderId: 42, MessageId: "fb-share-xma", TimestampMs: 2000},
+			},
+		})
+	})
+
+	for _, tc := range []struct {
+		id    string
+		url   string
+		title string
+	}{
+		{"fb-share-att", "https://www.facebook.com/1234567890", "Share về để nhớ: Dành 20% quota"},
+		{"fb-share-xma", "https://www.facebook.com/9876543210", "Bài viết chia sẻ trên Facebook"},
+	} {
+		ev := metadataEvent(t, eventsOut, "message", "id", tc.id)
+		atts, _ := ev["attachments"].([]any)
+		if len(atts) != 1 {
+			t.Fatalf("%s expected 1 attachment, got %v", tc.id, atts)
+		}
+		att, _ := atts[0].(map[string]any)
+		if att["kind"] != "link" || att["url"] != tc.url || att["name"] != tc.title || att["header"] != "Bùi Văn Nguyện" || att["subtitle"] != "Facebook" {
+			t.Fatalf("%s unexpected rich link attachment: %v", tc.id, att)
+		}
+	}
+
+	// Verify CTA table lookup, fb:// deep-link normalization, and never falling back to fbcdn thumbnail URLs.
+	ctaEvents := captureMetadataEvents(t, func() {
+		w.handleTable(&table.LSTable{
+			LSInsertAttachmentCta: []*table.LSInsertAttachmentCta{
+				{
+					CtaId:          5001,
+					MessageId:      "fb-cta-post",
+					AttachmentFbid: "fbid-5001",
+					ActionUrl:      "https://www.facebook.com/share/p/1AbCdEfGh/",
+				},
+				{
+					CtaId:     5002,
+					MessageId: "fb-deeplink-post",
+					NativeUrl: "fb://facewebmodal/f?href=%2Fbui.van.nguyen%2Fposts%2F888",
+				},
+			},
+			LSInsertXmaAttachment: []*table.LSInsertXmaAttachment{
+				{
+					ThreadKey:    200,
+					MessageId:    "fb-cta-post",
+					DefaultCtaId: 5001,
+					PreviewUrl:   "https://scontent.fhan5-8.fna.fbcdn.net/v/t39.30808-1/thumb.jpg",
+					HeaderTitle:  "Bùi Văn Nguyện",
+					TitleText:    "Share về để nhớ",
+					SubtitleText: "Facebook",
+				},
+				{
+					ThreadKey:    200,
+					MessageId:    "fb-deeplink-post",
+					DefaultCtaId: 5002,
+					PreviewUrl:   "https://scontent.fhan5-8.fna.fbcdn.net/v/t39.30808-1/thumb2.jpg",
+					HeaderTitle:  "Bùi Văn Nguyện",
+					TitleText:    "Deep link post",
+				},
+				{
+					ThreadKey:    200,
+					MessageId:    "fb-no-url-post",
+					PreviewUrl:   "https://scontent.fhan5-8.fna.fbcdn.net/v/t39.30808-1/thumb3.jpg",
+					HeaderTitle:  "Bùi Văn Nguyện",
+					TitleText:    "Post without action URL",
+					SubtitleText: "Facebook",
+				},
+			},
+			LSInsertMessage: []*table.LSInsertMessage{
+				{ThreadKey: 200, SenderId: 42, MessageId: "fb-cta-post", TimestampMs: 3000},
+				{ThreadKey: 200, SenderId: 42, MessageId: "fb-deeplink-post", TimestampMs: 4000},
+				{ThreadKey: 200, SenderId: 42, MessageId: "fb-no-url-post", TimestampMs: 5000},
+			},
+		})
+	})
+
+	ctaPost := metadataEvent(t, ctaEvents, "message", "id", "fb-cta-post")
+	ctaAtt := ctaPost["attachments"].([]any)[0].(map[string]any)
+	if ctaAtt["url"] != "https://www.facebook.com/share/p/1AbCdEfGh/" {
+		t.Fatalf("expected CTA post URL, got %v", ctaAtt["url"])
+	}
+	deepPost := metadataEvent(t, ctaEvents, "message", "id", "fb-deeplink-post")
+	deepAtt := deepPost["attachments"].([]any)[0].(map[string]any)
+	if deepAtt["url"] != "https://www.facebook.com/bui.van.nguyen/posts/888" {
+		t.Fatalf("expected normalized fb:// deep link, got %v", deepAtt["url"])
+	}
+	noURLPost := metadataEvent(t, ctaEvents, "message", "id", "fb-no-url-post")
+	noURLAtt := noURLPost["attachments"].([]any)[0].(map[string]any)
+	if noURLAtt["url"] != "" {
+		t.Fatalf("must never fall back to fbcdn thumbnail URL, got %v", noURLAtt["url"])
 	}
 }

@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { normalizeTimestampMs } from './normalize.mjs';
+import { extractZaloContent, normalizeTimestampMs } from './normalize.mjs';
 
 const CLOCK_SKEW_MS = 86_400_000;
 
@@ -20,10 +20,13 @@ export function openMessageStore(root, account, { maxPerThread = 5_000, maxTotal
 
   db.prepare('DELETE FROM messages WHERE expires>0 AND expires<=?').run(Date.now());
   const insert = db.prepare(
-    'INSERT INTO messages VALUES(?,?,?,?,?,?) ON CONFLICT(thread,type,id) DO UPDATE SET ts=excluded.ts,body=excluded.body,expires=excluded.expires WHERE ?'
+    `INSERT INTO messages VALUES(?,?,?,?,?,?) ON CONFLICT(thread,type,id) DO UPDATE SET ts=excluded.ts,body=excluded.body,expires=excluded.expires
+     WHERE ? AND json_extract(messages.body, '$.data.msgType') IS NOT 'chat.undo'`
   );
   const metadata = db.prepare('INSERT INTO metadata VALUES(?,?,?) ON CONFLICT(kind,id) DO UPDATE SET body=excluded.body');
   const getOne = db.prepare('SELECT ts,body,expires FROM messages WHERE thread=? AND type=? AND id=?');
+  const getUndo = db.prepare(`SELECT body,expires FROM messages WHERE thread=? AND type=? AND id=?
+    AND json_extract(body, '$.data.msgType')='chat.undo'`);
   const identity = (value) => /^\d{1,40}$/.test(String(value || ''));
   const senderIdentity = (value) => {
     if (value === undefined || value === null || value === '') return true;
@@ -45,7 +48,8 @@ export function openMessageStore(root, account, { maxPerThread = 5_000, maxTotal
   }
 
   function prune() {
-    if (Number.isSafeInteger(maxPerThread) && maxPerThread > 0) {
+    if (Number.isSafeInteger(maxPerThread) && maxPerThread > 0 &&
+        db.prepare('SELECT 1 FROM messages GROUP BY thread,type HAVING count(*) > ? LIMIT 1').get(maxPerThread)) {
       db.prepare(
         `DELETE FROM messages WHERE rowid IN (
           SELECT rowid FROM (
@@ -55,7 +59,8 @@ export function openMessageStore(root, account, { maxPerThread = 5_000, maxTotal
         )`
       ).run(maxPerThread);
     }
-    if (Number.isSafeInteger(maxTotal) && maxTotal > 0) {
+    if (Number.isSafeInteger(maxTotal) && maxTotal > 0 &&
+        db.prepare('SELECT count(*) AS n FROM messages').get().n > maxTotal) {
       db.prepare(
         `DELETE FROM messages WHERE rowid IN (
           SELECT rowid FROM messages ORDER BY ts DESC, length(id) DESC, id DESC LIMIT -1 OFFSET ?
@@ -117,11 +122,20 @@ export function openMessageStore(root, account, { maxPerThread = 5_000, maxTotal
     return { threadId, type: message.type, msgId, ts, body, expires };
   }
 
+  function recalledCopy(message) {
+    const row = getUndo.get(String(message.threadId), message.type, String(message.data.msgId));
+    if (!row) return;
+    const copy = JSON.parse(row.body);
+    if (row.expires && row.expires <= Date.now()) delete copy.recalled_text;
+    return copy;
+  }
+
   function put(message, replace = true) {
     const record = serializeMessage(message);
     if (!record) return false;
-    insert.run(record.threadId, record.type, record.msgId, record.ts, record.body, record.expires, replace ? 1 : 0);
-    return true;
+    if (message.data.msgType === 'chat.undo' && markRecalled(record.threadId, record.type, record.msgId)) return false;
+    const result = insert.run(record.threadId, record.type, record.msgId, record.ts, record.body, record.expires, replace ? 1 : 0);
+    return !replace || result.changes > 0;
   }
 
   function putMany(messages, replace = true) {
@@ -160,6 +174,9 @@ export function openMessageStore(root, account, { maxPerThread = 5_000, maxTotal
     const row = getOne.get(String(threadId), type, String(msgId));
     if (!row) return false;
     const parsed = JSON.parse(row.body);
+    if (parsed.data.msgType === 'chat.undo') return true;
+    const { text, call } = extractZaloContent(parsed.data);
+    if (!call && text && !parsed.isSelf && (!row.expires || row.expires > Date.now())) parsed.recalled_text = text;
     parsed.data = { ...parsed.data, msgType: 'chat.undo', content: '[Tin nhắn đã được thu hồi]' };
     insert.run(String(threadId), type, String(msgId), row.ts, JSON.stringify(parsed), row.expires, 1);
     return true;
@@ -192,17 +209,40 @@ export function openMessageStore(root, account, { maxPerThread = 5_000, maxTotal
     const now = Date.now();
     const rows = db
       .prepare(
-        `SELECT body FROM (
-          SELECT body, ROW_NUMBER() OVER (PARTITION BY thread, type ORDER BY ts DESC, length(id) DESC, id DESC) AS rn
-          FROM messages
-          WHERE (expires=0 OR expires>?) AND ts<=?
-        ) WHERE rn = 1`
+        `SELECT m.body FROM (SELECT DISTINCT thread,type FROM messages) AS t
+          JOIN messages AS m ON m.rowid=(
+            SELECT rowid FROM messages WHERE thread=t.thread AND type=t.type
+              AND (expires=0 OR expires>?) AND ts<=?
+            ORDER BY ts DESC,length(id) DESC,id DESC LIMIT 1
+          ) ORDER BY m.ts DESC`
       )
       .all(now, now + CLOCK_SKEW_MS);
     return rows.map((row) => JSON.parse(row.body));
   }
 
+  function* startup() {
+    let remaining = 2 << 20;
+    let rank = 0;
+    for (const last of latest()) {
+      yield last;
+      if (++rank > 8 || remaining <= 0) continue;
+      const recent = page({ thread_id: last.threadId, thread_type: last.type,
+        before: last.data.ts, reference_id: last.data.msgId, limit: rank === 1 ? 49 : 15 });
+      for (const message of recent.messages) {
+        remaining -= Buffer.byteLength(JSON.stringify(message));
+        if (remaining < 0) break;
+        yield message;
+      }
+    }
+  }
+
   return {
+    startup,
+    recalledCopy,
+    getMessage(threadId, type, msgId) {
+      const row = getOne.get(threadId, type, msgId);
+      return row && (!row.expires || row.expires > Date.now()) ? JSON.parse(row.body) : undefined;
+    },
     put,
     putMany,
     putEvent,

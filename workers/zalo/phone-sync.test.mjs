@@ -62,6 +62,25 @@ test('reading WAL-mode backup files creates no sidecars and cached history can r
   assert.equal((await next.page({thread_id:mapping[44],thread_type:1,before:3000})).messages.length,3);next.close();
 });
 
+test('phone archive forwards a mixed album, a direct video and a poster without inventing a video URL',async t=>{
+  const {normalizeMessage}=await import('./normalize.mjs');
+  const f=await fixture(t,0);
+  const db=new DatabaseSync(join(f.root,'backup.db'));
+  const insert=db.prepare("INSERT INTO chats VALUES(22,0,22,'',?,2,'',?, ?,?,11,0)");
+  const clip='https://example.test/a.mp4', image='https://example.test/i.jpg';
+  insert.run(10,100,'chat.photo',JSON.stringify({attachs:[{href:image},{href:clip,thumb:image}]}));
+  insert.run(11,110,'chat.video.msg',JSON.stringify({href:clip,thumb:image}));
+  insert.run(12,120,'chat.video.msg',JSON.stringify({thumb:image}));
+  db.close();
+  const archive=await archiveModule.openPhoneArchive(f.root,{...f.options,expectedMessages:4});
+  t.after(()=>archive.close());
+  const page=await archive.page({thread_id:mapping[22],thread_type:0,before:999});
+  const [poster,video,album]=page.messages.map(normalizeMessage);
+  assert.deepEqual(poster.attachments.map(a=>[a.kind,a.url,a.preview_url]),[['video','',image]]);
+  assert.equal(video.attachments[0].url,clip);
+  assert.deepEqual(album.attachments.map(a=>[a.kind,a.url]),[['image',image],['video',clip]]);
+});
+
 test('format0 archive keeps own sender and attachment content',async t=>{
   assert.equal(typeof archiveModule.openPhoneArchive,'function');
   const f=await fixture(t,0), archive=await archiveModule.openPhoneArchive(f.root,f.options);
@@ -371,7 +390,9 @@ test('findDecoderCandidates prefers Zalo-26.11.20+ x64 N-API via node.exe before
   await writeFile(join(x64Dir, 'db-cross-v4-native.node'), 'stub-x64');
   await writeFile(join(x86Dir, 'db-cross-v4-native.node'), 'stub-x86');
 
-  const x64List = await transfer.findDecoderCandidates({ baseDir: base, arch: 'x64', nodeExec: 'C:\\node.exe' });
+  const bundled = join(base, 'db-cross-v4-native.node');
+  await writeFile(bundled, Buffer.alloc(1849896));
+  const x64List = await transfer.findDecoderCandidates({ baseDir: base, bundled, arch: 'x64', nodeExec: 'C:\\node.exe' });
   assert.equal(x64List.length, 2);
   assert.equal(x64List[0].mode, 'node-napi');
   assert.equal(x64List[0].exe, 'C:\\node.exe');
@@ -666,7 +687,7 @@ test('preparePhoneImporter close() resolves immediately on spawn error and retry
       findCandidates: async () => [{ exe: join(root, 'does-not-exist.exe'), addon: 'stub', mode: 'node-napi', version: 'Zalo-26.11.20' }],
     }
   );
-  await assert.rejects(importer.ensureDecoder(), /Zalo PC/i);
+  await assert.rejects(importer.ensureDecoder(), /ChatHub Portable/i);
   // close() must settle promptly even after spawn error.
   await Promise.race([
     importer.close(),

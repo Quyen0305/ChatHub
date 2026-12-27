@@ -406,6 +406,10 @@ func (w *worker) recordAndEmitIncomingCall(threadID, callID, callerID string, ca
 }
 
 func (w *worker) emitCallEnded(callID, threadID string) {
+	w.endCallWithReason(callID, threadID, "remote_ended")
+}
+
+func (w *worker) endCallWithReason(callID, threadID, reason string) {
 	if callID == "" && threadID == "" {
 		return
 	}
@@ -417,10 +421,10 @@ func (w *worker) emitCallEnded(callID, threadID string) {
 		(threadID == "" || threadID == w.embeddedThreadID)
 	w.callBridgeMu.Unlock()
 	if embMatch || w.matchingBridge(command{CallID: callID, ThreadID: threadID}) != nil {
-		w.stopCallBridgeLocked("remote_ended")
+		w.stopCallBridgeLocked(reason)
 		return
 	}
-	w.emitCallEndedEvent(callID, threadID, "")
+	w.emitCallEndedEvent(callID, threadID, reason)
 }
 
 func (w *worker) emitCallEndedEvent(callID, threadID, reason string) {
@@ -518,7 +522,7 @@ func (w *worker) handleCallOfferNoticeEvent(e *events.CallOfferNotice) {
 	w.recordAndEmitIncomingCall(threadID, callID, callerJID.User, callerJID, mode, "", tsMs, true)
 }
 
-func (w *worker) handleCallEndMeta(meta waTypes.BasicCallMeta) {
+func (w *worker) handleCallEndMeta(meta waTypes.BasicCallMeta, reason string) {
 	threadID := meta.GroupJID.User
 	if threadID == "" {
 		threadID = meta.CallCreator.User
@@ -526,7 +530,7 @@ func (w *worker) handleCallEndMeta(meta waTypes.BasicCallMeta) {
 	if threadID == "" {
 		threadID = meta.From.User
 	}
-	w.emitCallEnded(meta.CallID, threadID)
+	w.endCallWithReason(meta.CallID, threadID, reason)
 }
 
 func (w *worker) rejectCall(c command) {
@@ -563,7 +567,7 @@ func (w *worker) rejectCall(c command) {
 	}
 	callID := firstNonempty(target.callID, c.CallID)
 	threadID := firstNonempty(target.threadID, c.ThreadID)
-	w.emitCallEnded(callID, threadID)
+	w.endCallWithReason(callID, threadID, "rejected")
 }
 
 const callProfileDirName = "messenger-call-profile"

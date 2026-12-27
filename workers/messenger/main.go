@@ -55,9 +55,11 @@ type command struct {
 	ReferenceID string            `json:"reference_id"`
 	Cursor      string            `json:"cursor"`
 	ThreadType  int64             `json:"thread_type"`
+	MessageIDs  []string          `json:"message_ids"`
 	Mode        string            `json:"mode"`
 	CallID      string            `json:"call_id"`
 	CallURL     string            `json:"call_url"`
+	Incoming    bool              `json:"incoming"`
 	FilePath    string            `json:"file_path"`
 	Filename    string            `json:"filename"`
 	Mime        string            `json:"mime"`
@@ -313,6 +315,7 @@ type metadataWork struct {
 }
 
 type worker struct {
+	media  galleryServer
 	ctx    context.Context
 	cancel context.CancelFunc
 
@@ -328,6 +331,9 @@ type worker struct {
 	kinds               map[string]table.ThreadType
 	titles              map[string]string
 	contacts            map[string]contactMetadata
+	coverRequests       map[string]bool
+	viewingEncrypted    atomic.Bool
+	presenceMu          sync.Mutex
 	metadata            map[string]threadMetadata
 	participants        map[string][]string
 	participantRoles    map[string]map[string]string
@@ -346,6 +352,7 @@ type worker struct {
 	lastMetadataRefresh time.Time
 	e2eeHistory         bool
 	historyRequested    map[string]bool
+	historyProgress     map[string]archiveProgress // owned by the historyBusy holder
 	plainHistory        *plainHistoryPage
 	threadBackfillRun   uint64
 	activeCalls         map[string]activeCall
@@ -409,8 +416,8 @@ type worker struct {
 	embeddedCallID   string
 	embeddedThreadID string
 	callLaunchMu     sync.Mutex
-	callLauncher func(context.Context, string, string, *cookies.Cookies, string) error
-	attachSendMu sync.Mutex
+	callLauncher     func(context.Context, string, string, *cookies.Cookies, string) error
+	attachSendMu     sync.Mutex
 }
 
 func newWorker() *worker {
@@ -586,6 +593,7 @@ func (w *worker) syncTable(ctx context.Context, tbl *table.LSTable, historical, 
 }
 
 func (w *worker) close() {
+	w.media.close()
 	if w.cancel != nil {
 		w.cancel()
 	}
@@ -1236,9 +1244,19 @@ func main() {
 					w.startHistoryFor(c.ThreadID)
 				}
 			}
+		case "fetch_cover":
+			w.requestProfileCover(c)
 		case "fetch_older":
 			w.startOlderHistory(c)
-		case "open_call":
+		case "set_thread_mute":
+			go w.setThreadMute(c)
+		case "viewed_messages":
+			go w.sendReadReceipt(c)
+		case "set_viewing_encrypted":
+			if c.Enabled != nil && accountMatches(c.AccountID, w.getUserID()) && w.viewingEncrypted.Swap(*c.Enabled) != *c.Enabled {
+				go w.updateViewingPresence()
+			}
+		case "open_call", "listen_calls":
 			go w.openCall(c)
 		case "end_call":
 			go w.endCall(c)

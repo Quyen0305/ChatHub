@@ -123,7 +123,14 @@ fn is_transient_move_error(err: &io::Error) -> bool {
 }
 
 pub fn save(path: &Path, data: &[u8]) -> io::Result<()> {
+    save_limited(path, data, usize::MAX)
+}
+
+pub fn save_limited(path: &Path, data: &[u8], limit: usize) -> io::Result<()> {
     let encrypted = protect(data)?;
+    if encrypted.len() > limit {
+        return Err(io::Error::other("Encrypted file exceeds size limit"));
+    }
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let base = path
         .file_name()

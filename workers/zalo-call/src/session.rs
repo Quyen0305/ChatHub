@@ -753,15 +753,15 @@ fn run_session_loop(
                 SessionControl::SetScreenShare { enabled, source } => {
                     if let Some(src) = source {
                         *video.screen_source.lock().unwrap() = src;
-                        video.screen_source_gen.fetch_add(1, Ordering::Relaxed);
                     }
                     video.screen.store(enabled, Ordering::Relaxed);
+                    video.screen_source_gen.fetch_add(1, Ordering::Release);
                     if enabled {
                         video.start(&cfg, &socket, &emitter);
                     }
                     video.force_idr.store(true, Ordering::Relaxed);
                     if let Some(hub) = &video.hub {
-                        hub.clear_local();
+                        hub.clear_screen();
                     }
                     emitter.emit(&EngineEvent::State {
                         call_id: cfg.call_id.clone(),
@@ -2182,6 +2182,7 @@ impl SessionVideo {
                 let j = thread::Builder::new()
                     .name("video-rx".into())
                     .spawn(move || {
+                        let mut last_preview = Instant::now() - Duration::from_secs(1);
                         while let Ok(frame) = au_rx.recv() {
                             match rx_decoder.decode(&frame) {
                                 Ok(Some((w, h, rgb))) => {
@@ -2189,10 +2190,14 @@ impl SessionVideo {
                                     if let Ok(mut d) = rx_dim.try_lock() {
                                         *d = Some((w, h));
                                     }
-                                    if let Ok(jpeg) =
-                                        encode_rgb_to_jpeg(&rgb, w as u16, h as u16, 90)
+                                    // Keep decoding reference frames under load. Only compress
+                                    // the newest picture for the UI when frames queue up.
+                                    if (au_rx.is_empty() || last_preview.elapsed() >= Duration::from_millis(100))
+                                        && let Ok(jpeg) =
+                                        encode_rgb_to_jpeg(&rgb, w as u16, h as u16, 96)
                                     {
                                         rx_hub.push_remote_jpeg(jpeg);
+                                        last_preview = Instant::now();
                                     }
                                 }
                                 Ok(None) => {}
@@ -2214,12 +2219,14 @@ impl SessionVideo {
                     };
                     let mut webcam = None;
                     let mut desktop = None;
-                    let mut retry = Instant::now();
+                    let mut camera_retry = Instant::now();
+                    let mut screen_retry = Instant::now();
+                    let mut camera_frame = None;
                     let mut reported = false;
-                    let mut source = 0;
-                    let mut last_screen_gen = screen_source_gen.load(Ordering::Relaxed);
-                    let mut screen_fps: u32 = 30;
-                    let mut last_local_preview = Instant::now() - Duration::from_secs(1);
+                    let mut last_screen_gen = u64::MAX;
+                    let mut screen_fps = 30;
+                    let mut last_camera_preview = Instant::now() - Duration::from_secs(1);
+                    let mut last_screen_preview = last_camera_preview;
                     let mut ready_since: Option<Instant> = None;
                     let mut idr_burst_stage: u8 = 0;
                     let mut next = Instant::now();
@@ -2228,103 +2235,107 @@ impl SessionVideo {
                             thread::sleep((next - Instant::now()).min(Duration::from_millis(4)));
                             continue;
                         }
-                        let wanted = if screen.load(Ordering::Relaxed) {
-                            2
-                        } else if camera.load(Ordering::Relaxed) {
-                            1
-                        } else {
-                            0
-                        };
-                        let cur_screen_gen = screen_source_gen.load(Ordering::Relaxed);
-                        if wanted != source || (wanted == 2 && cur_screen_gen != last_screen_gen) {
-                            webcam = None;
+                        let generation = screen_source_gen.load(Ordering::Acquire);
+                        let sharing = screen.load(Ordering::Relaxed);
+                        let cam_on = camera.load(Ordering::Relaxed);
+                        if generation != last_screen_gen {
                             desktop = None;
-                            retry = Instant::now();
+                            screen_retry = Instant::now();
+                            last_screen_gen = generation;
+                            screen_fps = ScreenCaptureSpec::parse(&screen_source.lock().unwrap()).fps;
+                            frames.clear_screen();
                             reported = false;
-                            source = wanted;
-                            last_screen_gen = cur_screen_gen;
-                            if wanted == 2 {
-                                let raw_src = screen_source.lock().unwrap().clone();
-                                screen_fps = ScreenCaptureSpec::parse(&raw_src).fps;
-                            }
-                            frames.clear_local();
                             idr.store(true, Ordering::Relaxed);
                         }
-                        let target_fps = if source == 2 { screen_fps } else { 30 };
-                        let tick = Duration::from_nanos(1_000_000_000 / target_fps.max(15) as u64);
-                        next = Instant::now() + tick;
-                        if source == 0 || Instant::now() < retry {
-                            continue;
+                        let target_fps = if sharing { screen_fps } else { 30 };
+                        next = Instant::now() + Duration::from_nanos(1_000_000_000 / target_fps as u64);
+                        if !cam_on {
+                            webcam = None;
+                            camera_frame = None;
+                            camera_retry = Instant::now();
+                        } else if Instant::now() >= camera_retry {
+                            // The webcam callback must not stall desktop capture.
+                            let wait = if sharing { Duration::ZERO } else { Duration::from_millis(20) };
+                            let captured = (|| {
+                                if webcam.is_none() { webcam = Some(CameraCapturer::new()?); }
+                                webcam.as_mut().unwrap().capture(wait)
+                            })();
+                            match captured {
+                                Ok(Some(frame)) if camera.load(Ordering::Relaxed) => {
+                                    if last_camera_preview.elapsed() >= Duration::from_millis(50) {
+                                        last_camera_preview = Instant::now();
+                                        if let Ok(jpeg) = encode_rgb_to_jpeg(&frame.rgb24,
+                                            frame.width as u16, frame.height as u16, 86)
+                                            && camera.load(Ordering::Relaxed) {
+                                            frames.push_local_jpeg(jpeg);
+                                        }
+                                    }
+                                    camera_frame = Some(frame);
+                                }
+                                Ok(_) => {}
+                                Err(message) => {
+                                    tx_cap_err.fetch_add(1, Ordering::Relaxed);
+                                    webcam = None;
+                                    camera_frame = None;
+                                    frames.clear_local();
+                                    camera_retry = Instant::now() + Duration::from_secs(2);
+                                    events.emit(&EngineEvent::Error {
+                                        req_id: None, call_id: Some(call_id.clone()),
+                                        code: "video_capture_failed", message,
+                                    });
+                                }
+                            }
                         }
-                        let captured = (|| {
-                            if source == 2 {
+                        let current = || !stop.load(Ordering::Relaxed)
+                            && screen_source_gen.load(Ordering::Acquire) == generation
+                            && screen.load(Ordering::Relaxed) == sharing
+                            && camera.load(Ordering::Relaxed) == cam_on;
+                        if !current() { continue; }
+                        let frame = if sharing {
+                            if Instant::now() < screen_retry { continue; }
+                            let captured = (|| {
                                 if desktop.is_none() {
-                                    let raw_src = screen_source.lock().unwrap().clone();
-                                    let spec = ScreenCaptureSpec::parse(&raw_src);
-                                    screen_fps = spec.fps;
+                                    let spec = ScreenCaptureSpec::parse(&screen_source.lock().unwrap());
                                     desktop = Some(ScreenCapturer::new(spec)?);
                                 }
-                                desktop.as_mut().unwrap().capture().map(Some)
-                            } else {
-                                if webcam.is_none() {
-                                    webcam = Some(CameraCapturer::new()?);
-                                }
-                                webcam.as_mut().unwrap().capture()
-                            }
-                        })();
-                        let frame = match captured {
-                            Ok(Some(frame)) => {
-                                tx_cap_ok.fetch_add(1, Ordering::Relaxed);
-                                frame
-                            }
-                            Ok(None) => continue,
-                            Err(message) => {
-                                tx_cap_err.fetch_add(1, Ordering::Relaxed);
-                                webcam = None;
-                                desktop = None;
-                                retry = Instant::now() + Duration::from_secs(2);
-                                frames.clear_local();
-                                if !reported {
-                                    diag_log(
-                                        "video_capture_err",
-                                        serde_json::json!({
-                                            "call_id": call_id,
-                                            "source": source,
-                                            "err": message,
-                                        }),
-                                    );
+                                desktop.as_mut().unwrap().capture(camera_frame.is_some())
+                            })();
+                            let mut frame = match captured {
+                                Ok(frame) => frame,
+                                Err(message) => {
+                                    tx_cap_err.fetch_add(1, Ordering::Relaxed);
+                                    desktop = None;
+                                    if !current() { continue; }
+                                    screen_retry = Instant::now() + Duration::from_secs(2);
+                                    frames.clear_screen();
                                     events.emit(&EngineEvent::Error {
-                                        req_id: None,
-                                        call_id: Some(call_id.clone()),
-                                        code: "video_capture_failed",
-                                        message,
+                                        req_id: None, call_id: Some(call_id.clone()),
+                                        code: "screen_capture_failed", message,
                                     });
-                                    reported = true;
+                                    continue;
                                 }
-                                continue;
+                            };
+                            if last_screen_preview.elapsed() >= Duration::from_millis(80) {
+                                last_screen_preview = Instant::now();
+                                if let Ok(jpeg) = encode_rgb_to_jpeg(&frame.rgb24,
+                                    frame.width as u16, frame.height as u16, 86)
+                                    && current() {
+                                    frames.push_screen_jpeg(jpeg);
+                                }
                             }
-                        };
-                        if stop.load(Ordering::Relaxed)
-                            || screen.load(Ordering::Relaxed) != (source == 2)
-                            || (source == 1 && !camera.load(Ordering::Relaxed))
-                        {
+                            if let Some(cam) = &camera_frame {
+                                frame.append_camera(cam, (frame.width / 5 & !1).max(2));
+                            }
+                            frame
+                        } else if let Some(frame) = camera_frame.take() {
+                            frame
+                        } else {
                             continue;
-                        }
+                        };
+                        if !current() { continue; }
+                        tx_cap_ok.fetch_add(1, Ordering::Relaxed);
                         if let Ok(mut d) = tx_dim.try_lock() {
                             *d = Some((frame.width, frame.height));
-                        }
-                        // Cap local MJPEG preview encoding at ~20fps so 1080p30/60 screen share
-                        // devotes CPU headroom to H.264 encoding instead of redundant local JPEGs.
-                        if last_local_preview.elapsed() >= Duration::from_millis(50) {
-                            last_local_preview = Instant::now();
-                            if let Ok(jpeg) = encode_rgb_to_jpeg(
-                                &frame.rgb24,
-                                frame.width as u16,
-                                frame.height as u16,
-                                86,
-                            ) {
-                                frames.push_local_jpeg(jpeg);
-                            }
                         }
                         if !transport.lock().unwrap().ready {
                             ready_since = None;
@@ -2357,13 +2368,13 @@ impl SessionVideo {
                             frame.width,
                             frame.height,
                             want_idr,
-                            source == 2,
+                            sharing,
                             target_fps,
                         ) {
                             Ok(annex_b) => {
                                 tx_enc_ok.fetch_add(1, Ordering::Relaxed);
                                 let mut net = transport.lock().unwrap();
-                                if !net.ready {
+                                if !net.ready || !current() {
                                     continue;
                                 }
                                 let Some(relay) = net.relay else { continue };
@@ -2448,6 +2459,7 @@ impl SessionVideo {
                     call_id: cfg.call_id.clone(),
                     remote_video_url: hub.remote_url(),
                     local_video_url: hub.local_url(),
+                    screen_video_url: hub.screen_url(),
                     camera_enabled: self.camera(),
                     screen_sharing: self.screen(),
                 });
@@ -2462,6 +2474,7 @@ impl SessionVideo {
                     call_id: cfg.call_id.clone(),
                     remote_video_url: hub.remote_url(),
                     local_video_url: hub.local_url(),
+                    screen_video_url: hub.screen_url(),
                     camera_enabled: self.camera(),
                     screen_sharing: self.screen(),
                 });
@@ -2607,7 +2620,10 @@ impl SessionVideo {
             self.rx_depack_ok += 1;
             #[cfg(not(test))]
             if let Some(tx) = &self.rx_au_tx {
-                let _ = tx.try_send(frame);
+                if tx.try_send(frame).is_err() {
+                    // Lost a reference picture. Ask for a fresh keyframe.
+                    self.pli_pending = true;
+                }
             }
             #[cfg(test)]
             {
@@ -2620,7 +2636,7 @@ impl SessionVideo {
                         if let Ok(mut d) = self.rx_dim.try_lock() {
                             *d = Some((w, h));
                         }
-                        if let Ok(jpeg) = encode_rgb_to_jpeg(&rgb, w as u16, h as u16, 90) {
+                        if let Ok(jpeg) = encode_rgb_to_jpeg(&rgb, w as u16, h as u16, 96) {
                             if let Some(hub) = &self.hub {
                                 hub.push_remote_jpeg(jpeg);
                             }

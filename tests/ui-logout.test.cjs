@@ -31,6 +31,8 @@ function setup() {
     stopCallMediaTracks: () => { context.stopped++; }, stopped: 0,
     showToast: (message, kind) => context.toasts.push({ message, kind }), toasts: [],
     renderUI: () => { context.rendered++; }, rendered: 0,
+    scheduleReadVisibility() {},
+    forgetGallery(platform) { context.forgotten = platform; },
     flushDraftSync() {},
     apiPost: async payload => { context.requests.push(payload); return { ok: true }; }, requests: []
   });

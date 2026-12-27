@@ -11,6 +11,8 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +23,7 @@ import (
 	metaTypes "go.mau.fi/mautrix-meta/pkg/messagix/types"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waArmadilloApplication"
+	"go.mau.fi/whatsmeow/proto/waCommon"
 	"go.mau.fi/whatsmeow/proto/waConsumerApplication"
 	"go.mau.fi/whatsmeow/proto/waMediaTransport"
 	waTypes "go.mau.fi/whatsmeow/types"
@@ -28,20 +31,107 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+var reInlineHTTPURL = regexp.MustCompile(`https?://[^\s"'<>\\]+`)
+
+func isMediaCDNURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(u.Hostname())
+	return h == "fbcdn.net" || strings.HasSuffix(h, ".fbcdn.net") ||
+		h == "fbsbx.com" || strings.HasSuffix(h, ".fbsbx.com")
+}
+
+func normalizeMetaLinkURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = strings.TrimRight(s, ".,;:!?)\"'")
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if isMediaCDNURL(s) {
+			return ""
+		}
+		if parsed, err := url.Parse(s); err == nil {
+			host := strings.ToLower(parsed.Hostname())
+			if (host == "l.facebook.com" || host == "lm.facebook.com") && parsed.Path == "/l.php" {
+				if target := parsed.Query().Get("u"); target != "" {
+					if unwrapped := normalizeMetaLinkURL(target); unwrapped != "" {
+						return unwrapped
+					}
+				}
+			}
+		}
+		return s
+	}
+	if strings.HasPrefix(lower, "fb://") {
+		parsed, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		host := strings.ToLower(parsed.Host)
+		if host == "facewebmodal" || host == "faceweb" {
+			if href := strings.TrimSpace(parsed.Query().Get("href")); href != "" {
+				if strings.HasPrefix(href, "/") {
+					return "https://www.facebook.com" + href
+				}
+				return normalizeMetaLinkURL(href)
+			}
+		}
+		seg := strings.Trim(parsed.Path, "/")
+		switch host {
+		case "reel", "reels":
+			if seg != "" {
+				return "https://www.facebook.com/reel/" + seg
+			}
+		case "video", "watch":
+			if v := parsed.Query().Get("v"); v != "" {
+				return "https://www.facebook.com/watch/?v=" + v
+			}
+			if seg != "" {
+				return "https://www.facebook.com/watch/?v=" + seg
+			}
+		case "post", "story", "photo", "feed", "permalink":
+			if id := firstNonempty(parsed.Query().Get("id"), parsed.Query().Get("story_fbid"), seg); id != "" {
+				return "https://www.facebook.com/" + id
+			}
+		}
+	}
+	return ""
+}
+
+func extractURLFromBlob(blob string) string {
+	if blob == "" {
+		return ""
+	}
+	cleaned := strings.ReplaceAll(blob, `\/`, "/")
+	for _, match := range reInlineHTTPURL.FindAllString(cleaned, 12) {
+		if u := normalizeMetaLinkURL(match); u != "" {
+			return u
+		}
+	}
+	return ""
+}
+
 type contactMetadata struct {
 	name, avatarURL string
 	online          bool
 	lastActiveTS    int64
 }
 type threadMetadata struct {
-	avatarURL        string
-	snippet          string
-	timestamp        int64
-	lastReadTS       int64
-	snippetSenderID  int64
-	peerID, sourceID string
-	route            bool
-	ongoingCallState int64
+	avatarURL                   string
+	snippet                     string
+	timestamp                   int64
+	lastReadTS                  int64
+	muteUntil                   int64
+	muteKnown                   bool
+	peerReadTS, peerDeliveredTS int64
+	snippetSenderID             int64
+	peerID, sourceID            string
+	route                       bool
+	ongoingCallState            int64
 }
 
 func normalizeTimestampMs(ts int64) int64 {
@@ -399,6 +489,21 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 	}
 	var startedCalls []lsCallStart
 	var endedCallRawIDs []string
+	// A live room update can arrive on the plain thread even after the chat
+	// switched to encrypted messages. Handle the room independently of that route.
+	updateRoom := func(id string, state, ts int64) {
+		if historical {
+			return
+		}
+		meta := w.metadata[id]
+		if state > 0 && meta.ongoingCallState == 0 {
+			startedCalls = append(startedCalls, lsCallStart{rawID: id, ts: ts})
+		} else if state == 0 && meta.ongoingCallState > 0 {
+			endedCallRawIDs = append(endedCallRawIDs, id)
+		}
+		meta.ongoingCallState = state
+		w.metadata[id] = meta
+	}
 	changedContacts := make(map[string]bool)
 	var missingContacts []int64
 	var missingThreads []int64
@@ -557,6 +662,8 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		if cutoverSourceID != "" && id == cutoverSourceID {
 			continue
 		}
+		actTS := normalizeTimestampMs(thread.LastActivityTimestampMs)
+		updateRoom(id, thread.OngoingCallState, actTS)
 		kind, downgraded := w.setThreadKind(id, thread.ThreadType)
 		if downgraded {
 			w.titles[id] = firstNonempty(w.titles[id], thread.ThreadName)
@@ -567,8 +674,7 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		}
 		w.titles[id] = firstNonempty(thread.ThreadName, w.titles[id])
 		meta := w.metadata[id]
-		prevOngoing := meta.ongoingCallState
-		actTS := normalizeTimestampMs(thread.LastActivityTimestampMs)
+		meta.muteUntil, meta.muteKnown = thread.MuteExpireTimeMs, true
 		readTS := normalizeTimestampMs(thread.LastReadWatermarkTimestampMs)
 		meta.avatarURL = firstNonempty(thread.ThreadPictureUrl, thread.ThreadPictureUrlFallback, meta.avatarURL)
 		meta.snippet = firstNonempty(thread.Snippet, meta.snippet)
@@ -577,15 +683,7 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		if thread.SnippetSenderContactId > 0 {
 			meta.snippetSenderID = thread.SnippetSenderContactId
 		}
-		meta.ongoingCallState = thread.OngoingCallState
 		w.metadata[id] = meta
-		if !historical {
-			if thread.OngoingCallState > 0 && prevOngoing == 0 {
-				startedCalls = append(startedCalls, lsCallStart{rawID: id, ts: actTS})
-			} else if thread.OngoingCallState == 0 && prevOngoing > 0 {
-				endedCallRawIDs = append(endedCallRawIDs, id)
-			}
-		}
 		dirty[id] = true
 		if kind.IsWhatsApp() {
 			if w.flushPendingMapping(id, dirty) {
@@ -603,6 +701,8 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		if cutoverSourceID != "" && id == cutoverSourceID {
 			continue
 		}
+		actTS := normalizeTimestampMs(thread.LastActivityTimestampMs)
+		updateRoom(id, thread.OngoingCallState, max(normalizeTimestampMs(thread.OngoingCallTimestampMS), actTS))
 		kind, downgraded := w.setThreadKind(id, thread.ThreadType)
 		if downgraded {
 			w.titles[id] = firstNonempty(w.titles[id], thread.ThreadName)
@@ -613,8 +713,7 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		}
 		w.titles[id] = firstNonempty(thread.ThreadName, w.titles[id])
 		meta := w.metadata[id]
-		prevOngoing := meta.ongoingCallState
-		actTS := normalizeTimestampMs(thread.LastActivityTimestampMs)
+		meta.muteUntil, meta.muteKnown = thread.MuteExpireTimeMs, true
 		readTS := normalizeTimestampMs(thread.LastReadWatermarkTimestampMs)
 		meta.avatarURL = firstNonempty(thread.ThreadPictureUrl, thread.ThreadPictureUrlFallback, meta.avatarURL)
 		meta.snippet = firstNonempty(thread.Snippet, meta.snippet)
@@ -623,15 +722,7 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		if thread.SnippetSenderContactId > 0 {
 			meta.snippetSenderID = thread.SnippetSenderContactId
 		}
-		meta.ongoingCallState = thread.OngoingCallState
 		w.metadata[id] = meta
-		if !historical {
-			if thread.OngoingCallState > 0 && prevOngoing == 0 {
-				startedCalls = append(startedCalls, lsCallStart{rawID: id, ts: max(normalizeTimestampMs(thread.OngoingCallTimestampMS), actTS)})
-			} else if thread.OngoingCallState == 0 && prevOngoing > 0 {
-				endedCallRawIDs = append(endedCallRawIDs, id)
-			}
-		}
 		dirty[id] = true
 		if kind.IsWhatsApp() {
 			if w.flushPendingMapping(id, dirty) {
@@ -645,6 +736,9 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		}
 	}
 	for _, rtc := range t.LSDeleteRtcRoomOnThread {
+		if historical {
+			continue
+		}
 		id := strconv.FormatInt(rtc.ThreadKey, 10)
 		meta := w.metadata[id]
 		meta.ongoingCallState = 0
@@ -670,6 +764,31 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		meta.lastReadTS = max(meta.lastReadTS, normalizeTimestampMs(r.LastReadWatermarkTimestampMs))
 		w.metadata[id] = meta
 		dirty[id] = true
+	}
+	for _, update := range t.LSUpdateThreadMuteSetting {
+		if update.ThreadKey <= 0 {
+			continue
+		}
+		id := strconv.FormatInt(update.ThreadKey, 10)
+		id = firstNonempty(w.metadata[id].sourceID, id)
+		meta := w.metadata[id]
+		meta.muteUntil, meta.muteKnown = update.MuteExpireTimeMS, true
+		w.metadata[id] = meta
+		if _, known := w.kinds[id]; known {
+			dirty[id] = true
+		}
+	}
+	// Participant snapshots can precede the encrypted thread mapping.
+	// Preserve peer watermarks on the source until its public route exists.
+	for _, part := range t.LSAddParticipantIdToGroupThread {
+		if part.ContactId <= 0 || part.ContactId == w.userID || part.ThreadKey <= 0 {
+			continue
+		}
+		id := strconv.FormatInt(part.ThreadKey, 10)
+		meta := w.metadata[id]
+		meta.peerReadTS = max(meta.peerReadTS, normalizeTimestampMs(part.ReadWatermarkTimestampMs))
+		meta.peerDeliveredTS = max(meta.peerDeliveredTS, normalizeTimestampMs(part.DeliveredWatermarkTimestampMs))
+		w.metadata[id] = meta
 	}
 	for _, thread := range t.LSSyncUpdateThreadName {
 		id := strconv.FormatInt(thread.ThreadKey, 10)
@@ -760,6 +879,16 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 			"timestamp":    timestamp,
 			"unread_count": unreadCount,
 		}
+		src := w.metadata[firstNonempty(w.metadata[id].sourceID, id)]
+		if src.muteKnown {
+			ev["mute_until"] = src.muteUntil
+		}
+		if src.peerReadTS > 0 {
+			ev["peer_read_ts"] = src.peerReadTS
+		}
+		if src.peerDeliveredTS > 0 {
+			ev["peer_delivered_ts"] = src.peerDeliveredTS
+		}
 		if lastReadTS > 0 {
 			ev["last_read_ts"] = lastReadTS
 		}
@@ -791,15 +920,42 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		}
 		return pub, pub != ""
 	}
+	addReceipt := func(threadKey, contactID, watermark int64, status string) {
+		if threadKey <= 0 || contactID <= 0 || watermark <= 0 {
+			return
+		}
+		raw := strconv.FormatInt(threadKey, 10)
+		if contactID != w.userID {
+			meta := w.metadata[raw]
+			if status == "read" {
+				meta.peerReadTS = max(meta.peerReadTS, normalizeTimestampMs(watermark))
+			} else {
+				meta.peerDeliveredTS = max(meta.peerDeliveredTS, normalizeTimestampMs(watermark))
+			}
+			w.metadata[raw] = meta
+		}
+		if threadID, ok := resolvePublicID(raw); ok {
+			pendingEvents = append(pendingEvents, map[string]any{
+				"event": "receipt", "thread_id": threadID, "sender_id": strconv.FormatInt(contactID, 10),
+				"watermark_ts": normalizeTimestampMs(watermark), "status": status,
+			})
+		}
+	}
+	for _, receipt := range t.LSUpdateReadReceipt {
+		addReceipt(receipt.ThreadKey, receipt.ContactId, receipt.ReadWatermarkTimestampMs, "read")
+	}
+	for _, receipt := range t.LSUpdateDeliveryReceipt {
+		addReceipt(receipt.ThreadKey, receipt.ContactId, receipt.DeliveredWatermarkTimestampMs, "delivered")
+	}
 	for _, ind := range t.LSUpdateTypingIndicator {
 		if ind.ThreadKey <= 0 || ind.SenderId <= 0 || ind.SenderId == w.userID {
 			continue
 		}
+		senderKey := strconv.FormatInt(ind.SenderId, 10)
 		pub, ok := resolvePublicID(strconv.FormatInt(ind.ThreadKey, 10))
 		if !ok {
 			continue
 		}
-		senderKey := strconv.FormatInt(ind.SenderId, 10)
 		senderName := firstNonempty(w.contacts[senderKey].name, builtinContactName(senderKey), senderKey)
 		pendingEvents = append(pendingEvents, map[string]any{
 			"event":     "typing",
@@ -855,21 +1011,125 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 	attachmentsByMsg := make(map[string][]map[string]any)
 	fallbackByMsg := make(map[string]string)
 	callByMsg := make(map[string]*callInfo)
-	addAtt := func(msgID, kind, url, previewURL, name string) {
+	addRichAtt := func(msgID, kind, targetURL, previewURL, name, subtitle, header, headerAvatar string) {
 		if msgID == "" {
 			return
 		}
-		if url != "" || previewURL != "" {
-			attachmentsByMsg[msgID] = append(attachmentsByMsg[msgID], map[string]any{
+		if targetURL != "" || previewURL != "" || name != "" || header != "" {
+			storedURL := targetURL
+			if kind != "link" && kind != "video" && storedURL == "" {
+				storedURL = previewURL
+			}
+			item := map[string]any{
 				"kind":        kind,
-				"url":         firstNonempty(url, previewURL),
-				"preview_url": firstNonempty(previewURL, url),
+				"url":         storedURL,
+				"preview_url": firstNonempty(previewURL, storedURL),
 				"name":        name,
-			})
+			}
+			if subtitle != "" {
+				item["subtitle"] = subtitle
+			}
+			if header != "" {
+				item["header"] = header
+			}
+			if headerAvatar != "" {
+				item["header_avatar"] = headerAvatar
+			}
+			attachmentsByMsg[msgID] = append(attachmentsByMsg[msgID], item)
 		}
 		if fallbackByMsg[msgID] == "" {
-			fallbackByMsg[msgID] = fallbackLabelForKind(kind, name)
+			fallbackByMsg[msgID] = fallbackLabelForKind(kind, firstNonempty(name, header))
 		}
+	}
+	addAtt := func(msgID, kind, url, previewURL, name string) {
+		addRichAtt(msgID, kind, url, previewURL, name, "", "", "")
+	}
+
+	// Index real clickable post/link URLs from CTA rows, attachment items, and message text
+	// BEFORE scanning LSInsertAttachment / LSInsertXmaAttachment so shared posts never fall back to thumbnail CDN URLs.
+	ctaURLByID := make(map[int64]string, len(t.LSInsertAttachmentCta))
+	ctaURLByFBID := make(map[string]string, len(t.LSInsertAttachmentCta))
+	ctaURLByMsg := make(map[string]string, len(t.LSInsertAttachmentCta))
+	for _, cta := range t.LSInsertAttachmentCta {
+		u := firstNonempty(
+			normalizeMetaLinkURL(cta.ActionUrl),
+			normalizeMetaLinkURL(cta.NativeUrl),
+			extractURLFromBlob(cta.ActionContentBlob),
+		)
+		if u == "" && cta.TargetId > 0 {
+			u = fmt.Sprintf("https://www.facebook.com/%d", cta.TargetId)
+		}
+		if u == "" {
+			continue
+		}
+		if cta.CtaId > 0 && ctaURLByID[cta.CtaId] == "" {
+			ctaURLByID[cta.CtaId] = u
+		}
+		if cta.AttachmentFbid != "" && ctaURLByFBID[cta.AttachmentFbid] == "" {
+			ctaURLByFBID[cta.AttachmentFbid] = u
+		}
+		if cta.MessageId != "" && ctaURLByMsg[cta.MessageId] == "" {
+			ctaURLByMsg[cta.MessageId] = u
+		}
+	}
+	for _, item := range t.LSInsertAttachmentItem {
+		u := firstNonempty(
+			normalizeMetaLinkURL(item.DefaultActionUrl),
+			ctaURLByID[item.DefaultCtaId],
+			ctaURLByID[item.AttachmentCta1Id],
+			ctaURLByID[item.AttachmentCta2Id],
+			ctaURLByID[item.AttachmentCta3Id],
+		)
+		if u == "" {
+			continue
+		}
+		if item.AttachmentFbid != "" && ctaURLByFBID[item.AttachmentFbid] == "" {
+			ctaURLByFBID[item.AttachmentFbid] = u
+		}
+		if item.MessageId != "" && ctaURLByMsg[item.MessageId] == "" {
+			ctaURLByMsg[item.MessageId] = u
+		}
+	}
+	msgTextURL := make(map[string]string)
+	for _, m := range t.LSInsertMessage {
+		if m.MessageId != "" && m.Text != "" {
+			if u := extractURLFromBlob(m.Text); u != "" {
+				msgTextURL[m.MessageId] = u
+			}
+		}
+	}
+	for _, m := range t.LSUpsertMessage {
+		if m.MessageId != "" && m.Text != "" && msgTextURL[m.MessageId] == "" {
+			if u := extractURLFromBlob(m.Text); u != "" {
+				msgTextURL[m.MessageId] = u
+			}
+		}
+	}
+	for _, m := range t.LSDeleteThenInsertMessage {
+		if m.MessageId != "" && m.Text != "" && msgTextURL[m.MessageId] == "" {
+			if u := extractURLFromBlob(m.Text); u != "" {
+				msgTextURL[m.MessageId] = u
+			}
+		}
+	}
+	resolveXMALinkURL := func(actionURL, playableURL, playableFallback, xmaDataclass, attFBID, msgID string, defaultCtaID, cta1, cta2, cta3, targetID int64) string {
+		u := firstNonempty(
+			normalizeMetaLinkURL(actionURL),
+			ctaURLByID[defaultCtaID],
+			ctaURLByID[cta1],
+			ctaURLByID[cta2],
+			ctaURLByID[cta3],
+			ctaURLByFBID[attFBID],
+			ctaURLByMsg[msgID],
+			extractURLFromBlob(xmaDataclass),
+			normalizeMetaLinkURL(playableURL),
+			normalizeMetaLinkURL(playableFallback),
+			msgTextURL[msgID],
+		)
+		if u == "" && targetID > 0 {
+			u = fmt.Sprintf("https://www.facebook.com/%d", targetID)
+		}
+		return u
 	}
 
 	for _, att := range t.LSInsertStickerAttachment {
@@ -890,13 +1150,36 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		preview := firstNonempty(att.PreviewUrlLarge, att.PreviewUrl, att.PreviewUrlFallback, att.PlayableUrl, att.PlayableUrlFallback)
 		mime := firstNonempty(att.PlayableUrlMimeType, att.AttachmentMimeType, att.PreviewUrlMimeType)
 		kind := classifyAttachmentKind(att.AttachmentType, mime, att.Filename, url, preview)
+		if kind == "video" {
+			url = firstNonempty(att.PlayableUrl, att.PlayableUrlFallback)
+		}
 		addAtt(att.MessageId, kind, url, preview, att.Filename)
 	}
 	for _, att := range t.LSInsertAttachment {
+		img := firstNonempty(att.ImageUrl, att.ImageUrlFallback, att.PreviewUrl, att.PreviewUrlFallback)
+		header := strings.TrimSpace(att.HeaderTitle)
+		title := firstNonempty(att.TitleText, att.BodyText, att.DescriptionText)
+		subtitle := firstNonempty(att.SubtitleText, att.SourceText, att.HeaderSubtitleText, att.AttributionAppName)
+		resolvedLink := resolveXMALinkURL(
+			att.ActionUrl, att.PlayableUrl, att.PlayableUrlFallback, "",
+			att.AttachmentFbid, att.MessageId,
+			att.DefaultCtaId, att.AttachmentCta1Id, att.AttachmentCta2Id, att.AttachmentCta3Id,
+			att.TargetId,
+		)
+		directMedia := att.AttachmentType == table.AttachmentTypeVideo || att.AttachmentType == table.AttachmentTypeImage || att.AttachmentType == table.AttachmentTypeAnimatedImage
+		isRichLink := att.HasXma || !directMedia && (resolvedLink != "" || header != "" || (title != "" && (subtitle != "" || att.TargetId > 0)))
+		if isRichLink {
+			headerAvatar := firstNonempty(att.HeaderImageUrl, att.HeaderImageUrlFallback)
+			addRichAtt(att.MessageId, "link", resolvedLink, img, firstNonempty(title, att.Filename), subtitle, header, headerAvatar)
+			continue
+		}
 		url := firstNonempty(att.PlayableUrl, att.PlayableUrlFallback, att.ImageUrl, att.ImageUrlFallback, att.PreviewUrl, att.PreviewUrlFallback)
 		preview := firstNonempty(att.ImageUrl, att.ImageUrlFallback, att.PreviewUrl, att.PreviewUrlFallback, att.PlayableUrl, att.PlayableUrlFallback)
 		mime := firstNonempty(att.PlayableUrlMimeType, att.AttachmentMimeType, att.PreviewUrlMimeType)
 		kind := classifyAttachmentKind(att.AttachmentType, mime, att.Filename, url, preview)
+		if kind == "video" {
+			url = firstNonempty(att.PlayableUrl, att.PlayableUrlFallback)
+		}
 		addAtt(att.MessageId, kind, url, preview, firstNonempty(att.Filename, att.TitleText))
 	}
 	for _, att := range t.LSInsertXmaAttachment {
@@ -923,13 +1206,21 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 			continue
 		}
 		img := firstNonempty(att.PreviewUrlLarge, att.ImageUrl, att.ImageUrlFallback, att.PreviewUrl, att.PreviewUrlFallback)
-		target := firstNonempty(att.ActionUrl, att.PlayableUrl, att.PlayableUrlFallback, img)
-		label := firstNonempty(att.TitleText, att.SubtitleText, att.BodyText)
+		target := resolveXMALinkURL(
+			att.ActionUrl, att.PlayableUrl, att.PlayableUrlFallback, att.XmaDataclass,
+			att.AttachmentFbid, att.MessageId,
+			att.DefaultCtaId, att.AttachmentCta1Id, att.AttachmentCta2Id, att.AttachmentCta3Id,
+			att.TargetId,
+		)
+		title := firstNonempty(att.TitleText, att.CaptionBodyText, att.BodyText, att.DescriptionText)
+		subtitle := firstNonempty(att.SubtitleText, att.SourceText, att.HeaderSubtitleText, att.AttributionAppName)
+		header := strings.TrimSpace(att.HeaderTitle)
+		headerAvatar := firstNonempty(att.HeaderImageUrl, att.HeaderImageUrlFallback)
 		kind := "link"
-		if img != "" && att.ActionUrl == "" && att.PlayableUrl == "" {
+		if img != "" && target == "" && title == "" && subtitle == "" && header == "" && att.TargetId <= 0 {
 			kind = "image"
 		}
-		addAtt(att.MessageId, kind, target, img, label)
+		addRichAtt(att.MessageId, kind, target, img, firstNonempty(title, subtitle), subtitle, header, headerAvatar)
 	}
 
 	ranges := make(map[int64]bool, len(t.LSInsertNewMessageRange))
@@ -939,6 +1230,15 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 	for _, m := range t.LSInsertMessage {
 		if m.SenderId > 0 {
 			missingContacts = append(missingContacts, m.SenderId)
+		}
+		if info := callByMsg[m.MessageId]; info != nil && info.State == "ongoing" &&
+			!historical && !ranges[m.ThreadKey] && !m.IsUnsent && m.SenderId > 0 && m.SenderId != w.getUserID() {
+			w.mu.RLock()
+			pub, ok := resolvePublicID(strconv.FormatInt(m.ThreadKey, 10))
+			w.mu.RUnlock()
+			if ok {
+				w.recordAndEmitIncomingCall(pub, m.MessageId, strconv.FormatInt(m.SenderId, 10), waTypes.JID{}, info.Mode, "", normalizeTimestampMs(m.TimestampMs), false)
+			}
 		}
 		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, historical || ranges[m.ThreadKey], m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId])
 	}
@@ -1430,8 +1730,23 @@ func (w *worker) emitPlainFull(thread int64, id string, sender int64, text strin
 	// The encrypted channel owns encrypted content; LS placeholders are not messages.
 	// Exception: active pre-cutover open-thread pagination (including 1:1 DM where OpenThreadID == ThreadJID).
 	if kind.IsWhatsApp() && !cutover {
-		w.mu.Unlock()
-		return
+		// A completed RTC card can arrive only on LS. Never forward its
+		// placeholder body or create a second thread for the LS source ID.
+		if call != nil && !isUnsent && (call.State == "ended" || call.State == "missed" || call.State == "rejected") {
+			if peer := w.metadata[key].peerID; peer != "" && !w.metadata[key].route {
+				key = peer
+			}
+			if w.metadata[key].route {
+				kind = w.kinds[key]
+				text, attachments = fallbackText, nil
+			} else {
+				w.mu.Unlock()
+				return
+			}
+		} else {
+			w.mu.Unlock()
+			return
+		}
 	}
 	if w.metadata == nil {
 		w.metadata = make(map[string]threadMetadata)
@@ -1724,6 +2039,13 @@ func (w *worker) extractE2EEMessageDetailed(ctx context.Context, message any) ex
 		if img := content.GetImageMessage(); img != nil {
 			var attachments []map[string]any
 			if imgTransport, err := img.Decode(); err == nil && imgTransport != nil {
+				tr := imgTransport.GetIntegral().GetTransport()
+				if ctx.Value(galleryPageKey{}) == true || tr.GetIntegral().GetDirectPath() != "" || archiveMediaPaths(ctx)[tr.GetAncillary().GetObjectID()] != "" || tr.GetAncillary().GetThumbnail().GetDownloadableThumbnail() != nil {
+					att := w.galleryAttachment(ctx, tr, false)
+					if att != nil {
+						return extractedE2EE{text: firstNonempty(img.GetCaption().GetText(), "[Hình ảnh]"), attachments: []map[string]any{att}}
+					}
+				}
 				dataURL := w.downloadE2EETransportDataURL(
 					ctx,
 					imgTransport.GetIntegral().GetTransport(),
@@ -1739,11 +2061,18 @@ func (w *worker) extractE2EEMessageDetailed(ctx context.Context, message any) ex
 			return extractedE2EE{text: firstNonempty(caption, "[Hình ảnh]"), attachments: attachments}
 		}
 		if stk := content.GetStickerMessage(); stk != nil {
+			if ctx.Value(galleryPageKey{}) == true {
+				return extractedE2EE{skip: true}
+			}
 			var attachments []map[string]any
 			if stkTransport, err := stk.Decode(); err == nil && stkTransport != nil {
 				rfID := stkTransport.GetAncillary().GetReceiverFetchID()
 				if rfID == "369239263222822" || rfID == "369239343222814" || rfID == "369239383222810" {
 					return extractedE2EE{text: "👍"}
+				}
+				if att := w.galleryAttachment(ctx, stkTransport.GetIntegral().GetTransport(), false); att != nil {
+					att["kind"], att["name"] = "sticker", "Nhãn dán"
+					return extractedE2EE{text: "[Nhãn dán]", attachments: []map[string]any{att}}
 				}
 				stkURL := w.fetchCachedStickerURL(ctx, rfID)
 				if stkURL == "" {
@@ -1762,12 +2091,24 @@ func (w *worker) extractE2EEMessageDetailed(ctx context.Context, message any) ex
 			return extractedE2EE{text: "[Nhãn dán]", attachments: attachments}
 		}
 		if vid := content.GetVideoMessage(); vid != nil {
-			return extractedE2EE{text: firstNonempty(vid.GetCaption().GetText(), "[Video]")}
+			result := extractedE2EE{text: firstNonempty(vid.GetCaption().GetText(), "[Video]")}
+			if decoded, err := vid.Decode(); err == nil && decoded != nil {
+				if att := w.galleryAttachment(ctx, decoded.GetIntegral().GetTransport(), true); att != nil {
+					result.attachments = []map[string]any{att}
+				}
+			}
+			return result
 		}
 		if content.GetAudioMessage() != nil {
 			return extractedE2EE{text: "[Tin nhắn thoại]"}
 		}
 		if doc := content.GetDocumentMessage(); doc != nil {
+			if decoded, err := doc.Decode(); err == nil && decoded != nil {
+				name := firstNonempty(doc.GetFileName(), "Tệp đính kèm")
+				if att := w.galleryDocument(ctx, decoded.GetIntegral().GetTransport(), name); att != nil {
+					return extractedE2EE{text: "[Tệp] " + name, attachments: []map[string]any{att}}
+				}
+			}
 			if fn := doc.GetFileName(); fn != "" {
 				return extractedE2EE{text: "[Tệp] " + fn}
 			}
@@ -1801,22 +2142,79 @@ func (w *worker) extractE2EEMessageDetailed(ctx context.Context, message any) ex
 			}
 			var linkURL string
 			for _, cta := range ext.GetCtas() {
-				if u := firstNonempty(cta.GetNativeURL(), cta.GetActionURL()); strings.HasPrefix(u, "http") {
+				if u := firstNonempty(
+					normalizeMetaLinkURL(cta.GetActionURL()),
+					normalizeMetaLinkURL(cta.GetNativeURL()),
+					extractURLFromBlob(cta.GetActionContentBlob()),
+				); u != "" {
 					linkURL = u
 					break
 				}
 			}
-			label := firstNonempty(ext.GetTitleText(), ext.GetSubtitleText())
+			if linkURL == "" {
+				linkURL = firstNonempty(
+					extractURLFromBlob(ext.GetXmaDataclass()),
+					extractURLFromBlob(ext.GetMessageText()),
+				)
+			}
+			if linkURL == "" {
+				if tid := strings.TrimSpace(ext.GetTargetID()); tid != "" && reDigitsOnly.MatchString(tid) {
+					linkURL = "https://www.facebook.com/" + tid
+				}
+			}
+			header := strings.TrimSpace(ext.GetHeaderTitle())
+			title := firstNonempty(ext.GetTitleText(), ext.GetOverlayTitle())
+			subtitle := firstNonempty(ext.GetSubtitleText(), ext.GetHeaderSubtitle(), ext.GetOverlayDescription())
+			decodeSubImg := func(sp *waCommon.SubProtocol, maxBytes int) string {
+				if sp == nil || len(sp.GetPayload()) == 0 {
+					return ""
+				}
+				var tr waMediaTransport.ImageTransport
+				if proto.Unmarshal(sp.GetPayload(), &tr) != nil || tr.GetIntegral() == nil {
+					return ""
+				}
+				if ctx.Value(galleryPageKey{}) == true {
+					return ""
+				}
+				if att := w.galleryAttachment(ctx, tr.GetIntegral().GetTransport(), false); att != nil {
+					return firstNonempty(att["preview_url"].(string), att["url"].(string))
+				}
+				return w.downloadE2EETransportDataURLWithCap(
+					ctx,
+					tr.GetIntegral().GetTransport(),
+					whatsmeow.MediaImage,
+					"image/jpeg",
+					nil,
+					maxBytes,
+				)
+			}
+			var previewImg string
+			for _, p := range ext.GetPreviews() {
+				if previewImg = decodeSubImg(p, 180*1024); previewImg != "" {
+					break
+				}
+			}
+			headerAvatar := decodeSubImg(ext.GetHeaderImage(), 48*1024)
 			var attachments []map[string]any
-			if linkURL != "" {
-				attachments = append(attachments, map[string]any{
+			if linkURL != "" || previewImg != "" || title != "" || header != "" {
+				item := map[string]any{
 					"kind":        "link",
 					"url":         linkURL,
-					"preview_url": linkURL,
-					"name":        firstNonempty(label, linkURL),
-				})
+					"preview_url": firstNonempty(previewImg, linkURL),
+					"name":        firstNonempty(title, subtitle, linkURL),
+				}
+				if subtitle != "" {
+					item["subtitle"] = subtitle
+				}
+				if header != "" {
+					item["header"] = header
+				}
+				if headerAvatar != "" {
+					item["header_avatar"] = headerAvatar
+				}
+				attachments = append(attachments, item)
 			}
-			body := firstNonempty(ext.GetMessageText(), label, linkURL, "[Liên kết]")
+			body := firstNonempty(ext.GetMessageText(), title, header, linkURL, "[Liên kết]")
 			return extractedE2EE{text: body, attachments: attachments}
 		case *waArmadilloApplication.Armadillo_Content_ImageGalleryMessage_:
 			var attachments []map[string]any
@@ -1825,6 +2223,10 @@ func (w *worker) extractE2EEMessageDetailed(ctx context.Context, message any) ex
 				perImageRawCap := max(min(maxInlineRawMediaBytes, (maxGalleryDataURLBytes*3/4)/len(images)), 96*1024)
 				totalBytes := 0
 				for _, img := range images {
+					if att := w.galleryAttachment(ctx, img.GetIntegral().GetTransport(), false); att != nil {
+						attachments = append(attachments, att)
+						continue
+					}
 					if totalBytes >= maxGalleryDataURLBytes {
 						break
 					}
@@ -1996,7 +2398,7 @@ func (w *worker) emitE2EEMessageTo(ctx context.Context, e *events.FBMessage, his
 		event["historical"] = true
 	}
 	send(event)
-	if !historical && res.call != nil && res.call.State == "ongoing" {
+	if !historical && !msgOwn && res.call != nil && res.call.State == "ongoing" {
 		w.recordAndEmitIncomingCall(id, msgID, senderID, waTypes.JID{}, res.call.Mode, res.ongoingJoinURL, msgTS, false)
 	}
 }
@@ -2065,6 +2467,9 @@ func (w *worker) handleE2EEEvent(event any) {
 	switch e := event.(type) {
 	case *events.Connected:
 		w.e2eeConnected.Store(true)
+		if w.viewingEncrypted.Load() {
+			go w.updateViewingPresence()
+		}
 		w.e2eeReconnectTries.Store(0)
 		w.fullReconnectTries.Store(0)
 		w.e2eeLogoutRetried.Store(false)
@@ -2146,15 +2551,18 @@ func (w *worker) handleE2EEEvent(event any) {
 		w.mu.Unlock()
 	case *events.FBMessage:
 		w.emitE2EE(e)
+	case *events.Receipt:
+		w.emitEncryptedReceipt(e)
 	case *events.ChatPresence:
 		if !e.IsFromMe && e.Chat.User != "" && e.Sender.User != "" {
 			senderKey := e.Sender.User
 			w.mu.RLock()
 			senderName := firstNonempty(w.contacts[senderKey].name, builtinContactName(senderKey), senderKey)
+			threadID := w.publicChatID(e.Chat.User)
 			w.mu.RUnlock()
 			emit(map[string]any{
 				"event":     "typing",
-				"thread_id": e.Chat.User,
+				"thread_id": threadID,
 				"sender":    senderName,
 				"sender_id": senderKey,
 				"active":    e.State == waTypes.ChatPresenceComposing,
@@ -2165,11 +2573,24 @@ func (w *worker) handleE2EEEvent(event any) {
 	case *events.CallOfferNotice:
 		w.handleCallOfferNoticeEvent(e)
 	case *events.CallTerminate:
-		w.handleCallEndMeta(e.BasicCallMeta)
+		reason := "remote_ended"
+		switch strings.ToLower(e.Reason) {
+		case "timeout", "missed":
+			reason = "missed"
+		case "reject", "rejected", "declined":
+			reason = "rejected"
+		}
+		w.handleCallEndMeta(e.BasicCallMeta, reason)
 	case *events.CallReject:
-		w.handleCallEndMeta(e.BasicCallMeta)
+		w.handleCallEndMeta(e.BasicCallMeta, "rejected")
 	case *events.CallAccept:
-		w.handleCallEndMeta(e.BasicCallMeta)
+		// Accept from our WebView also reaches the messaging connection.
+		w.callBridgeMu.Lock()
+		answeredHere := e.CallID != "" && (w.embeddedCallID == e.CallID || (w.callBridge != nil && w.callBridge.callID == e.CallID))
+		w.callBridgeMu.Unlock()
+		if !answeredHere {
+			w.handleCallEndMeta(e.BasicCallMeta, "answered_elsewhere")
+		}
 	case *events.UndecryptableMessage:
 		status("Có tin Messenger chưa giải mã được; lịch sử cũ có thể cần khôi phục riêng.")
 	}

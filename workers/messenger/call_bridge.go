@@ -167,7 +167,7 @@ func (b *messengerCallBridge) acceptFrame(payload string) {
 		Kind string `json:"kind"`
 		Data string `json:"b64"`
 	}
-	if len(payload) > 3<<20 || json.Unmarshal([]byte(payload), &frame) != nil {
+	if len(payload) > 4<<20 || json.Unmarshal([]byte(payload), &frame) != nil {
 		return
 	}
 	kind := 0
@@ -420,7 +420,7 @@ func (b *messengerCallBridge) launch(ctx context.Context, dataDir, accountID str
 func (b *messengerCallBridge) close() {
 	b.closeOnce.Do(func() {
 		if b.tools != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = b.control(ctx, "hangup()")
 			_ = b.tools.call(ctx, "Browser.close", map[string]any{}, "", nil)
 			cancel()
@@ -493,7 +493,11 @@ func (w *worker) openCall(c command) {
 	w.callLaunchMu.Lock()
 	defer w.callLaunchMu.Unlock()
 	userID := w.getUserID()
+	listening := c.Cmd == "listen_calls"
 	failCall := func() {
+		if listening {
+			return
+		}
 		emit(map[string]any{"event": "call_status", "ok": false, "call_id": c.CallID, "thread_id": c.ThreadID, "mode": c.Mode, "state": "failed", "muted": false, "camera_enabled": false, "screen_sharing": false, "remote_video_url": "", "local_video_url": "", "detail": "Không kết nối được cuộc gọi Messenger trong ChatHub.", "message": "Không kết nối được cuộc gọi Messenger trong ChatHub."})
 	}
 	if w.baseContext().Err() != nil || (c.AccountID != "" && !accountMatches(c.AccountID, userID)) {
@@ -502,7 +506,7 @@ func (w *worker) openCall(c command) {
 	}
 	w.mu.RLock()
 	ck := w.sessionCookies
-	incoming := false
+	incoming := c.Incoming
 	if c.CallID == "" {
 		for _, active := range w.activeCalls {
 			if active.threadID == c.ThreadID {
@@ -522,13 +526,28 @@ func (w *worker) openCall(c command) {
 		failCall()
 		return
 	}
-	targetURL, err := w.resolveCallURL(c.ThreadID, c.CallURL)
-	if err != nil {
-		failCall()
-		return
+	embedded := os.Getenv("CHATHUB_EMBEDDED_CALL") == "1" && w.callLauncher == nil
+	targetURL := "https://www.facebook.com/"
+	if listening {
+		w.callBridgeMu.Lock()
+		busy := w.embeddedCallID != ""
+		w.callBridgeMu.Unlock()
+		if !embedded || busy {
+			return
+		}
+	} else if embedded && c.Incoming && strings.HasPrefix(c.CallID, "web-") && c.ThreadID == c.CallID {
+		// The open WebView owns this invitation. Rust answers it in place.
+		w.stopCallBridgeLocked("replaced")
+	} else {
+		var err error
+		targetURL, err = w.resolveCallURL(c.ThreadID, c.CallURL)
+		if err != nil {
+			failCall()
+			return
+		}
+		w.stopCallBridgeLocked("replaced")
 	}
-	w.stopCallBridgeLocked("replaced")
-	if os.Getenv("CHATHUB_EMBEDDED_CALL") == "1" && w.callLauncher == nil {
+	if embedded {
 		callID := c.CallID
 		if callID == "" {
 			callID = "chathub-" + strconv.FormatInt(time.Now().UnixNano(), 10)
@@ -555,12 +574,15 @@ func (w *worker) openCall(c command) {
 				})
 			}
 		}
-		w.callBridgeMu.Lock()
-		w.embeddedCallID = callID
-		w.embeddedThreadID = c.ThreadID
-		w.callBridgeMu.Unlock()
+		if !listening {
+			w.callBridgeMu.Lock()
+			w.embeddedCallID = callID
+			w.embeddedThreadID = c.ThreadID
+			w.callBridgeMu.Unlock()
+		}
 		emit(map[string]any{
 			"event":      "mcall_host_open",
+			"listening":  listening,
 			"call_id":    callID,
 			"thread_id":  c.ThreadID,
 			"account_id": strconv.FormatInt(userID, 10),
@@ -657,16 +679,8 @@ func (w *worker) updateCallControl(c command, kind string) {
 	embThread := w.embeddedThreadID
 	w.callBridgeMu.Unlock()
 	if embID != "" && (c.CallID == "" || c.CallID == embID) && (c.ThreadID == "" || c.ThreadID == embThread) {
-		if kind == "screen" {
-			emit(map[string]any{
-				"event":     "call_status",
-				"ok":        true,
-				"call_id":   embID,
-				"thread_id": embThread,
-				"detail":    "Chia sẻ màn hình chưa được hỗ trợ trong cuộc gọi Messenger của ChatHub.",
-				"message":   "Chia sẻ màn hình chưa được hỗ trợ trong cuộc gọi Messenger của ChatHub.",
-			})
-		}
+		// The foreground WebView2 owns the display picker and passes the
+		// selected video directly to the embedded call host.
 		return
 	}
 	b := w.matchingBridge(c)
@@ -674,7 +688,7 @@ func (w *worker) updateCallControl(c command, kind string) {
 		return
 	}
 	if kind == "screen" {
-		b.status(true, "Chia sẻ màn hình chưa được hỗ trợ trong cuộc gọi Messenger của ChatHub.")
+		b.status(true, "Cần WebView2 để chọn màn hình chia sẻ trong Messenger.")
 		return
 	}
 	var expression string
@@ -809,7 +823,7 @@ func (w *worker) watchCallBridge(b *messengerCallBridge) {
 				continue
 			}
 			b.mu.Lock()
-			if b.state == "open" && (event.State == "connecting" || event.State == "ringing") {
+			if b.state == "open" && (event.State == "connecting" || event.State == "ringing" || event.State == "failed") {
 				b.mu.Unlock()
 				w.callLaunchMu.Unlock()
 				continue

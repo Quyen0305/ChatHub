@@ -47,6 +47,26 @@ export function attachHistory(
   let started = false;
   let startup = Promise.resolve();
   let busy = false;
+  let mediaJob;
+  let latestRequest = 0;
+  // Zalo pages are shared by all conversations of a type. Keep a short,
+  // account-local window so opening another gallery can reuse the same scan.
+  const galleryPages = new Map();
+  let galleryRows = 0;
+  let generation = 0;
+  function rememberPage(type, cursor, rows) {
+    const key = type + ':' + (cursor || '');
+    galleryRows -= galleryPages.get(key)?.rows.length || 0;
+    galleryPages.delete(key);
+    if (rows.length > 2000) return;
+    galleryPages.set(key, { rows, at: Date.now() });
+    galleryRows += rows.length;
+    while (galleryRows > 2000 || galleryPages.size > 64) {
+      const oldest = galleryPages.keys().next().value;
+      galleryRows -= galleryPages.get(oldest).rows.length;
+      galleryPages.delete(oldest);
+    }
+  }
   let closed = false;
   let disconnectedAt = 0;
   let lastBackfillAt = 0;
@@ -66,7 +86,7 @@ export function attachHistory(
         abandoned.set(type, Date.now());
         reject(new Error('History timeout'));
       }, Math.max(1, waitMs));
-      pending.set(type, { resolve, reject, timer });
+      pending.set(type, { resolve, reject, timer, cursor });
       try {
         api.listener.requestOldMessages(type, cursor);
       } catch (e) {
@@ -87,6 +107,7 @@ export function attachHistory(
     if (request) {
       clearTimeout(request.timer);
       pending.delete(type);
+      rememberPage(type, request.cursor, messages);
       request.resolve(messages);
     } else {
       for (const message of messages) receive(message);
@@ -94,6 +115,9 @@ export function attachHistory(
   }
 
   function reset() {
+    generation++;
+    galleryPages.clear();
+    galleryRows = 0;
     // Transport reconnect is still the same login. Track gap duration for bounded catch-up backfill.
     if (started && !closed && !disconnectedAt) {
       disconnectedAt = Date.now();
@@ -177,7 +201,94 @@ export function attachHistory(
     }
   }
 
+  // A full local page can straddle missing server messages. Walk both histories
+  // independently for the gallery, without advancing the chat's scroll cursor.
+  async function loadMedia(c, job) {
+    const active = () => !closed && job.request === latestRequest && job.generation === generation;
+    const finish = (fields) => emit({
+      event: 'history_page', thread_id: c.thread_id, request_id: c.request_id, ...fields,
+    });
+    const deliver = (m) => receive(m, { history_page: true, request_id: c.request_id });
+    if (!c.cursor) {
+      const query = { ...c, limit:300 };
+      const cached = cache()?.page(query);
+      const phone = await archive()?.page(query);
+      if (!active()) return;
+      const rows = [...(phone?.messages || []), ...(cached?.messages || [])]
+        .filter(m => matchesBoundary(m, c)).sort((a, b) => compareMsg(b, a));
+      const ids = new Set();
+      let last;
+      for (const row of rows) {
+        const id = String(row.data.msgId);
+        if (ids.size >= query.limit && !ids.has(id)) break;
+        ids.add(id);
+        deliver(row);
+        last = row.data;
+      }
+      if (last) {
+        const more = cached?.has_more || phone?.has_more || rows.some(m => !ids.has(String(m.data.msgId)));
+        finish({ before: Number(last.ts), reference_id: String(last.msgId), has_more: true, cursor: more ? '' : 'server' });
+        return;
+      }
+    }
+    await startup;
+    let cursor = c.cursor?.split(':')[1] || null;
+    const deadline = Date.now() + 90000;
+    for (let n = 0; n < 10 && Date.now() < deadline; n++) {
+      if (!active()) return;
+      const cached = galleryPages.get(c.thread_type + ':' + (cursor || ''));
+      let rows;
+      if (cached && Date.now() - cached.at < (cursor ? 300000 : 15000)) {
+        rows = cached.rows;
+      } else {
+        try {
+          rows = await page(c.thread_type, cursor, Math.min(timeoutMs, deadline - Date.now()));
+        } catch (err) {
+          if (!active()) return;
+          // Keep progress across intervening pages that belong to other chats.
+          if (n && cursor) {
+            finish({before:c.before,cursor:'server:'+cursor,has_more:true});
+            return;
+          }
+          throw err;
+        }
+      }
+      if (!active()) return;
+      if (!rows.length) {
+        finish(phonePending()
+          ? { error: 'Đang đồng bộ lịch sử điện thoại. Hãy tải tiếp khi đồng bộ xong.' }
+          : { has_more: false });
+        return;
+      }
+      // The cursor is shared across chats. Ignore system entries without a
+      // usable ID and a repeated boundary, but still deliver all older rows.
+      const valid = rows.filter(m => /^[1-9]\d{0,39}$/.test(String(m?.data?.msgId || '')));
+      const older = cursor ? valid.filter(m => BigInt(m.data.msgId) < BigInt(cursor)) : valid;
+      if (!older.length) {
+        if (!valid.length) {
+          galleryPages.delete(c.thread_type + ':' + (cursor || ''));
+          finish({error:'Zalo chưa trả về mốc tải ảnh hợp lệ. Hãy thử lại.'});
+        } else if (valid.every(m => String(m.data.msgId) === cursor)) {
+          finish({has_more:false});
+        } else {
+          galleryPages.delete(c.thread_type + ':' + (cursor || ''));
+          finish({error:'Zalo chưa trả thêm tin cũ. Hãy thử lại.'});
+        }
+        return;
+      }
+      const next = older.map(m => String(m.data.msgId)).reduce((a,b) => BigInt(a)<BigInt(b)?a:b);
+      cursor = next;
+      const matches = older.filter(m => String(m.threadId) === c.thread_id);
+      if (matches.length) {
+        for (const message of matches) deliver(message);
+        break;
+      }
+    }
+    finish({ before: c.before, cursor: 'server:' + cursor, has_more: true });
+  }
+
   async function load(c) {
+    const media = String(c.request_id).startsWith('media-');
     let local;
     const merged = [];
     const deliver = (message) =>
@@ -238,10 +349,17 @@ export function attachHistory(
       !Number.isSafeInteger(c.before) ||
       c.before <= 0 ||
       c.before > Date.now() + 86_400_000 ||
-      (c.cursor && !/^\d{1,40}$/.test(c.cursor))
+      (c.cursor && !(media ? /^server(:\d{1,40})?$/ : /^\d{1,40}$/).test(c.cursor))
     ) {
       finish({ error: 'Yêu cầu lịch sử Zalo không hợp lệ.' });
       return;
+    }
+    // A released gallery can still have one untagged socket response in
+    // flight. Drain that response before issuing another request.
+    const request = ++latestRequest;
+    if (mediaJob) {
+      await mediaJob.finished.catch(() => {});
+      if (closed || request !== latestRequest) return;
     }
     if (busy) {
       finish({ error: 'Zalo đang tải lịch sử. Chờ một chút để tải tiếp.' });
@@ -249,6 +367,17 @@ export function attachHistory(
     }
     busy = true;
     try {
+      if (media) {
+        const job = { generation, request };
+        mediaJob = job;
+        job.finished = loadMedia(c, job);
+        try {
+          await job.finished;
+        } finally {
+          if (mediaJob === job) mediaJob = undefined;
+        }
+        return;
+      }
       let cached;
       let phone;
       try {
@@ -374,8 +503,12 @@ export function attachHistory(
       } else {
         finish({ before: c.before, cursor: cursor || '', has_more: true });
       }
-    } catch {
-      finish({ error: 'Chưa lấy được trang lịch sử Zalo tiếp theo. Các tin đang xem được giữ nguyên.' });
+    } catch (err) {
+      if (media && request !== latestRequest) return;
+      const timeout = err?.message === 'History timeout' || err?.message === 'History stream unavailable';
+      finish({ error: media && timeout
+        ? 'Zalo phản hồi chậm. Ảnh đã tải vẫn xem được. Hãy thử tiếp sau ít giây.'
+        : 'Chưa lấy được trang lịch sử Zalo tiếp theo. Các tin đang xem được giữ nguyên.' });
     } finally {
       busy = false;
     }

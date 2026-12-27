@@ -788,12 +788,14 @@ test('Phase 2 video 1:1 call negotiates H.264 PT=97, forwards video_stream_ready
     call_id: '987654',
     remote_video_url: 'http://127.0.0.1:44123/remote?token=abc',
     local_video_url: 'https://evil.example/local',
+    screen_video_url: 'http://127.0.0.1:44123/screen?token=abc',
     camera_enabled: true,
     screen_sharing: false,
   });
   const streamEv = f.emitted.find((e) => e.event === 'call_status' && e.remote_video_url === 'http://127.0.0.1:44123/remote?token=abc');
   assert.ok(streamEv);
   assert.equal(streamEv.local_video_url, '');
+  assert.equal(streamEv.screen_video_url, 'http://127.0.0.1:44123/screen?token=abc');
 
   // Camera toggle and screen share forward to engine and Zalo HTTP signaling.
   assert.equal(await f.signaling.setCallCamera({ call_id: '987654', enabled: false }), true);
@@ -803,6 +805,13 @@ test('Phase 2 video 1:1 call negotiates H.264 PT=97, forwards video_stream_ready
   assert.equal(await f.signaling.setCallScreenShare({ call_id: '987654', enabled: true }), true);
   assert.ok(f.engines[0].commands.some((c) => c.cmd === 'set_screen_share' && c.enabled === true));
   assert.ok(f.httpCalls.some((c) => c.path === '/api/voicecall/requestsharescreen' && c.body.status === 1));
+  await f.signaling.setCallCamera({ call_id: '987654', enabled: true });
+  const both = f.emitted.filter(e => e.event === 'call_status').at(-1);
+  assert.ok(both.screen_sharing && both.camera_enabled);
+  assert.equal(both.screen_video_url, streamEv.screen_video_url);
+  await f.signaling.setCallScreenShare({ call_id: '987654', enabled: false });
+  const stopped = f.emitted.filter(e => e.event === 'call_status').at(-1);
+  assert.ok(!stopped.screen_sharing && stopped.camera_enabled);
   assert.ok(f.engines[0].commands.some((c) => c.cmd === 'start_session' && c.local_ssrc === 1111));
   assertNoSecretLeak(f.emitted);
 });

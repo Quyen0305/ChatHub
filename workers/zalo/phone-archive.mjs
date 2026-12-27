@@ -246,11 +246,12 @@ export async function openPhoneArchive(
           extra = JSON.parse(row.attach || '{}');
         } catch {}
       }
-      const rawAttachList = Array.isArray(extra.attachs) ? extra.attachs.filter(Boolean) : [];
+      const rawAttachList = (Array.isArray(extra) ? extra : Array.isArray(extra?.attachs) ? extra.attachs : []).filter(Boolean);
       const attach =
-        extra.attach ||
+        extra?.attach ||
         rawAttachList[0] ||
-        (extra && typeof extra === 'object' && (extra.action || extra.calltype !== undefined || extra.callType !== undefined)
+        (extra && typeof extra === 'object' && (extra.action || extra.calltype !== undefined || extra.callType !== undefined ||
+          extra.href || extra.hdUrl || extra.normalUrl || extra.oriUrl || extra.thumb || extra.rawUrl)
           ? extra
           : null);
       const msgType = format === 1 ? types[Number(row.MsgType)] || 'unsupported' : String(row.type);
@@ -261,9 +262,10 @@ export async function openPhoneArchive(
       } else if (msgType === 'chat.undo' || msgType === 'chat.delete') {
         content = '[Tin nhắn đã được thu hồi]';
       } else if (attach) {
+        const extras = rawAttachList.filter(item => item !== attach && JSON.stringify(item) !== JSON.stringify(attach));
         content =
-          rawAttachList.length > 1 && typeof attach === 'object'
-            ? { ...attach, _extraAttachments: rawAttachList.slice(1) }
+          extras.length && typeof attach === 'object'
+            ? { ...attach, _extraAttachments: extras }
             : attach;
       } else {
         content = rawText || '[Tin nhắn có nội dung chưa hỗ trợ]';
@@ -285,7 +287,7 @@ export async function openPhoneArchive(
           ttl,
           msgType,
           content,
-          quote: extra.quote || undefined,
+          quote: extra?.quote || undefined,
         },
       };
     });

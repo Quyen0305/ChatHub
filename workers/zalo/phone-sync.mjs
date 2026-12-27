@@ -210,13 +210,20 @@ export function attachPhoneSync(
       imported_messages: candidate.messageCount || 0,
     });
     const skewBefore = Date.now() + CLOCK_SKEW_MS;
-    for (const thread of candidate.threads) {
+    const threads = [...candidate.threads];
+    const selectedIndex = selected ? threads.findIndex(t => t.id === selected.id && t.type === selected.type) : -1;
+    if (selectedIndex > 0) threads.unshift(...threads.splice(selectedIndex, 1));
+    for (let i = 0; i < threads.length; i += 4) {
       if (closed) return;
-      const limit = selected?.id === thread.id && selected.type === thread.type ? 100 : 1;
-      const page = await candidate.page({ thread_id: thread.id, thread_type: thread.type, before: skewBefore, limit });
-      if (closed) return;
-      for (const message of page.messages) receive(message);
-      emit({ event: 'history_available', thread_id: thread.id, thread_type: thread.type });
+      await Promise.all(threads.slice(i, i + 4).map(async thread => {
+        const limit = selected?.id === thread.id && selected.type === thread.type ? 100 : 1;
+        const page = await candidate.page({ thread_id: thread.id, thread_type: thread.type, before: skewBefore, limit });
+        if (closed || archive !== candidate) return;
+        for (const message of page.messages) receive(message);
+        emit({ event: 'history_available', thread_id: thread.id, thread_type: thread.type });
+      }));
+      if (closed || archive !== candidate) return;
+      if (i % 32 === 28 && i + 4 < threads.length) await new Promise(resolve => setImmediate(resolve));
     }
     importedThreads = candidate.threads.length;
     importedMessages = candidate.messageCount || 0;
@@ -374,7 +381,7 @@ export function attachPhoneSync(
     } catch (e) {
       if (closed || state === 'importing' || state === 'done') return;
       if (state === 'preparing') {
-        fail('Chưa khởi động được bộ đọc bản sao; cần Zalo PC tương thích cài trên máy.', {
+        fail('Không mở được bộ đọc bản sao điện thoại. Hãy giải nén lại toàn bộ ChatHub Portable.', {
           stage: 'failed',
           reason: 'DECODER_UNAVAILABLE',
           can_retry: true,

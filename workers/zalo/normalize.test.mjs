@@ -1,6 +1,28 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeMessage, normalizeReaction, validateSend, validateAccount, withDeadline } from './normalize.mjs';
+import { normalizeMessage, normalizeReaction, normalizeMuteList, validateSend, validateAccount, withDeadline } from './normalize.mjs';
+
+test('photo preserves the separate params.hd copy and can use it without a thumbnail',()=>{
+  const hd='https://photo-stal-6.zadn.vn/gr/photo.jxl';
+  const content={href:'https://f15-zpg-r.zdn.vn/a.jpg',params:JSON.stringify({hd})};
+  const photo=()=>normalizeMessage({threadId:'42',type:0,data:{msgId:'13',msgType:'chat.photo',content}}).attachments[0];
+  assert.equal(photo().hd_url,hd);
+  delete content.href;
+  assert.equal(photo().url,hd);
+});
+
+test('Zalo mute snapshots distinguish expired, indefinite, timed and malformed entries',()=>{
+  const now=1700000000000;
+  const rows=normalizeMuteList({chatEntries:[
+    {id:'42',startTime:1700000000,duration:3600},
+    {id:'43',startTime:now-3600000,duration:3600},
+    {id:'44',duration:42}
+  ],groupChatEntries:[{id:'99',duration:-1}]},now);
+  assert.equal(rows.size,2);
+  assert.equal(rows.get('0:42').mute_until,now+3600000);
+  assert.equal(rows.get('1:99').mute_until,-1);
+  assert.equal(normalizeMuteList({chatEntries:[]}),null);
+});
 
 test('preserves real IDs and Vietnamese content, keeps group routing', () => {
   const m = normalizeMessage({type:1, threadId:'42', isSelf:false, data:{msgId:'123',uidFrom:'7',dName:'An',content:'Xin chào 👋',ts:'123456'}});
@@ -215,10 +237,19 @@ test('message-store uses WAL+NORMAL, batches writes, accepts system uidFrom, pre
     3
   );
   assert.equal(store.markRecalled('50', 1, '4'), true);
+  store.close();
+  store = openMessageStore(root, '1001', { maxPerThread: 3 });
+  const replay = { type: 1, threadId: '50', data: { msgId: '4', uidFrom: '7', ts: 4000, msgType: 'webchat', content: 'm4' } };
+  assert.equal(store.put(replay), false);
+  assert.equal(store.recalledCopy(replay).data.msgType, 'chat.undo');
+  assert.equal(normalizeMessage(store.recalledCopy(replay)).recalled_text, 'm4');
+  assert.equal(store.markRecalled('50', 1, '4'), true);
+  assert.equal(normalizeMessage(store.recalledCopy(replay)).recalled_text, 'm4');
   const latest = store.latest();
   assert.equal(latest.length, 1);
   assert.equal(latest[0].data.msgId, '4');
   assert.equal(latest[0].data.content, '[Tin nhắn đã được thu hồi]');
+  assert.deepEqual([...store.startup()].map(m => m.data.msgId), ['4', '3', '2']);
 
   const page = store.page({ thread_id: '50', thread_type: 1, before: 5000, limit: 10 });
   const m2 = page.messages.find((m) => m.data.msgId === '2');
@@ -232,6 +263,12 @@ test('message-store uses WAL+NORMAL, batches writes, accepts system uidFrom, pre
     afterPrune.messages.map((m) => m.data.msgId),
     ['4', '3', '2']
   );
+  const ts = Date.now();
+  for (const msgId of ['9', '10']) {
+    store.put({ type: 0, threadId: '50', data: { msgId, ts, uidFrom: '50', msgType: 'webchat', content: 'https://example.org/' } });
+  }
+  store.put({ type: 0, threadId: '51', data: { msgId:'11', ts:ts-1000, ttl:1, msgType:'webchat', content:'expired' } });
+  assert.deepEqual([...store.startup()].map(m => m.data.msgId), ['10','9','4','3','2']);
 });
 
 test('worker subprocess handles cancel_login, offline retry_phone_sync zalo_sync event, and graceful shutdown', async (t) => {
@@ -708,4 +745,16 @@ test('sanitizeMediaUrl upgrades http Zalo CDN URLs to https, rejects relative/in
   assert.equal(isStartupCatchupMessage(now - 60_000, now, now), true);
   assert.equal(isStartupCatchupMessage(now - 500, now - 2_000, now), true);
   assert.equal(isStartupCatchupMessage(now + 100, now - 2_000, now), false);
+});
+test('Zalo read commands accept only incoming message data from the selected conversation', async () => {
+  const { seenMessageParams, normalizeReceipts } = await import('./normalize.mjs');
+  const data = { msgId: '112', cliMsgId: '2', uidFrom: '42', idTo: '1', msgType: 'webchat', ts: '1700000000000', st: 0, at: 0, cmd: 0 };
+  const message = { threadId: '42', type: 0, isSelf: false, data };
+  assert.deepEqual(seenMessageParams(message, '42', 0, '1'), data);
+  assert.equal(seenMessageParams(message, '43', 0, '1'), null);
+  assert.equal(seenMessageParams({...message, isSelf:true}, '42', 0, '1'), null);
+  assert.equal(seenMessageParams({...message, data:{...data, msgType:'chat.undo'}}, '42', 0, '1'), null);
+  const delivery = {threadId:'42', type:0, data:{msgId:'123', deliveredUids:['42'], seenUids:['42']}};
+  assert.equal(normalizeReceipts([delivery], 'read', '1')[0].sender_id, '42');
+  assert.equal(normalizeReceipts([delivery], 'delivered', '1')[0].status, 'delivered');
 });

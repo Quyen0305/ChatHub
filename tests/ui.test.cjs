@@ -26,6 +26,104 @@ before(async()=>{
 after(async()=>{await browser?.close();await new Promise(resolve=>server?.close(resolve));});
 async function loadFixture(){await page.evaluate(f=>{demoMode=false;state=f;selectedKey='messenger:fixture:42';renderUI(true);},fixture);}
 
+test('welcome, demo filters, unread clearing, and exit stay local',async()=>{
+  const tab=await browser.newPage({viewport:{width:920,height:600}});
+  const posts=[];
+  await tab.route('**/api/action',route=>{
+    posts.push(route.request().postDataJSON());
+    return route.fulfill({json:{ok:true}});
+  });
+  try {
+    await tab.goto(base);
+    assert.equal(await tab.locator('.arrival-actions button').count(),2);
+    assert.equal(await tab.locator('#composerBar').isVisible(),false);
+    assert.equal(await tab.locator('.ch-scene-plane').evaluate(el=>getComputedStyle(el).animationName),'chGlide');
+    await tab.locator('.arrival-demo').click();
+    assert.equal(await tab.locator('#composerBar').isVisible(),true);
+    await tab.locator('[data-list="group"]').click();
+    assert.deepEqual(await tab.locator('.thread-title').allTextContents(),['Nhóm thiết kế','Nhà mình']);
+    await tab.locator('[data-list="unread"]').click();
+    assert.equal(await tab.locator('.thread-item').count(),2);
+    await tab.locator('.thread-item').first().click();
+    assert.equal(await tab.locator('.thread-item').count(),1);
+    await tab.locator('.thread-item').click();
+    await tab.locator('[data-sidebar-action="reset"]').click();
+    assert.equal(await tab.locator('.thread-item').count(),8);
+    await tab.locator('#composeInput').fill('Chỉ trong bản mẫu');
+    await tab.locator('#sendBtn').click();
+    assert.equal(await tab.locator('.bubble-text').last().textContent(),'Chỉ trong bản mẫu');
+    await tab.locator('[data-header-action="exit-demo"]').click();
+    assert.equal(await tab.locator('.arrival').isVisible(),true);
+    assert.deepEqual(posts,[]);
+  } finally { await tab.close(); }
+});
+
+test('system and manual motion reduction stop decorative animations, including after reload',async()=>{
+  const tab=await browser.newPage({reducedMotion:'reduce'});
+  try {
+    await tab.goto(base);
+    const plane=tab.locator('.ch-scene-plane');
+    assert.equal(await plane.evaluate(el=>getComputedStyle(el).animationName),'none');
+    await tab.locator('#btnSettings').click();
+    assert.equal(await tab.locator('#toggleMotion').isDisabled(),true);
+    await tab.emulateMedia({reducedMotion:'no-preference'});
+    await tab.locator('#toggleMotion').click();
+    await tab.reload();
+    assert.equal(await plane.evaluate(el=>getComputedStyle(el).animationName),'none');
+    await tab.locator('.arrival-demo').click();
+    assert.equal(await tab.locator('#chatViewport').evaluate(el=>el.getAnimations().length),0);
+  } finally { await tab.close(); }
+});
+
+test('interaction volume and mute persist separately from notification audio',async()=>{
+  const tab=await browser.newPage();
+  try {
+    await tab.goto(base);
+    await tab.locator('#btnSettings').click();
+    await tab.locator('#effectsLevel').press('Home');
+    assert.equal(await tab.locator('#btnFeedback').getAttribute('aria-pressed'),'false');
+    await tab.locator('#effectsLevel').press('ArrowRight');
+    assert.equal(await tab.locator('#effectsLevelText').textContent(),'5%');
+    await tab.locator('#toggleEffects').click();
+    await tab.reload();
+    await tab.locator('.arrival-demo').click();
+    assert.deepEqual(await tab.evaluate(()=>[effectLevel, effectsEnabled, soundEnabled, notifAudioCtx]),[5,false,true,null]);
+    await tab.locator('#btnFeedback').click();
+    await tab.waitForFunction(()=>notifAudioCtx?.state==='running');
+    const first=await tab.evaluate(()=>lastFeedbackMs);
+    await tab.evaluate(()=>{renderUI();renderUI();});
+    assert.equal(await tab.evaluate(()=>lastFeedbackMs),first);
+    await tab.locator('#btnFeedback').click();
+    await tab.locator('#btnTheme').click();
+    assert.equal(await tab.evaluate(()=>lastFeedbackMs),first);
+    assert.ok(await tab.evaluate(()=>soundEnabled));
+  } finally { await tab.close(); }
+});
+
+test('settings check and install updates only on request', async()=>{
+  const tab=await browser.newPage(), requests=[];
+  await tab.route('**/api/action',route=>{
+    const body=route.request().postDataJSON();
+    if(body.action==='app_update') requests.push(body.op);
+    return route.fulfill({json:{ok:true}});
+  });
+  try {
+    await tab.goto(base);
+    await tab.evaluate(f=>{demoMode=false;state=f;state.update={current:'v1.0.0'};renderUI()},fixture);
+    await tab.locator('#btnSettings').click();
+    assert.equal(await tab.locator('[data-render-key="pop-update"] .popover-card-title').textContent(),'ChatHub v1.0.0');
+    const button=op=>tab.locator('[data-popover-action="update-'+op+'"]');
+    assert.equal(await button('download').count(),0);
+    await button('check').click();
+    await tab.evaluate(()=>{state.update.latest='1.0.1';renderSettingsPopover()});
+    await button('download').click();
+    await tab.evaluate(()=>{state.update.ready=true;renderSettingsPopover()});
+    await button('restart').click();
+    await tab.waitForLoadState('networkidle');
+    assert.deepEqual(requests,['check','download','restart']);
+  } finally {await tab.close()}
+});
+
 test('slow state reads never overlap and resume after completion',async()=>{
   const isolated=await browser.newPage();
   let calls=0,active=0,maxActive=0,release;
@@ -40,6 +138,24 @@ test('slow state reads never overlap and resume after completion',async()=>{
   }finally{release();await isolated.close();}
 });
 
+test('an older poll cannot undo an acknowledged action', async()=>{
+  const isolated=await browser.newPage();
+  let rev=1;
+  await isolated.route('**/api/state?*',route=>route.fulfill({json:{rev,threads:[]}}));
+  await isolated.route('**/api/action',route=>route.fulfill({json:{ok:true,rev:3}}));
+  try {
+    await isolated.goto(base+'?token=fixture');
+    await isolated.waitForFunction(()=>state.rev===1);
+    await isolated.evaluate(()=>apiPost({action:'set_notifications',enabled:true},{skipPoll:true}));
+    rev=2;
+    await isolated.evaluate(()=>pollState());
+    assert.equal(await isolated.evaluate(()=>state.rev),1);
+    rev=3;
+    await isolated.evaluate(()=>pollState());
+    await isolated.waitForFunction(()=>state.rev===3);
+  } finally { await isolated.close(); }
+});
+
 test('revisiting conversations requests the selected message buffer without losing draft',async()=>{
   await page.reload();await loadFixture();
   await page.locator('#composeInput').fill('Bản nháp giữ lại');
@@ -47,6 +163,7 @@ test('revisiting conversations requests the selected message buffer without losi
   await page.evaluate(()=>{selectThread('zalo:fixture:43');selectThread('messenger:fixture:42');});
   await page.waitForTimeout(100);
   assert.deepEqual(actions.slice(start).filter(a=>a.action==='select').map(a=>a.index),[1,0]);
+  assert.deepEqual(actions.slice(start).filter(a=>a.action==='select').map(a=>a.key),['zalo:fixture:43','messenger:fixture:42']);
   assert.equal(await page.locator('#composeInput').inputValue(),'Bản nháp giữ lại');
 });
 
@@ -64,12 +181,26 @@ test('PIN dialog masks input, clears submitted PIN and binds submission to dialo
   await loadFixture();
   await page.evaluate(()=>{state.auth={open:true,seq:9,platform:'messenger',history:true,instructions:'PIN giả để kiểm thử',submit_label:'Khôi phục lịch sử',fields:[{id:'pin',name:'PIN',type:'password',max_length:6,input_mode:'numeric'}]};renderUI();});
   const input=page.locator('[data-field-id="pin"]');
-  assert.equal(await input.getAttribute('type'),'password');
-  assert.equal(await input.getAttribute('maxlength'),'6');
-  await input.fill('012345');
+  const boxes=page.locator('.pin-otp-box');
+  assert.equal(await page.locator('.pin-otp-box[type=password][maxlength="1"]').count(),6);
+  await boxes.first().pressSequentially('012345');
+  assert.equal(await input.inputValue(),'012345');
+  await page.keyboard.press('Backspace');
+  assert.equal(await input.inputValue(),'01234');
+  await boxes.last().evaluate(el=>{
+    const clipboardData=new DataTransfer();
+    clipboardData.setData('text/plain','012 345');
+    el.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}));
+  });
+  assert.equal(await input.inputValue(),'012345');
+  await page.locator('.pin-toggle-btn').click();
+  assert.equal(await page.locator('.pin-otp-box[type=text]').count(),6);
+  await page.locator('.pin-toggle-btn').click();
+  assert.equal(await page.locator('.pin-otp-box[type=password]').count(),6);
   const sent=page.waitForRequest(r=>r.url().endsWith('/api/action')&&r.postDataJSON()?.action==='auth_submit');
   await page.locator('#authSubmitBtn').click();await sent;
   assert.equal(await input.inputValue(),'');
+  assert.ok(await boxes.evaluateAll(nodes=>nodes.every(box=>!box.value)));
   assert.deepEqual(actions.at(-1),{action:'auth_submit',seq:9,fields:{pin:'012345'}});
   await page.evaluate(()=>{state.auth.open=false;renderUI();});
   assert.equal(await page.locator('[data-field-id="pin"]').count(),0);
@@ -134,6 +265,24 @@ test('equal timestamps use stable numeric ID order so older paging references sm
   await loadFixture();
   await page.evaluate(()=>{state.threads[0].messages=[{id:'100',text:'100',timestamp:1700000000000},{id:'9',text:'9',timestamp:1700000000000},{id:'10',text:'10',timestamp:1700000000000}];renderUI(true);});
   assert.deepEqual(await page.locator('.bubble-text').allTextContents(),['9','10','100']);
+});
+test('forward paging keeps advancing through matching timestamps without skipping IDs',async()=>{
+  await page.reload();await loadFixture();
+  const start=actions.length;
+  await page.evaluate(()=>{
+    const t=state.threads[0];
+    const message=id=>({id,text:id,timestamp:1700000000000});
+    t.messages=[message('100')];
+    t.history={active:true,loaded:true,has_more:true,messages:[message('9')]};
+    loadOlderHistory(true);
+    t.history.messages.push(message('10'));
+    loadOlderHistory(true);
+    loadOlderHistory(true);
+  });
+  await page.waitForTimeout(100);
+  const calls=actions.slice(start).filter(a=>['fetch_older','history_latest'].includes(a.action));
+  assert.deepEqual(calls.map(a=>a.reference_id),['9','10']);
+  assert.ok(calls.every(a=>a.newer));
 });
 test('empty final archive page stays empty rather than showing recent messages',async()=>{
   await loadFixture();
@@ -223,7 +372,8 @@ test('XSS payloads, apostrophes, and unsafe attachment URLs are neutralized',asy
 
   // Clicking copy action copies exact apostrophe payload without XSS
   const copyReq = page.waitForRequest(r=>r.url().endsWith('/api/action')&&r.postDataJSON()?.action==='copy');
-  await page.locator('[data-action="copy-msg"]').first().click({force:true});
+  await page.locator('.msg-row').first().hover();
+  await page.locator('[data-action="copy-msg"]').first().click();
   const req = await copyReq;
   assert.equal(req.postDataJSON().text, payload);
   assert.equal(await page.evaluate(()=>window.__xss), 0);
@@ -329,8 +479,7 @@ test('PIN modal auto-focuses input, supports Enter/Esc, blocks background Alt+G,
       renderUI();
     });
     // Auto-focused PIN input, not composer
-    const activeField = await isolated.evaluate(()=>document.activeElement?.getAttribute('data-field-id'));
-    assert.equal(activeField, 'pin');
+    assert.equal(await isolated.locator('.pin-field .pin-otp-box').first().evaluate(el=>el===document.activeElement),true);
 
     // Alt+G must be blocked while modal is open
     await isolated.keyboard.press('Alt+g');
@@ -462,6 +611,7 @@ test('Option 4 left rail filters channels and right info drawer toggles with sha
 
   // Right info drawer open by default at 1160px with media & file items
   assert.equal(await page.locator('#infoDrawer').isVisible(), true);
+  assert.ok(await page.evaluate(()=>document.querySelector('.chat-canvas').getBoundingClientRect().right <= document.querySelector('#infoDrawer').getBoundingClientRect().left));
   assert.equal(await page.locator('.drawer-media-tile').count(), 1);
   assert.equal(await page.locator('.drawer-file-item').count(), 1);
 
@@ -476,6 +626,366 @@ test('Option 4 left rail filters channels and right info drawer toggles with sha
   assert.equal(await page.locator('#infoDrawer').isVisible(), false);
   await page.locator('#btnToggleDrawer').click();
   assert.equal(await page.locator('#infoDrawer').isVisible(), true);
+});
+
+test('profile cover loads and retries in the background without cover controls', async()=>{
+  await page.reload();
+  const start = actions.length;
+  const cover = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=';
+  await page.evaluate(f => {
+    demoMode = false;
+    state = f;
+    selectedKey = 'messenger:fixture:42';
+    state.threads[0].history = {loading:true};
+    state.threads[0].cover_state = 'idle';
+    renderUI(true);
+  }, fixture);
+  await page.waitForFunction(() => profileCoverRequest.attempts === 1 && !profileCoverRequest.pending);
+  const requests = actions.slice(start);
+  const coverIndex = requests.findIndex(a => a.action === 'fetch_cover' && a.key === 'messenger:fixture:42');
+  assert.ok(coverIndex >= 0);
+  assert.ok(requests.findIndex(a => a.action === 'fetch_history') > coverIndex);
+  const coverBox = page.locator('.drawer-cover');
+  assert.equal((await coverBox.innerText()).trim(), '');
+  assert.equal(await coverBox.getByRole('button').count(), 1);
+  const retry = page.waitForRequest(r => r.url().endsWith('/api/action') && r.postDataJSON()?.action === 'fetch_cover');
+  await page.evaluate(() => {
+    state.threads[0].cover_state = 'unavailable';
+    renderUI();
+  });
+  assert.equal((await retry).postDataJSON().key, 'messenger:fixture:42');
+  assert.equal(await coverBox.getByRole('button').count(), 1);
+  await page.evaluate(src => {
+    state.threads[0].cover_url = src;
+    state.threads[0].cover_state = 'ready';
+    renderUI();
+  }, cover);
+  await page.waitForFunction(() => document.querySelector('.drawer-cover-img')?.naturalWidth > 0);
+  assert.equal((await coverBox.innerText()).trim(), '');
+});
+
+test('drawer keeps calls and collapse clickable at compact widths and uses the correct friend background',async()=>{
+  await page.reload();await loadFixture();
+  const photo='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=';
+  try{
+    await page.evaluate(src=>{
+      state.threads[0].avatar_url=src;
+      state.threads[0].title='Tên người dùng '.repeat(12);
+      state.threads[1].cover_url=src;
+      state.threads[1].avatar_url=src;
+      renderUI();
+    },photo);
+    assert.equal(await page.locator('.drawer-cover-img').count(),0);
+    await page.evaluate(src=>{state.threads[0].cover_url=src;renderUI()},photo);
+    await page.waitForFunction(()=>document.querySelector('.drawer-cover-img:not(.portrait)')?.naturalWidth>0);
+    await page.locator('#btnToggleDrawer').click();
+    await page.locator('#btnToggleDrawer').click();
+    for(const width of [1168,1060,1024,920,919,904,820,819,768,680,556,420]){
+      await page.setViewportSize({width,height:600});
+      for(const selector of ['#btnCallAudio','#btnCallVideo','#btnToggleDrawer','.drawer-collapse']){
+        const accessible=await page.locator(selector).evaluate(el=>{
+          const r=el.getBoundingClientRect();
+          return r.width>=28 && r.left>=0 && r.right<=innerWidth && el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));
+        });
+        assert.ok(accessible,selector+' at '+width);
+      }
+      await page.waitForFunction(()=>{
+        const drawer=document.getElementById('infoDrawer').getBoundingClientRect();
+        const composer=document.getElementById('composerWrap').getBoundingClientRect();
+        return drawer.left>=composer.right || drawer.bottom<=composer.top;
+      },null,{timeout:1200});
+    }
+    await page.locator('.drawer-collapse').click();
+    assert.equal(await page.locator('#infoDrawer').isVisible(),false);
+    await page.evaluate(()=>selectThread('zalo:fixture:43'));
+    await page.locator('#btnToggleDrawer').click();
+    await page.waitForFunction(()=>document.querySelector('.drawer-cover-img:not(.portrait)')?.naturalWidth>0);
+    await page.evaluate(()=>{state.threads[1].cover_url='data:image/png;base64,bad';renderUI()});
+    await page.waitForFunction(()=>document.querySelector('.drawer-cover-img.portrait')?.naturalWidth>0);
+    await page.locator('#btnToggleDrawer').click();
+    assert.equal(await page.locator('#infoDrawer').isVisible(),false);
+  }finally{
+    await page.setViewportSize({width:1160,height:760});
+  }
+});
+
+test('typing and outgoing receipts are visible and the privacy switch gates visible incoming messages',async()=>{
+  await page.reload();await loadFixture();
+  await page.bringToFront();
+  const key='messenger:fixture:42';
+  await page.evaluate(key=>{
+    state.selected_key=key;
+    state.hide_read_receipts=true;
+    const thread=state.threads[0];
+    thread.typing=['An'];
+    thread.messages[0].status='Đã xem';
+    thread.messages.push({id:'later',own:true,timestamp:thread.messages[0].timestamp+1000,text:'Mới gửi',status:'Đã gửi'});
+    renderUI(true);
+  },key);
+  assert.match(await page.locator('#chatTyping').innerText(),/An đang nhập/);
+  assert.deepEqual(await page.locator('.message-receipt').allTextContents(),['Đã xem','Đã gửi']);
+  const start=actions.length;
+  await page.locator('#btnSettings').click();
+  const toggle=page.locator('#toggleHideReadSwitch');
+  assert.equal(await toggle.getAttribute('aria-checked'),'true');
+  assert.ok(!actions.slice(start).some(a=>a.action==='viewed_messages'));
+  await toggle.click();
+  await page.waitForFunction(()=>state.hide_read_receipts===false);
+  // The renderer marks IDs before fetch reaches the route handler.
+  const receipt=page.waitForResponse(r=>r.url().endsWith('/api/action') &&
+    r.request().postDataJSON()?.action==='viewed_messages',{timeout:5000});
+  await page.locator('#settingsPopoverClose').click();
+  await receipt;
+  await page.waitForFunction(()=>sentVisibility.ids.size===2);
+  assert.deepEqual(actions.slice(start).filter(a=>a.action==='viewed_messages').at(-1),
+    {action:'viewed_messages',key,message_ids:['old','middle']});
+  await page.locator('#btnSettings').click();
+  await toggle.click();
+  await page.waitForFunction(()=>state.hide_read_receipts===true);
+  await page.locator('#settingsPopoverClose').click();
+  await page.evaluate(()=>{
+    const t=state.threads[0];
+    t.typing=[];
+    t.messages.push({id:'private',own:false,timestamp:t.messages.at(-1).timestamp+1000,text:'Hi'});
+    renderUI(true);
+  });
+  assert.equal(await page.locator('#chatTyping').isVisible(),false);
+  assert.ok(!actions.slice(start).some(a=>a.message_ids?.includes('private')));
+});
+
+test('both platforms restore photos, documents and links without a second gallery scan',async()=>{
+  await page.reload(); await loadFixture();
+  const start = actions.length;
+  for (const [platform, id] of [['messenger','42'],['zalo','43']]) {
+    await page.evaluate(({platform,id})=>{
+      selectThread(platform+':fixture:'+id);
+      state.selected_key=selectedKey;
+      renderUI();
+    }, {platform,id});
+    await page.locator('[data-drawer-action="files"]').click();
+    await page.waitForFunction(()=>!!gallerySession.request);
+    await page.evaluate(({platform,id})=>{
+      state.media_page={platform,account_id:'fixture',thread_id:id,request_id:gallerySession.request,has_more:false,
+        items:[{id:'archive-'+id,timestamp:1700000000000,text:'https://example.test/'+id,attachments:[
+          {index:0,kind:'image',url:'https://fixture.invalid/'+id+'.jpg'},
+          {index:1,kind:'file',name:id+'.pdf',url:'https://example.test/'+id+'.pdf'}]}]};
+      renderUI();
+    }, {platform,id});
+    assert.equal(await page.locator('.drawer-file-name').first().innerText(),id+'.pdf');
+    await page.locator('[data-drawer-action="back"]').click();
+  }
+  for (const [platform, id] of [['messenger','42'],['zalo','43']]) {
+    await page.evaluate(key=>selectThread(key),platform+':fixture:'+id);
+    assert.equal(await page.locator('.drawer-media-tile').count(),1);
+    assert.equal(await page.locator('.drawer-file-item .drawer-file-name').innerText(),id+'.pdf');
+    await page.locator('[data-drawer-action="links"]').click();
+    assert.equal(await page.locator('.drawer-link-item').getAttribute('href'),'https://example.test/'+id);
+    assert.equal(await page.evaluate(()=>gallerySession.done),true);
+    await page.locator('[data-drawer-action="back"]').click();
+  }
+  assert.equal(actions.slice(start).filter(a=>a.action==='fetch_media').length,2);
+  await page.evaluate(()=>{state.zalo_generation=2;renderUI()});
+  assert.equal(await page.locator('.drawer-link-item').count(),0);
+});
+
+test('per-chat mute waits for a matching server update on both channels',async()=>{
+  await page.reload(); await loadFixture();
+  const start=actions.length;
+  for (const [index,key] of ['messenger:fixture:42','zalo:fixture:43'].entries()) {
+    await page.evaluate(k=>selectThread(k),key);
+    const button=page.locator('[data-drawer-action="mute"]');
+    for(const enabled of [true,false]) {
+      await button.click();
+      assert.equal(await button.isDisabled(),true);
+      await page.evaluate(({index,enabled})=>{
+        state.threads[index].mute_until=enabled?-1:0;
+        renderUI();
+      },{index,enabled});
+      assert.equal(await button.getAttribute('aria-pressed'),String(enabled));
+      assert.equal(await button.isDisabled(),false);
+    }
+  }
+  const changes=actions.slice(start).filter(a=>a.action==='set_thread_mute');
+  assert.deepEqual(changes.map(a=>[a.key,a.enabled]),[
+    ['messenger:fixture:42',true],['messenger:fixture:42',false],
+    ['zalo:fixture:43',true],['zalo:fixture:43',false]]);
+});
+
+test('gallery follows empty pages, merges old albums, preserves chat and ignores stale pages after switching',async()=>{
+  await page.reload();await loadFixture();
+  const requests=()=>actions.slice(start).filter(a=>a.action==='fetch_media');
+  const start=actions.length;
+  const photo='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=';
+  await page.evaluate(()=>{
+    state.threads[0].messages[0].attachments=[{kind:'video',url:'',preview_url:'https://fixture.invalid/poster.jpg'}];
+    renderUI();
+  });
+  const transcript=await page.locator('#chatViewport').textContent();
+  await page.locator('#composeInput').fill('Bản nháp');
+  const open=page.locator('[data-drawer-action="open-gallery"]');
+  await open.click();
+  const receive=async (result)=>{
+    await page.waitForFunction(()=>!!gallerySession.request);
+    await page.evaluate(result=>{
+      const t=state.threads.find(t=>threadKey(t)===selectedKey);
+      state.media_page={platform:t.platform,account_id:t.account_id,thread_id:t.id,request_id:gallerySession.request,...result};
+      renderUI();
+    },result);
+  };
+  await receive({before:Date.UTC(2020,1),cursor:'open:7',has_more:true,items:[]});
+  await receive({before:Date.UTC(2015,1),cursor:'open:7:fb',reference_id:'10',has_more:true,items:[
+    {id:'10',timestamp:Date.UTC(2015,1),attachments:[{kind:'image',index:2,url:photo},{kind:'video',index:3,url:base+'/clip.webm',preview_url:photo}]},
+    {id:'new',timestamp:Date.UTC(2026,10),attachments:[{kind:'video',index:0,url:base+'/clip.webm',preview_url:photo}]}
+  ]});
+  await receive({has_more:false,items:[
+    {id:'10',timestamp:Date.UTC(2015,1),attachments:[{kind:'image',index:2,url:photo}]},
+    {id:'1',timestamp:Date.UTC(2009,1),attachments:[{kind:'file',index:0,name:'old.jpg',url:photo}]}
+  ]});
+  await page.waitForFunction(()=>gallerySession.done);
+  assert.equal(requests().length,3);
+  assert.equal(requests()[2].reference_id,'10');
+  assert.equal(requests()[1].cursor,'open:7');
+  assert.equal(await page.locator('.drawer-media-tile').count(),4);
+  assert.match(await page.locator('.gallery-list').innerText(),/2009/);
+  assert.equal(await page.locator('#chatViewport').textContent(),transcript);
+  assert.equal(await page.locator('#composeInput').inputValue(),'Bản nháp');
+  await page.locator('[data-drawer-photo-msg="10"][data-drawer-photo-idx="2"]').click();
+  assert.equal(await page.locator('#imgLightboxTarget').isVisible(),true);
+  await page.locator('#lightboxNextBtn').click();
+  assert.equal(await page.locator('#videoLightboxTarget').getAttribute('src'),base+'/clip.webm');
+  await page.keyboard.press('Escape');
+  assert.equal(await page.locator('#videoLightboxTarget').getAttribute('src'),null);
+  await page.evaluate(()=>{state.threads[0].messages.push({id:'10',text:'[Tin nhắn đã được thu hồi]'});renderUI()});
+  assert.equal(await page.locator('[data-drawer-photo-msg="10"]').count(),0);
+  await page.evaluate(()=>{state.meta_sync_rev=1;renderUI()});
+  await page.waitForFunction(()=>!!gallerySession.request);
+  await page.evaluate(()=>{state.media_page.request_id=gallerySession.request;selectThread('zalo:fixture:43')});
+  assert.equal(await page.locator('.drawer-media-tile').count(),0);
+  assert.equal(await page.locator('.gallery-list').count(),0);
+});
+
+test('Zalo photo retry restores only unavailable images without restarting history',async()=>{
+  await page.reload(); await loadFixture();
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=','base64');
+  let missing=true,goodLoads=0;
+  await page.route('**/zalo-test/*',route=>{
+    if(route.request().url().endsWith('/ok'))goodLoads++;
+    else if(missing) return route.fulfill({status:404,body:''});
+    return route.fulfill({status:200,contentType:'image/png',body:png});
+  });
+  try {
+    await page.evaluate(base=>{
+      state.threads[1].messages.push(...['ok','missing'].map(id=>({id,sender:'Bình',timestamp:1700000000000,
+        attachments:[{kind:'image',url:base+'/zalo-test/'+id}]})));
+      selectThread('zalo:fixture:43');
+      drawerUserOverride=true;renderUI();
+    },base);
+    await page.locator('[data-drawer-action="open-gallery"]').click();
+    await page.waitForFunction(()=>gallerySession.request);
+    await page.evaluate(()=>{
+      state.media_page={platform:'zalo',thread_id:'43',account_id:'fixture',request_id:gallerySession.request,has_more:false,items:[]};
+      renderUI();
+    });
+    const retry=page.locator('[data-drawer-action="retry-photos"]');
+    await retry.waitFor({timeout:4000});
+    assert.equal(await page.locator('.gallery-list .drawer-media-tile').count(),1);
+    const start=actions.length,initial=goodLoads;
+    missing=false;
+    await retry.click();
+    await page.waitForFunction(()=>document.querySelector('[data-drawer-photo-msg="missing"] img')?.naturalWidth===1,null,{timeout:4000});
+    assert.equal(await page.locator('.gallery-list .drawer-media-tile').count(),2);
+    assert.equal(goodLoads,initial);
+    assert.equal(actions.slice(start).filter(a=>a.action==='fetch_media').length,0);
+  }finally{await page.unroute('**/zalo-test/*');}
+});
+
+test('Zalo gallery resumes a failed page, loads past 90 items and plays a local WebM',async()=>{
+  await page.reload();
+  await loadFixture();
+  const clip=await page.evaluate(async()=>{
+    const canvas=document.createElement('canvas');
+    canvas.width=160;canvas.height=90;
+    const stream=canvas.captureStream(15);
+    const recorder=new MediaRecorder(stream,{mimeType:'video/webm;codecs=vp8'});
+    const data=new Promise(resolve=>recorder.ondataavailable=e=>resolve(e.data));
+    recorder.start();
+    const ctx=canvas.getContext('2d');
+    for(let i=0;i<6;i++){
+      ctx.fillStyle=i%2?'red':'blue';ctx.fillRect(0,0,160,90);
+      await new Promise(r=>setTimeout(r,80));
+    }
+    recorder.stop();
+    stream.getTracks().forEach(track=>track.stop());
+    return Array.from(new Uint8Array(await (await data).arrayBuffer()));
+  });
+  assert.ok(clip.length>0);
+  await page.route('**/test-gallery.webm',route=>route.fulfill({contentType:'video/webm',body:Buffer.from(clip)}));
+  try{
+    await page.evaluate(()=>{
+      selectThread('zalo:fixture:43');
+      drawerUserOverride=true;renderUI();
+    });
+    const start=actions.length;
+    await page.locator('[data-drawer-action="open-gallery"]').click();
+    const receive=async fields=>{
+      await page.waitForFunction(()=>gallerySession.request);
+      await page.evaluate(fields=>{
+        state.media_page={platform:'zalo',thread_id:'43',account_id:'fixture',request_id:gallerySession.request,...fields};
+        renderUI();
+      },fields);
+    };
+    const src='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII=';
+    await receive({before:Date.UTC(2019,5),reference_id:'100',has_more:true,items:Array.from({length:95},(_,i)=>({
+      id:String(i+100),timestamp:Date.UTC(2019,5)+i,attachments:[{kind:'image',index:0,url:src}]
+    }))});
+    await receive({error:'Thử lại'});
+    assert.equal(await page.locator('.gallery-list .drawer-media-tile').count(),90);
+    await page.locator('[data-drawer-action="retry"]').click();
+    await receive({has_more:false,items:[{id:'1',timestamp:Date.UTC(2012,5),attachments:[
+      {kind:'video',index:0,url:base+'/test-gallery.webm',preview_url:src}
+    ]}]});
+    const requests=actions.slice(start).filter(a=>a.action==='fetch_media');
+    assert.equal(requests.length,3);
+    assert.equal(requests[2].reference_id,'100');
+    assert.equal(requests[1].before,requests[2].before);
+    await page.locator('[data-drawer-action="more"]').click();
+    assert.equal(await page.locator('.gallery-list .drawer-media-tile').count(),96);
+    await page.locator('[data-drawer-photo-msg="1"]').click();
+    await page.waitForFunction(()=>{const v=document.querySelector('#videoLightboxTarget');return v.videoWidth===160 && v.currentTime>0},null,{timeout:4000});
+    await page.keyboard.press('Escape');
+    await page.locator('[data-drawer-action="back"]').click();
+    assert.equal(await page.locator('.drawer-collapse').isVisible(),true);
+  }finally{
+    await page.unroute('**/test-gallery.webm');
+  }
+});
+
+test('recalled messages are collapsed, escaped and scoped to the open conversation', async()=>{
+  const isolated = await browser.newPage();
+  try {
+    await isolated.goto(base);
+    await isolated.evaluate(f => {
+      demoMode = false;
+      state = f;
+      for (const t of state.threads) t.messages = [
+        {id:'r',sender:t.title,text:'[Tin nhắn đã được thu hồi]',recalled_text:'<img src=x> '+t.title,own:false,timestamp:1000},
+        {id:'unknown',text:'[Tin nhắn đã được thu hồi]',timestamp:2000}
+      ];
+    },fixture);
+    for (const [key,name] of [['messenger:fixture:42','An'],['zalo:fixture:43','Bình']]) {
+      await isolated.evaluate(k=>{selectedKey=k;renderUI(true)},key);
+      const details = isolated.locator('#chatViewport details.recall');
+      assert.equal(await details.count(),1);
+      assert.equal(await details.locator('.bubble-text').isVisible(),false);
+      await details.locator('summary').click();
+      await isolated.evaluate(()=>{state.threads.forEach(t=>t.messages[1].timestamp+=60000);renderUI(true)});
+      assert.equal(await details.locator('.bubble-text').isVisible(),true);
+      assert.equal(await details.locator('img').count(),0);
+      assert.equal(await details.locator('.bubble-text').textContent(),'<img src=x> '+name);
+      await details.locator('summary').click();
+      assert.equal(await details.locator('.bubble-text').isVisible(),false);
+    }
+  } finally { await isolated.close(); }
 });
 
 test('unified calling UI renders call-log cards, incoming banner, and dedicated in-app call overlay without external popups',async()=>{
@@ -542,11 +1052,10 @@ test('unified calling UI renders call-log cards, incoming banner, and dedicated 
     assert.match(await isolated.locator('#inAppCallOverlay .call-peer-name').textContent(), /Bình/);
     assert.match(await isolated.locator('#callStatusNote').textContent(), /ChatHub/);
 
-    // Mute, Speaker, Minimize -> chip restores overlay, Hangup sends end_call & closes overlay
+    // Native calls use worker audio. Only WebRTC has a browser speaker control.
     await isolated.locator('#btnCallMute').click();
     assert.equal(await isolated.locator('#btnCallMute').getAttribute('aria-pressed'), 'true');
-    await isolated.locator('#btnCallSpeaker').click();
-    assert.equal(await isolated.locator('#btnCallSpeaker').getAttribute('aria-pressed'), 'true');
+    assert.equal(await isolated.locator('#btnCallSpeaker').isVisible(), false);
     await isolated.locator('#btnCallMinimize').click();
     assert.equal(await isolated.locator('#inAppCallOverlay').isVisible(), false);
     assert.match(await isolated.locator('#headerActiveCallChip').textContent(), /Đang gọi/);
@@ -556,7 +1065,7 @@ test('unified calling UI renders call-log cards, incoming banner, and dedicated 
     await isolated.locator('#btnCallHangup').click();
     await isolated.waitForTimeout(60);
     assert.equal(await isolated.locator('#inAppCallOverlay').isVisible(), false);
-    assert.deepEqual(reqs.at(-1), { action: 'end_call' });
+    assert.deepEqual(reqs.at(-1), { action: 'end_call', call_id: '' });
     assert.equal(reqs.filter(r => r.action === 'send').length, 0, 'calling must never auto-send chat messages');
   } finally {
     await isolated.close();
@@ -968,7 +1477,7 @@ test('in-app message notification toast jumps to thread on click and settings to
     }, fixture);
     assert.equal(await isolated.locator('#msgNotifToast').isVisible(), false);
 
-    // Live incoming message on non-selected Zalo thread triggers floating toast
+    // Updating history alone must not trigger a toast.
     await isolated.evaluate(() => {
       state.threads[1].unread_count = 1;
       state.threads[1].messages.push({
@@ -978,6 +1487,13 @@ test('in-app message notification toast jumps to thread on click and settings to
         own: false,
         timestamp: Date.now()
       });
+      reconcileIncomingState(state);
+      renderUI();
+    });
+    assert.equal(await isolated.locator('#msgNotifToast').isVisible(), false);
+    await isolated.evaluate(() => {
+      const m = state.threads[1].messages.at(-1);
+      state.live_notifications = [{seq:1,platform:'zalo',account_id:'fixture',thread_id:'43',message_id:m.id,sender:m.sender,text:m.text}];
       reconcileIncomingState(state);
       renderUI();
     });
@@ -1011,6 +1527,8 @@ test('in-app message notification toast jumps to thread on click and settings to
         own: false,
         timestamp: Date.now()
       });
+      const m = state.threads[0].messages.at(-1);
+      state.live_notifications.push({seq:2,platform:'messenger',account_id:'fixture',thread_id:'42',message_id:m.id,sender:m.sender,text:m.text});
       reconcileIncomingState(state);
       renderUI();
     });
@@ -1020,13 +1538,9 @@ test('in-app message notification toast jumps to thread on click and settings to
   }
 });
 
-test('in-app call overlay shows Zalo PC escape hatch only for Zalo calls and dispatches call_open_zalo_pc',async()=>{
+test('call overlay omits the Zalo PC button even when the desktop app is installed',async()=>{
   const isolated = await browser.newPage({timezoneId:'Asia/Ho_Chi_Minh',viewport:{width:1280,height:800}});
-  const reqs = [];
-  await isolated.route('**/api/action', route => {
-    reqs.push(route.request().postDataJSON());
-    return route.fulfill({json:{ok:true}});
-  });
+  await isolated.route('**/api/action', route => route.fulfill({json:{ok:true}}));
   try {
     await isolated.goto(base);
     await isolated.evaluate(f => {
@@ -1045,10 +1559,17 @@ test('in-app call overlay shows Zalo PC escape hatch only for Zalo calls and dis
       state.calls.active = { platform: 'zalo', account_id: 'fixture', thread_id: '43', title: 'Bình', mode: 'audio', started_at: Date.now(), state: 'open', status_note: 'Phiên gọi trong ChatHub' };
       renderUI();
     });
-    assert.equal(await isolated.locator('#btnCallOpenZaloPc').isVisible(), true);
-    await isolated.locator('#btnCallOpenZaloPc').click();
-    await isolated.waitForTimeout(50);
-    assert.deepEqual(reqs.at(-1), { action: 'call_open_zalo_pc', thread_id: '43', kind: 0 });
+    assert.equal(await isolated.locator('#btnCallOpenZaloPc').count(), 0);
+    await isolated.evaluate(() => {
+      state.calls.active = null;
+      renderUI();
+      state.calls.zalo_pc = true;
+      state.calls.active = { platform: 'zalo', account_id: 'fixture', thread_id: '43', title: 'Bình', mode: 'audio', started_at: Date.now(), state: 'open' };
+      renderUI();
+    });
+    assert.equal(await isolated.locator('#btnCallOpenZaloPc').count(), 0);
+    assert.equal(await isolated.getByText('Mở Zalo PC').count(), 0);
+    assert.equal(await isolated.locator('#btnCallHangup').isVisible(), true);
   } finally {
     await isolated.close();
   }
@@ -1158,6 +1679,11 @@ test('outgoing P2P call gathers ICE, sends offer via send_call_signal, connects 
     assert.equal(await isolated.locator('#inAppCallOverlay').isVisible(), true);
     assert.ok(reqs.some(r => r.action === 'call' && r.platform === 'zalo' && r.thread_id === '43'), 'normal call must dispatch action:call');
     assert.equal(reqs.filter(r => r.action === 'send_call_signal').length, 0, 'normal call must NOT auto-send [CHATHUB_CALL:v1:...]');
+    assert.equal(await isolated.locator('#btnCallStartP2p').isVisible(), false);
+    await isolated.evaluate(() => {
+      state.calls = {active:{...getEffectiveActiveCall(),call_id:'native-43'}};
+      renderUI();
+    });
     assert.equal(await isolated.locator('#btnCallStartP2p').isVisible(), true);
 
     // Explicit opt-in click on #btnCallStartP2p gathers ICE and sends send_call_signal(offer)
@@ -1166,6 +1692,12 @@ test('outgoing P2P call gathers ICE, sends offer via send_call_signal, connects 
     assert.equal(await isolated.locator('#btnCallStartP2p').isVisible(), false);
     const offerReq = reqs.find(r => r.action === 'send_call_signal');
     assert.ok(offerReq, 'expected send_call_signal after clicking #btnCallStartP2p');
+    const ended = reqs.find(r => r.action === 'end_call');
+    assert.equal(ended?.call_id,'native-43');
+    assert.ok(reqs.indexOf(ended) < reqs.indexOf(offerReq));
+    await isolated.locator('#btnCallSpeaker').click();
+    assert.equal(await isolated.locator('#btnCallSpeaker').getAttribute('aria-pressed'), 'true');
+    assert.equal(await isolated.locator('#callRemoteAudio').evaluate(el=>el.muted),true);
     assert.equal(offerReq.platform, 'zalo');
     assert.equal(offerReq.thread_id, '43');
     assert.ok(offerReq.payload.startsWith('[CHATHUB_CALL:v1:'));
@@ -1186,7 +1718,7 @@ test('outgoing P2P call gathers ICE, sends offer via send_call_signal, connects 
     assert.equal(await isolated.evaluate(() => window.__remoteDescSet?.type), 'answer');
     assert.match(await isolated.locator('#callStateLabel').textContent(), /Đã kết nối P2P/);
 
-    // Hangup sends hangup signal, closes PC, stops all media tracks, and dispatches end_call
+    // P2P hangup must not end a second native call.
     await isolated.locator('#btnCallHangup').click();
     await isolated.waitForTimeout(150);
     assert.equal(await isolated.locator('#inAppCallOverlay').isVisible(), false);
@@ -1196,7 +1728,7 @@ test('outgoing P2P call gathers ICE, sends offer via send_call_signal, connects 
     const lastSig = await isolated.evaluate(p => window.decodeCallSignal(p), sigReqs.at(-1).payload);
     assert.equal(lastSig.t, 'hangup');
     assert.equal(lastSig.cid, decodedOffer.cid);
-    assert.ok(reqs.some(r => r.action === 'end_call'));
+    assert.equal(reqs.filter(r => r.action === 'end_call').length,1);
   } finally {
     await isolated.close();
   }
@@ -1265,4 +1797,446 @@ test('incoming live P2P offer triggers incomingCallBanner and clicking Answer se
   } finally {
     await isolated.close();
   }
+});
+
+test('separate call window preserves controls, hides without ending, and reconnects to the main window',async()=>{
+  const win = await browser.newPage({viewport:{width:344,height:284}});
+  try {
+    const actions = [];
+    await win.route('**/api/action', route=>{
+      actions.push(route.request().postDataJSON());
+      return route.fulfill({json:{ok:true}});
+    });
+    await win.goto(base+'/?callWindow=1');
+    await win.evaluate(()=>{
+      state.calls={can_detach:true,window:true,active:{
+        platform:'messenger',call_id:'resizable',thread_id:'42',mode:'video',state:'open',
+        title:'Tên người gọi rất dài để kiểm tra cửa sổ thu nhỏ',camera_enabled:true,started_at:Date.now()
+      }};
+      renderUI();
+    });
+    await win.waitForFunction(()=>callWindowReady);
+    assert.equal(await win.locator('.app-shell').isVisible(),false);
+    assert.equal(await win.locator('#callLocalMjpeg').isVisible(),false);
+    assert.equal(await win.locator('#callVideoPlaceholder').isVisible(),true);
+    for (const [width,height] of [[344,284],[620,370],[1280,760]]) {
+      await win.setViewportSize({width,height});
+      for (const selector of ['#btnCallMute','#btnCallCam','#btnCallScreenShare','#btnCallHangup','[data-call-ctrl="hide"]']) {
+        const box = await win.locator(selector).boundingBox();
+        assert.ok(box && box.x>=0 && box.y>=0 && box.x+box.width<=width && box.y+box.height<=height,selector+' clipped');
+      }
+    }
+    await win.locator('[data-call-ctrl="hide"]').click();
+    await win.locator('[data-call-ctrl="dock"]').click();
+    assert.deepEqual(actions.map(a=>a.command),['ready','hide','dock']);
+    assert.ok(actions.every(a=>a.action==='call_window' && a.call_id==='resizable'));
+    await win.evaluate(()=>{state.calls.active=null;renderUI()});
+    assert.equal(await win.locator('#inAppCallOverlay').isVisible(),false);
+  } finally {await win.close()}
+});
+
+test('Messenger supports separate and reused video senders, preserves portrait resolution and signals hangup', {timeout:55000},async()=>{
+  const win = await browser.newPage({viewport:{width:860,height:600}});
+  const engine = await browser.newPage();
+  try {
+    await engine.goto(base);
+    await engine.evaluate(()=>{
+      window.events=[];
+      window.framesByKind={};
+      window.frameCounts={remote:0,local:0};
+      // In a cloaked WebView2 the idle JPEG callback can stay queued indefinitely.
+      HTMLCanvasElement.prototype.toBlob=()=>{};
+      window.__chathubCallConfig={mode:'video'};
+      window.__chathubCallEvent=raw=>events.push(JSON.parse(raw));
+      window.__chathubVideoFrame=raw=>{
+        const {kind,b64}=JSON.parse(raw);
+        framesByKind[kind]=b64;
+        frameCounts[kind]++;
+      };
+      window.makeVideo=(color,w=160,h=120)=>{
+        const canvas=document.createElement('canvas');
+        canvas.width=w;
+        canvas.height=h;
+        const ctx=canvas.getContext('2d');
+        const paint=()=>{ctx.fillStyle=color;ctx.fillRect(0,0,w,h)};
+        paint();
+        setInterval(paint,60);
+        return canvas.captureStream(15);
+      };
+      window.camera=makeVideo('red');
+      navigator.mediaDevices.getUserMedia=async()=>camera;
+      window.otherSide=new RTCPeerConnection({iceServers:[]});
+      const decoy=document.createElement('video');
+      decoy.muted=true;decoy.srcObject=makeVideo('black');
+      document.body.append(decoy);decoy.play();
+    });
+    await engine.addScriptTag({path:path.join(__dirname,'../workers/messenger/call_bridge.js')});
+    await engine.evaluate(async()=>{
+      window.callPeer=new RTCPeerConnection({iceServers:[]});
+      const camera=await navigator.mediaDevices.getUserMedia({video:true});
+      callPeer.addTrack(camera.getVideoTracks()[0],camera);
+      const remote=makeVideo('blue',540,960);
+      remote.getVideoTracks()[0].contentHint='detail';
+      otherSide.addTrack(remote.getVideoTracks()[0],remote);
+      window.phone=document.createElement('video');
+      phone.muted=true;
+      window.slides=document.createElement('video');
+      slides.muted=true;
+      otherSide.ontrack=e=>{
+        const tile=phone.srcObject?slides:phone;
+        tile.srcObject=e.streams[0];tile.play();
+      };
+      window.present=document.createElement('button');
+      present.textContent='Chia sẻ màn hình';
+      present.onclick=async()=>{
+        if (window.slideSender) {
+          callPeer.removeTrack(slideSender);
+          window.slideSender=null;
+          present.remove();
+          return;
+        }
+        const stream=await navigator.mediaDevices.getDisplayMedia({video:true});
+        const presentation=stream.clone();
+        window.slideSender=callPeer.addTrack(presentation.getVideoTracks()[0],presentation);
+        await callPeer.setLocalDescription(await callPeer.createOffer());
+        await otherSide.setRemoteDescription(callPeer.localDescription);
+        await otherSide.setLocalDescription(await otherSide.createAnswer());
+        await callPeer.setRemoteDescription(otherSide.localDescription);
+        present.textContent='Dừng chia sẻ màn hình';
+      };
+      document.body.append(present);
+      callPeer.onicecandidate=e=>{if(e.candidate)otherSide.addIceCandidate(e.candidate)};
+      otherSide.onicecandidate=e=>{if(e.candidate)callPeer.addIceCandidate(e.candidate)};
+      await callPeer.setLocalDescription(await callPeer.createOffer());
+      await otherSide.setRemoteDescription(callPeer.localDescription);
+      await otherSide.setLocalDescription(await otherSide.createAnswer());
+      await callPeer.setRemoteDescription(otherSide.localDescription);
+      window.colorOf=el=>{
+        const ctx=document.createElement('canvas').getContext('2d');
+        ctx.drawImage(el,0,0,1,1);
+        return [...ctx.getImageData(0,0,1,1).data];
+      };
+    });
+    await engine.waitForFunction(()=>framesByKind.local && framesByKind.remote && phone.readyState>=2);
+    await engine.waitForFunction(()=>frameCounts.remote>=5 && frameCounts.local>=5);
+    const colors=await engine.evaluate(async()=>Promise.all(['local','remote'].map(async kind=>{
+      const img=new Image();
+      img.src='data:image/jpeg;base64,'+framesByKind[kind];
+      await img.decode();
+      return colorOf(img);
+    })));
+    assert.ok(colors[0][0]>220 && colors[0][2]<20,'local camera must be red');
+    assert.ok(colors[1][2]>220 && colors[1][0]<20,'remote video must be blue');
+    await engine.waitForFunction(async()=>{
+      const img=new Image();
+      img.src='data:image/jpeg;base64,'+framesByKind.remote;
+      await img.decode();
+      return img.height===960;
+    },null,{timeout:8000});
+    const portrait=await engine.evaluate(async()=>{
+      const img=new Image();
+      img.src='data:image/jpeg;base64,'+framesByKind.remote;
+      await img.decode();
+      return [img.width,img.height];
+    });
+    assert.deepEqual(portrait,[540,960]);
+    let shareEvents=0;
+    await win.route('**/api/action',async route=>{
+      const a=route.request().postDataJSON();
+      if(a.action==='toggle_call_screen_share') {
+        shareEvents++;
+        await engine.evaluate(a=>a.enabled ? __chathubBridge.startShare(a.share_id,a.offer,a.via_camera) :
+          __chathubBridge.stopShare(a.share_id),a);
+      }
+      await route.fulfill({json:{ok:true}});
+    });
+    await win.goto(base+'/?callWindow=1');
+    await win.evaluate(()=>{
+      state.calls={window:true,can_share_messenger:true,active:{
+        platform:'messenger',call_id:'loop',thread_id:'42',mode:'video',state:'open',
+        title:'An',started_at:Date.now(),camera_enabled:true,screen_sharing:false
+      }};
+      navigator.mediaDevices.getDisplayMedia=async options=>{
+        window.captureOptions=options;
+        const c=document.createElement('canvas');
+        c.width=160;c.height=120;
+        const ctx=c.getContext('2d');
+        ctx.fillStyle='lime';
+        setInterval(()=>ctx.fillRect(0,0,160,120),60);
+        window.screenTrack=c.captureStream(15).getVideoTracks()[0];
+        return new MediaStream([screenTrack]);
+      };
+      renderUI();
+    });
+    await win.locator('#btnCallScreenShare').click();
+    await engine.waitForFunction(()=>events.some(e=>e.kind==='share' && e.answer),null,{timeout:8000});
+    assert.deepEqual(await win.evaluate(()=>[captureOptions.video.cursor,captureOptions.video.resizeMode]),['always','none']);
+    const answer=await engine.evaluate(()=>events.find(e=>e.answer));
+    await win.evaluate(answer=>{state.share=answer;renderUI()},answer);
+    await engine.waitForFunction(()=>events.some(e=>e.sharing) && slides.readyState>=2 &&
+      colorOf(slides)[1]>210 && colorOf(phone)[0]>210,null,{timeout:10000});
+    assert.equal(await engine.evaluate(()=>callPeer.getSenders().some(s=>s.track===camera.getVideoTracks()[0])),true);
+    await engine.evaluate(()=>__chathubBridge.setCamera(false));
+    await engine.waitForFunction(()=>colorOf(phone)[0]<20 && colorOf(slides)[1]>210);
+    await engine.evaluate(()=>__chathubBridge.setCamera(true));
+    await engine.waitForFunction(()=>colorOf(phone)[0]>210 && colorOf(slides)[1]>210);
+    await win.evaluate(()=>{state.calls.active.screen_sharing=true;renderUI()});
+    assert.equal(await win.locator('#callScreenPreview').isVisible(),true);
+    assert.equal(await win.locator('#btnCallCam').isEnabled(),true);
+    await win.locator('[data-call-ctrl="screen-focus"]').click();
+    assert.equal(await win.evaluate(()=>screenTrack.readyState),'live');
+    assert.ok(await engine.evaluate(()=>colorOf(phone)[0]>210 && colorOf(slides)[1]>210));
+    await win.keyboard.press('Escape');
+    assert.equal(await win.locator('.screen-focus').count(),0);
+    await win.locator('#btnCallScreenShare').click();
+    await engine.waitForFunction(()=>events.some(e=>e.sharing===false) && colorOf(phone)[0]>210);
+    assert.equal(await win.evaluate(()=>screenTrack.readyState),'ended');
+    assert.equal(shareEvents,2);
+    await win.evaluate(()=>{state.calls.active.screen_sharing=false;state.share=null;renderUI()});
+    // Messenger can put the selected display on its existing video sender.
+    // The old bridge stopped a working stream after 80 polls in this case.
+    await engine.evaluate(()=>{
+      window.videoSender=callPeer.getSenders().find(s=>s.track===camera.getVideoTracks()[0]);
+      present.textContent='Chia sẻ màn hình';
+      present.onclick=async()=>{
+        if (present.textContent.startsWith('Dừng')) {
+          present.textContent='Chia sẻ màn hình';
+          return;
+        }
+        const stream=await navigator.mediaDevices.getDisplayMedia({video:true});
+        const display=stream.getVideoTracks()[0].clone();
+        await videoSender.replaceTrack(display);
+        present.textContent='Dừng chia sẻ màn hình';
+      };
+      document.body.append(present);
+    });
+    await win.locator('#btnCallScreenShare').click();
+    await engine.waitForFunction(()=>events.filter(e=>e.answer).length===2);
+    const reused=await engine.evaluate(()=>events.filter(e=>e.answer).at(-1));
+    await win.evaluate(answer=>{state.share=answer;renderUI()},reused);
+    await engine.waitForFunction(()=>colorOf(phone)[1]>210);
+    await engine.waitForFunction(id=>events.some(e=>e.id===id && typeof e.sharing==='boolean'),reused.id,{timeout:11000});
+    const published=await engine.evaluate(id=>events.find(e=>e.id===id && typeof e.sharing==='boolean'),reused.id);
+    assert.equal(published.sharing,true,published.detail);
+    assert.equal(published.via_camera,true);
+    await win.evaluate(e=>{state.share.via_camera=e.via_camera;state.calls.active.screen_sharing=e.sharing;renderUI()},published);
+    assert.equal(await win.locator('#btnCallCam').isEnabled(),false);
+    assert.match(await win.locator('#callScreenTitle').textContent(),/thay camera/);
+    await win.waitForTimeout(9000);
+    assert.ok(await engine.evaluate(()=>colorOf(phone)[1]>210 && videoSender.track.readyState==='live'));
+    await win.locator('#btnCallScreenShare').click();
+    assert.equal(await win.locator('#callScreenShareStage').isVisible(),false);
+    await engine.waitForFunction(id=>events.some(e=>e.id===id && e.sharing===false) &&
+      videoSender.track===camera.getVideoTracks()[0] && colorOf(phone)[0]>210,reused.id,{timeout:5000});
+    assert.equal(await win.evaluate(()=>screenTrack.readyState),'ended');
+    await win.evaluate(()=>{state.calls.active.screen_sharing=false;state.share=null;renderUI()});
+    // A processed presentation has a different track identity. Its native stop
+    // action owns camera restoration.
+    await engine.evaluate(()=>{
+      present.onclick=async()=>{
+        if (present.textContent.startsWith('Dừng')) {
+          clearInterval(window.paintScreen);
+          processed.stop();
+          present.textContent='Chia sẻ màn hình';
+          await videoSender.replaceTrack(camera.getVideoTracks()[0]);
+          return;
+        }
+        const input=document.createElement('video');
+        input.muted=true;
+        input.srcObject=await navigator.mediaDevices.getDisplayMedia({video:true});
+        await input.play();
+        const canvas=document.createElement('canvas');
+        canvas.width=160;canvas.height=120;
+        const ctx=canvas.getContext('2d');
+        window.paintScreen=setInterval(()=>ctx.drawImage(input,0,0,160,120),60);
+        window.processed=canvas.captureStream(15).getVideoTracks()[0];
+        await videoSender.replaceTrack(processed);
+        present.textContent='Dừng chia sẻ màn hình';
+      };
+    });
+    await win.locator('#btnCallScreenShare').click();
+    await engine.waitForFunction(()=>events.filter(e=>e.answer).length===3);
+    const mixed=await engine.evaluate(()=>events.filter(e=>e.answer).at(-1));
+    await win.evaluate(answer=>{state.share=answer;renderUI()},mixed);
+    await engine.waitForFunction(id=>events.some(e=>e.id===id && e.sharing && e.via_camera) &&
+      colorOf(phone)[1]>210,mixed.id,{timeout:6000});
+    await win.evaluate(()=>screenTrack.dispatchEvent(new Event('ended')));
+    await engine.waitForFunction(id=>events.some(e=>e.id===id && e.sharing===false) &&
+      videoSender.track===camera.getVideoTracks()[0] && colorOf(phone)[0]>210,mixed.id,{timeout:5000});
+    assert.equal(await win.evaluate(()=>screenTrack.readyState),'ended');
+    await win.evaluate(()=>{state.share=null;renderUI()});
+    // Even a stop button and advancing camera frames are insufficient if only
+    // the unmodified webcam is being sent.
+    await engine.evaluate(()=>{
+      present.textContent='Chia sẻ màn hình';
+      present.onclick=async()=>{
+        if (present.textContent.startsWith('Dừng')) {
+          present.textContent='Chia sẻ màn hình';
+          return;
+        }
+        window.unpublished=await navigator.mediaDevices.getDisplayMedia({video:true});
+        present.textContent='Dừng chia sẻ màn hình';
+      };
+      document.body.append(present);
+    });
+    await win.locator('#btnCallScreenShare').click();
+    await engine.waitForFunction(()=>events.filter(e=>e.answer).length===4);
+    const second=await engine.evaluate(()=>events.filter(e=>e.answer).at(-1));
+    await win.evaluate(answer=>{state.share=answer;renderUI()},second);
+    await engine.waitForFunction(id=>events.some(e=>e.id===id && e.sharing===false &&
+      e.detail.includes('chưa phát màn hình')),second.id,{timeout:11000});
+    assert.equal(await engine.evaluate(()=>unpublished.getVideoTracks()[0].readyState),'ended');
+    assert.ok(await engine.evaluate(()=>colorOf(phone)[0]>210));
+    await win.evaluate(id=>{state.share={id:'',ended_id:id,error:'Unavailable'};renderUI()},second.id);
+    assert.equal(await win.evaluate(()=>screenTrack.readyState),'ended');
+    await win.locator('[data-call-ctrl="screen-via-camera"]').click();
+    await engine.waitForFunction(()=>events.filter(e=>e.answer).length===5);
+    // A poll can deliver the previous attempt's error before the new SDP answer.
+    await win.evaluate(()=>renderUI());
+    assert.equal(await win.evaluate(()=>screenTrack.readyState),'live');
+    const retry=await engine.evaluate(()=>events.filter(e=>e.answer).at(-1));
+    await win.evaluate(answer=>{state.share=answer;renderUI()},retry);
+    await engine.waitForFunction(id=>events.some(e=>e.id===id && e.sharing) && colorOf(phone)[1]>210,
+      retry.id,{timeout:6000});
+    await win.evaluate(()=>{state.calls.active.screen_sharing=true;renderUI()});
+    assert.equal(await win.locator('#btnCallCam').isEnabled(),false);
+    assert.match(await win.locator('#callScreenTitle').textContent(),/thay camera/);
+    await win.locator('#btnCallScreenShare').click();
+    await engine.waitForFunction(id=>events.some(e=>e.id===id && e.sharing===false) &&
+      colorOf(phone)[0]>210 && callPeer.getSenders().some(s=>s.track===camera.getVideoTracks()[0]),retry.id);
+    assert.equal(await win.evaluate(()=>screenTrack.readyState),'ended');
+    const ended=await engine.evaluate(async()=>{
+      const end=document.createElement('button');
+      end.setAttribute('aria-label','Kết thúc cuộc gọi (Alt + E)');
+      document.body.append(end);
+      let signalled=false;
+      end.onclick=()=>setTimeout(()=>{signalled=callPeer.connectionState==='connected';end.remove()},100);
+      await __chathubBridge.hangup();
+      return {signalled,closed:callPeer.connectionState,stopped:camera.getVideoTracks()[0].readyState};
+    });
+    assert.deepEqual(ended,{signalled:true,closed:'closed',stopped:'ended'});
+  } finally { await win.close();await engine.close() }
+});
+
+test('Messenger incoming dialog waits for manual answer, handles cancel and never redials',async()=>{
+  const tab=await browser.newPage();
+  try {
+    await tab.route('https://www.facebook.com/**',r=>r.fulfill({contentType:'text/html',body:'<button>Voice call</button><button>Accept</button>'}));
+    await tab.goto('https://www.facebook.com/');
+    await tab.evaluate(()=>{
+      window.events=[];
+      window.clicks=[];
+      window.__chathubCallConfig={listening:true};
+      window.__chathubCallEvent=s=>events.push(JSON.parse(s));
+      document.addEventListener('click',e=>clicks.push(e.target.innerText));
+      window.showRing=()=>{
+        const box=document.createElement('div');
+        box.role='dialog';
+        box.innerHTML='<h2>Minh</h2><p>Cuộc gọi video đến</p><div><button>Từ chối</button><button>Nhận cuộc gọi</button></div>';
+        document.body.append(box);
+      };
+    });
+    await tab.addScriptTag({path:path.join(__dirname,'../workers/messenger/call_bridge.js')});
+    await tab.evaluate(()=>showRing());
+    await tab.waitForFunction(()=>events.some(e=>e.kind==='ring'));
+    const first=await tab.evaluate(()=>events.find(e=>e.kind==='ring'));
+    assert.equal(first.caller,'Minh');
+    assert.equal(first.video,true);
+    await tab.evaluate(()=>document.querySelector('[role=dialog]').remove());
+    await tab.waitForFunction(id=>events.some(e=>e.kind==='ring_end' && e.id===id),first.id);
+    await tab.evaluate(()=>showRing());
+    await tab.waitForFunction(()=>events.filter(e=>e.kind==='ring').length===2);
+    await tab.evaluate(id=>__chathubBridge.respond(id,true),first.id);
+    assert.deepEqual(await tab.evaluate(()=>clicks),[]);
+    await tab.evaluate(()=>__chathubBridge.respond(events.filter(e=>e.kind==='ring').at(-1).id,true));
+    assert.deepEqual(await tab.evaluate(()=>clicks),['Nhận cuộc gọi']);
+    assert.equal(await tab.evaluate(()=>events.at(-1).state),'connecting');
+  } finally {await tab.close()}
+});
+
+test('Zalo renders independent screen, camera and remote streams in compact and large windows',async()=>{
+  const win=await browser.newPage();
+  try {
+    await win.route('**/api/action',r=>r.fulfill({json:{ok:true}}));
+    await win.route('**/tile/*',r=>r.fulfill({contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="blue"/></svg>'}));
+    await win.goto(base+'/?callWindow=1');
+    await win.evaluate(()=>{
+      state.calls={window:true,zalo_pc:true,active:{
+        platform:'zalo',call_id:'z-screen',thread_id:'42',mode:'video',state:'open',title:'Minh',started_at:Date.now(),
+        status_note:'video source updated',
+        camera_enabled:true,screen_sharing:true,local_video_url:location.origin+'/tile/camera',
+        screen_video_url:location.origin+'/tile/display',remote_video_url:location.origin+'/tile/phone'
+      }};
+      renderUI();
+    });
+    await win.waitForFunction(()=>['callScreenMjpeg','callLocalMjpeg','callRemoteMjpeg'].every(id=>!document.getElementById(id).hidden));
+    assert.equal(await win.locator('#btnCallOpenZaloPc').count(),0);
+    for(const [width,height] of [[344,284],[660,460],[661,461],[960,540],[1100,640],[1280,760],[1917,991]]) {
+      await win.setViewportSize({width,height});
+      for (const [selector,source] of [['#callLocalMjpeg','camera'],['#callRemoteMjpeg','phone'],['#callScreenMjpeg','display']]) {
+        assert.equal(await win.locator(selector).getAttribute('src'),base+'/tile/'+source);
+        const box=await win.locator(selector).boundingBox();
+        assert.ok(box && box.width>0 && box.height>0 && box.x>=0 && box.y>=0 && box.x+box.width<=width && box.y+box.height<=height,selector+' clipped');
+      }
+      const screen=await win.locator('#callScreenMjpeg').boundingBox();
+      const cam=await win.locator('#callLocalMjpeg').boundingBox();
+      const remote=await win.locator('#callRemoteMjpeg').boundingBox();
+      assert.ok(screen.y+screen.height<=Math.min(cam.y,remote.y));
+      assert.ok(remote.x+remote.width<=cam.x);
+      assert.equal(screen.width,width);
+      assert.ok(screen.height>=height-(width>=1100 ? 82 : 102));
+      assert.ok(cam.width<=128 && cam.width>=64);
+      assert.equal(await win.locator('#callScreenMjpeg').evaluate(el=>getComputedStyle(el).objectFit),'contain');
+      assert.equal(await win.locator('#callStatusNote').isVisible(),false);
+      for(const ctrl of ['screen-focus','screen-pick','hangup','hide','cam','mute','screen-share']) {
+        const target=win.locator('[data-call-ctrl="'+ctrl+'"]');
+        const button=await target.boundingBox();
+        assert.ok(button && button.x>=0 && button.x+button.width<=width && button.y+button.height<=height,ctrl);
+        for(const tile of [cam,remote]) assert.ok(button.y+button.height<=tile.y || button.x>=tile.x+tile.width ||
+          button.x+button.width<=tile.x,ctrl+' overlaps camera at '+width);
+      }
+    }
+    await win.evaluate(()=>{window.originalCamera=document.getElementById('callLocalMjpeg')});
+    await win.locator('[data-call-ctrl="screen-focus"]').click();
+    await win.evaluate(()=>renderUI());
+    assert.deepEqual(await win.locator('#callScreenMjpeg').boundingBox(),{x:0,y:0,width:1917,height:991});
+    assert.equal(await win.locator('#callVideoWrap').isVisible(),true);
+    assert.equal(await win.evaluate(()=>originalCamera===document.getElementById('callLocalMjpeg') && state.calls.active.camera_enabled),true);
+    await win.waitForFunction(()=>getComputedStyle(document.querySelector('.call-topbar')).opacity==='0',null,{timeout:4000});
+    const cameras=win.locator('#callVideoWrap');
+    const start=await cameras.boundingBox();
+    assert.ok(start.x>1500 && start.y<100);
+    await win.mouse.move(start.x+20,start.y+20);
+    await win.mouse.down();
+    await win.mouse.move(50,900,{steps:5});
+    await win.mouse.up();
+    const moved=await cameras.boundingBox();
+    assert.ok(moved.x<20 && moved.y>600);
+    for(const id of ['#callLocalMjpeg','#callRemoteMjpeg']) assert.ok(await win.locator(id).isVisible());
+    await win.setViewportSize({width:344,height:284});
+    const compact=await cameras.boundingBox();
+    assert.ok(compact.x>=0 && compact.y>=36 && compact.y+compact.height<=284-50);
+    await win.setViewportSize({width:1917,height:991});
+    await win.mouse.move(700,400);
+    await win.waitForFunction(()=>getComputedStyle(document.querySelector('.call-topbar')).opacity==='1');
+    await win.keyboard.press('Escape');
+    assert.equal(await win.locator('#callVideoWrap').isVisible(),true);
+    await win.locator('#callScreenMjpeg').dblclick();
+    assert.equal(await win.locator('.screen-focus').count(),1);
+    assert.equal(await win.locator('#callVideoWrap').isVisible(),true);
+    await win.locator('#callScreenMjpeg').dblclick();
+    assert.equal(await win.locator('#callVideoWrap').isVisible(),true);
+    await win.evaluate(()=>{state.calls.active.camera_enabled=false;renderUI()});
+    assert.equal(await win.locator('#callLocalMjpeg').isVisible(),false);
+    assert.equal(await win.locator('#callScreenMjpeg').isVisible(),true);
+    await win.evaluate(()=>{state.calls.active.remote_video_url='';renderUI()});
+    assert.equal(await win.locator('#callVideoWrap').isVisible(),false);
+    assert.equal((await win.locator('#callScreenMjpeg').boundingBox()).width,1917);
+    await win.locator('[data-call-ctrl="screen-focus"]').click();
+    assert.equal((await win.locator('#callScreenMjpeg').boundingBox()).width,1917);
+    await win.evaluate(()=>{state.calls.active.camera_enabled=true;state.calls.active.screen_sharing=false;renderUI()});
+    await win.locator('#callLocalMjpeg').waitFor();
+    assert.equal(await win.locator('.screen-focus').count(),0);
+    assert.equal(await win.locator('#callScreenMjpeg').isVisible(),false);
+  }finally{await win.close()}
 });

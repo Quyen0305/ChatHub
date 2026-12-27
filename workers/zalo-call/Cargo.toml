@@ -24,7 +24,7 @@ zeroize = "1.9.0"
 openh264 = "0.9.10"
 jpeg-encoder = "0.7.1"
 windows-core = "0.62.2" # Required by windows::core::implement for the async camera callback.
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_UI_HiDpi", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = "s"

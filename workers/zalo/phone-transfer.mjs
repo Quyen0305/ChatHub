@@ -171,7 +171,15 @@ export async function findDecoderCandidates({
   baseDir = join(process.env.LOCALAPPDATA || '', 'Programs', 'Zalo'),
   arch = process.arch,
   nodeExec = process.execPath,
+  bundled = fileURLToPath(new URL('../../bin/db-cross-v4-native.node', import.meta.url)),
 } = {}) {
+  // VNG's signed x64 Node-API module from Zalo 26.12.10.
+  if (arch === 'x64' && (await stat(bundled).catch(() => null))?.size === 1849896) {
+    const bytes = await readFile(bundled).catch(() => null);
+    if (bytes && createHash('sha256').update(bytes).digest('hex') === 'e1e01629d380bbeae2ab1f5cf3d6757d37fbf60775a66ab8ffee4b3a716e1b79') {
+      return [{ exe: nodeExec, addon: bundled, mode: 'node-napi', version: 'Zalo-26.12.10' }];
+    }
+  }
   let entries;
   try {
     entries = await readdir(baseDir, { withFileTypes: true });
@@ -373,7 +381,7 @@ export async function preparePhoneImporter(
           // Try next candidate (e.g., fallback from x64 N-API to legacy x86 Zalo.exe).
         }
       }
-      throw new Error('Cần bản Zalo PC tương thích được cài trên máy để đọc bản sao điện thoại.');
+      throw new Error('Không mở được bộ đọc bản sao điện thoại. Hãy giải nén lại toàn bộ ChatHub Portable.');
     })().catch((err) => {
       decoderPromise = undefined;
       throw err;

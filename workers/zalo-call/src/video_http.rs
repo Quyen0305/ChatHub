@@ -6,12 +6,14 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+const LOCAL: usize = 0;
+const REMOTE: usize = 1;
+const SCREEN: usize = 2;
+
 #[derive(Default)]
 struct Frames {
-    local: Option<Arc<Vec<u8>>>,
-    remote: Option<Arc<Vec<u8>>>,
-    local_version: u64,
-    remote_version: u64,
+    jpeg: [Option<Arc<Vec<u8>>>; 3],
+    version: [u64; 3],
     stopped: bool,
 }
 struct Shared {
@@ -93,38 +95,41 @@ impl VideoFrameHub {
     pub fn local_url(&self) -> String {
         format!("http://{}/local?token={}", self.address, self.token)
     }
+    pub fn screen_url(&self) -> String {
+        format!("http://{}/screen?token={}", self.address, self.token)
+    }
+    pub fn push_screen_jpeg(&self, jpeg: Vec<u8>) {
+        self.update(SCREEN, Some(jpeg));
+    }
+    pub fn clear_screen(&self) {
+        self.update(SCREEN, None);
+    }
     pub fn push_remote_jpeg(&self, jpeg: Vec<u8>) {
-        self.update(false, Some(jpeg));
+        self.update(REMOTE, Some(jpeg));
     }
     pub fn push_local_jpeg(&self, jpeg: Vec<u8>) {
-        self.update(true, Some(jpeg));
+        self.update(LOCAL, Some(jpeg));
     }
     pub fn clear_local(&self) {
-        self.update(true, None);
+        self.update(LOCAL, None);
     }
     pub fn clear_remote(&self) {
-        self.update(false, None);
+        self.update(REMOTE, None);
     }
-    fn update(&self, local: bool, jpeg: Option<Vec<u8>>) {
+    fn update(&self, slot: usize, jpeg: Option<Vec<u8>>) {
         let mut f = self.shared.frames.lock().unwrap();
         if f.stopped {
             return;
         }
-        if local {
-            f.local = jpeg.map(Arc::new);
-            f.local_version = f.local_version.wrapping_add(1);
-        } else {
-            f.remote = jpeg.map(Arc::new);
-            f.remote_version = f.remote_version.wrapping_add(1);
-        }
+        f.jpeg[slot] = jpeg.map(Arc::new);
+        f.version[slot] = f.version[slot].wrapping_add(1);
         self.shared.changed.notify_all();
     }
     pub fn shutdown(&self) {
         {
             let mut f = self.shared.frames.lock().unwrap();
             f.stopped = true;
-            f.local = None;
-            f.remote = None;
+            f.jpeg.fill(None);
             self.shared.changed.notify_all();
         }
         if let Some(j) = self.join.lock().unwrap().take() {
@@ -180,9 +185,10 @@ fn serve(mut stream: TcpStream, token: &str, state: &Shared) {
         let _ = response(&mut stream, "403 Forbidden", "text/plain", b"");
         return;
     }
-    let local = match path {
-        "/local" | "/snapshot/local" => true,
-        "/remote" | "/snapshot/remote" => false,
+    let slot = match path {
+        "/local" | "/snapshot/local" => LOCAL,
+        "/remote" | "/snapshot/remote" => REMOTE,
+        "/screen" | "/snapshot/screen" => SCREEN,
         _ => {
             let _ = response(&mut stream, "404 Not Found", "text/plain", b"");
             return;
@@ -190,11 +196,7 @@ fn serve(mut stream: TcpStream, token: &str, state: &Shared) {
     };
     if path.starts_with("/snapshot/") {
         let f = state.frames.lock().unwrap();
-        let jpeg = if local {
-            f.local.clone()
-        } else {
-            f.remote.clone()
-        };
+        let jpeg = f.jpeg[slot].clone();
         drop(f);
         let _ = match jpeg {
             Some(jpeg) => response(&mut stream, "200 OK", "image/jpeg", &jpeg),
@@ -207,11 +209,7 @@ fn serve(mut stream: TcpStream, token: &str, state: &Shared) {
     let mut frame_buf: Vec<u8> = Vec::with_capacity(65536);
     loop {
         let mut f = state.frames.lock().unwrap();
-        let current = if local {
-            f.local_version
-        } else {
-            f.remote_version
-        };
+        let current = f.version[slot];
         if !f.stopped && version == Some(current) {
             f = state
                 .changed
@@ -222,17 +220,9 @@ fn serve(mut stream: TcpStream, token: &str, state: &Shared) {
         if f.stopped {
             break;
         }
-        let current = if local {
-            f.local_version
-        } else {
-            f.remote_version
-        };
+        let current = f.version[slot];
         let jpeg = if version != Some(current) {
-            if local {
-                f.local.clone()
-            } else {
-                f.remote.clone()
-            }
+            f.jpeg[slot].clone()
         } else {
             None
         };
@@ -284,6 +274,23 @@ mod tests {
         let mut out = Vec::new();
         s.read_to_end(&mut out).unwrap();
         out
+    }
+    #[test]
+    fn screen_and_camera_are_independent() {
+        let hub = VideoFrameHub::new().unwrap();
+        let screen = hub.screen_url().replace("/screen?", "/snapshot/screen?");
+        let camera = hub.local_url().replace("/local?", "/snapshot/local?");
+        assert!(request(&screen, Some("screen?token=bad")).starts_with(b"HTTP/1.1 403"));
+        hub.push_local_jpeg(b"camera".to_vec());
+        hub.push_screen_jpeg(b"display".to_vec());
+        assert!(request(&screen, None).ends_with(b"display"));
+        assert!(request(&camera, None).ends_with(b"camera"));
+        hub.clear_local();
+        assert!(request(&screen, None).ends_with(b"display"));
+        hub.push_local_jpeg(b"camera2".to_vec());
+        hub.clear_screen();
+        assert!(request(&screen, None).starts_with(b"HTTP/1.1 204"));
+        assert!(request(&camera, None).ends_with(b"camera2"));
     }
     #[test]
     fn snapshot_auth_and_clear() {

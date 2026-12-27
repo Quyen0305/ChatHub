@@ -130,6 +130,39 @@ pub struct VideoFrame {
     pub yuv420: Vec<u8>,
     pub rgb24: Vec<u8>,
 }
+// Zalo negotiates one H.264 stream. Reserve a strip beside the desktop
+// for the camera so it never covers a control or the pointer.
+impl VideoFrame {
+    pub fn append_camera(&mut self, camera: &Self, strip: u32) {
+        let (w, h) = (self.width, self.height);
+        let (tw, th) = target_size(camera.width, camera.height, strip, h);
+        let mut combined = Vec::with_capacity(((w + strip) * h * 3 / 2) as usize);
+        let (mut screen_base, mut cam_base) = (0, 0);
+        for div in [1, 2, 2] {
+            let (sw, sh) = (camera.width / div, camera.height / div);
+            let (dw, dh) = (w / div, h / div);
+            let (width, height) = (tw / div, th / div);
+            let x = ((strip - tw) / 2 & !1) / div;
+            let y = ((h - th) / 2 & !1) / div;
+            for row in 0..dh {
+                let start = (screen_base + row * dw) as usize;
+                combined.extend_from_slice(&self.yuv420[start..start + dw as usize]);
+                let offset = combined.len() + x as usize;
+                combined.resize(combined.len() + (strip / div) as usize, if div == 1 { 16 } else { 128 });
+                if row < y || row >= y + height { continue; }
+                let src = cam_base + (row - y) * sh / height * sw;
+                for col in 0..width {
+                    combined[offset + col as usize] = camera.yuv420[(src + col * sw / width) as usize];
+                }
+            }
+            screen_base += dw * dh;
+            cam_base += sw * sh;
+        }
+        self.width += strip;
+        self.yuv420 = combined;
+    }
+}
+
 fn target_size(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let scale = (max_w as f64 / w as f64)
         .min(max_h as f64 / h as f64)
@@ -198,23 +231,18 @@ impl ScreenCapturer {
                     if w < 2 || h < 2 || w > 16384 || h > 16384 {
                         return Err("invalid virtual desktop size".into());
                     }
-                    Ok((x, y, w as u32 & !1, h as u32 & !1))
+                    Ok((x, y, w as u32, h as u32))
                 }
                 ScreenSource::Monitor(idx) => {
                     let monitors = enumerate_monitor_rects();
-                    if let Some((rc, _)) = monitors.get(idx).or_else(|| monitors.first()) {
+                    if let Some((rc, _)) = monitors.get(idx) {
                         let w = rc.right - rc.left;
                         let h = rc.bottom - rc.top;
                         if w >= 2 && h >= 2 && w <= 16384 && h <= 16384 {
-                            return Ok((rc.left, rc.top, w as u32 & !1, h as u32 & !1));
+                            return Ok((rc.left, rc.top, w as u32, h as u32));
                         }
                     }
-                    let w = GetSystemMetrics(SM_CXSCREEN);
-                    let h = GetSystemMetrics(SM_CYSCREEN);
-                    if w < 2 || h < 2 || w > 16384 || h > 16384 {
-                        return Err("invalid desktop size".into());
-                    }
-                    Ok((0, 0, w as u32 & !1, h as u32 & !1))
+                    Err("selected monitor is unavailable".into())
                 }
                 ScreenSource::Window(raw_hwnd) => {
                     let hwnd = HWND(raw_hwnd as *mut c_void);
@@ -231,7 +259,7 @@ impl ScreenCapturer {
                     if w < 2 || h < 2 || w > 16384 || h > 16384 {
                         return Err("invalid window size".into());
                     }
-                    Ok((rc.left, rc.top, w as u32 & !1, h as u32 & !1))
+                    Ok((rc.left, rc.top, w as u32, h as u32))
                 }
                 ScreenSource::Desktop => {
                     let w = GetSystemMetrics(SM_CXSCREEN);
@@ -239,7 +267,7 @@ impl ScreenCapturer {
                     if w < 2 || h < 2 || w > 16384 || h > 16384 {
                         return Err("invalid desktop size".into());
                     }
-                    Ok((0, 0, w as u32 & !1, h as u32 & !1))
+                    Ok((0, 0, w as u32, h as u32))
                 }
             }
         }
@@ -283,7 +311,27 @@ impl ScreenCapturer {
         }
     }
 
-    pub fn capture(&mut self) -> Result<VideoFrame, String> {
+    fn draw_pointer(&self) {
+        unsafe {
+            let mut cursor = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+            if GetCursorInfo(&mut cursor).is_err() || cursor.flags != CURSOR_SHOWING { return; }
+            let pos = cursor.ptScreenPos;
+            let (x, y) = (pos.x - self.origin_x, pos.y - self.origin_y);
+            if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 { return; }
+            if let ScreenSource::Window(hwnd) = self.kind
+                && GetAncestor(WindowFromPoint(pos), GA_ROOT).0 as isize != hwnd { return; }
+            let icon = HICON(cursor.hCursor.0);
+            let mut info = ICONINFO::default();
+            if GetIconInfo(icon, &mut info).is_err() { return; }
+            let _ = DrawIconEx(self.memory, x - info.xHotspot as i32, y - info.yHotspot as i32,
+                icon, 0, 0, 0, None, DI_NORMAL);
+            for bmp in [info.hbmMask, info.hbmColor] {
+                if !bmp.0.is_null() { let _ = DeleteObject(HGDIOBJ(bmp.0)); }
+            }
+        }
+    }
+
+    pub fn capture(&mut self, with_camera: bool) -> Result<VideoFrame, String> {
         unsafe {
             if let ScreenSource::Window(raw_hwnd) = self.kind {
                 let (ox, oy, w, h) = self.resolve_bounds()?;
@@ -294,18 +342,7 @@ impl ScreenCapturer {
                     != 0
                     || PrintWindow(raw_hwnd as *mut c_void, self.memory.0, 0) != 0;
                 if !ok {
-                    BitBlt(
-                        self.memory,
-                        0,
-                        0,
-                        self.width as i32,
-                        self.height as i32,
-                        Some(self.source),
-                        self.origin_x,
-                        self.origin_y,
-                        SRCCOPY,
-                    )
-                    .map_err(|_| "window capture failed")?;
+                    return Err("window capture failed".into());
                 }
             } else {
                 BitBlt(
@@ -321,12 +358,14 @@ impl ScreenCapturer {
                 )
                 .map_err(|_| "desktop capture failed")?;
             }
+            self.draw_pointer();
             let _ = GdiFlush();
             let src = std::slice::from_raw_parts(
                 self.bits,
                 self.width as usize * self.height as usize * 4,
             );
-            let (width, height) = target_size(self.width, self.height, self.max_width, self.max_height);
+            let max_width = if with_camera { self.max_width * 5 / 6 } else { self.max_width };
+            let (width, height) = target_size(self.width, self.height, max_width, self.max_height);
             let (yuv420, rgb24) =
                 bgra_to_yuv420_and_rgb24_bilinear(src, self.width, self.height, width, height)?;
             Ok(VideoFrame {
@@ -546,7 +585,7 @@ impl CameraCapturer {
             Ok(cap)
         }
     }
-    pub fn capture(&mut self) -> Result<Option<VideoFrame>, String> {
+    pub fn capture(&mut self, wait: Duration) -> Result<Option<VideoFrame>, String> {
         unsafe {
             let reader = self.reader.as_ref().ok_or("camera closed")?;
             let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -556,7 +595,7 @@ impl CameraCapturer {
                     .map_err(|_| "camera request failed")?;
                 self.pending = true;
             }
-            let result = match self.rx.recv_timeout(Duration::from_millis(20)) {
+            let result = match self.rx.recv_timeout(wait) {
                 Ok(v) => v,
                 Err(mpsc::RecvTimeoutError::Timeout) => return Ok(None),
                 Err(_) => return Err("camera callback stopped".into()),
@@ -671,6 +710,39 @@ impl Drop for CameraCapturer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "requires a visible Windows cursor"]
+    fn windows_pointer_draws_into_capture_surface() {
+        let cap = ScreenCapturer::new(ScreenCaptureSpec::parse("virtual")).unwrap();
+        unsafe {
+            let len = cap.width as usize * cap.height as usize * 4;
+            ptr::write_bytes(cap.bits, 127, len);
+            cap.draw_pointer();
+            let _ = GdiFlush();
+            assert!(std::slice::from_raw_parts(cap.bits, len).iter().any(|&v| v != 127));
+        }
+    }
+    #[test]
+    fn camera_strip_preserves_every_screen_pixel() {
+        let frame = |w, h, color| VideoFrame {
+            width: w, height: h, yuv420: vec![color; (w*h*3/2) as usize],
+            rgb24: vec![color; (w*h*3) as usize],
+        };
+        for (w,h) in [(640,360),(360,640),(34,34),(2,2)] {
+            let mut screen = frame(w,h,20);
+            let cam = frame(320, 240, 180);
+            screen.append_camera(&cam, 64);
+            assert_eq!(screen.yuv420[0], 20);
+            assert_eq!(screen.width, w + 64);
+            assert_eq!(screen.yuv420.len(), ((w+64)*h*3/2) as usize);
+            assert!(screen.yuv420.contains(&180));
+            for row in screen.yuv420[..((w+64)*h) as usize].chunks_exact((w+64) as usize) {
+                assert!(row[..w as usize].iter().all(|&pixel| pixel == 20));
+            }
+            assert!(screen.rgb24.iter().all(|&v| v == 20));
+            assert!(cam.yuv420.iter().all(|&v| v == 180));
+        }
+    }
     #[test]
     fn aspect_ratio_even_bounds() {
         for (w, h, mw, mh) in [

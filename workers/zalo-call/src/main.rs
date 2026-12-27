@@ -19,6 +19,8 @@ use crate::session::{CallSessionHandle, RemoteUpdate, SessionConfig};
 use std::io::{self, BufRead};
 
 fn main() {
+    use windows::Win32::UI::HiDpi::*;
+    unsafe { let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); }
     let emitter = EventEmitter::stdout();
     emitter.emit(&EngineEvent::Ready { version: 1 });
 

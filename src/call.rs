@@ -114,6 +114,7 @@ pub struct CallTarget {
 
 #[derive(Clone, Debug)]
 pub struct IncomingCall {
+    pub log_thread_id: String,
     pub platform: String,
     pub account_id: String,
     pub thread_id: String,
@@ -146,6 +147,8 @@ impl IncomingCall {
 
 #[derive(Clone, Debug)]
 pub struct ActiveCall {
+    pub log_thread_id: String,
+    pub outgoing: bool,
     pub platform: String,
     pub account_id: String,
     pub thread_id: String,
@@ -161,6 +164,7 @@ pub struct ActiveCall {
     pub screen_source: String,
     pub remote_video_url: String,
     pub local_video_url: String,
+    pub screen_video_url: String,
     pub status_note: String,
 }
 
@@ -182,6 +186,7 @@ impl ActiveCall {
             "screen_source": self.screen_source,
             "remote_video_url": self.remote_video_url,
             "local_video_url": self.local_video_url,
+            "screen_video_url": self.screen_video_url,
             "status_note": self.status_note,
         })
     }
@@ -189,6 +194,9 @@ impl ActiveCall {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallLogEntry {
+    pub account_id: String,
+    pub outgoing: bool,
+    pub duration_sec: u64,
     pub platform: String,
     pub thread_id: String,
     pub call_id: String,
@@ -416,6 +424,7 @@ impl CallProvider for MessengerProvider {
         }
         let mut command = json!({
             "cmd": "open_call",
+            "incoming": true,
             "account_id": call.account_id,
             "thread_id": call.thread_id,
             "thread_type": target.thread_kind,
@@ -706,6 +715,7 @@ pub struct CallStatusUpdate<'a> {
     pub screen_sharing: Option<bool>,
     pub remote_video_url: Option<&'a str>,
     pub local_video_url: Option<&'a str>,
+    pub screen_video_url: Option<&'a str>,
     pub detail: &'a str,
     pub message: &'a str,
 }
@@ -715,6 +725,7 @@ pub struct CallManager {
     pub incoming_call: Option<IncomingCall>,
     pub active_call: Option<ActiveCall>,
     recent_log: VecDeque<CallLogEntry>,
+    new_events: usize,
 }
 
 impl Default for CallManager {
@@ -730,6 +741,7 @@ impl CallManager {
             incoming_call: None,
             active_call: None,
             recent_log: VecDeque::new(),
+            new_events: 0,
         }
     }
 
@@ -739,6 +751,7 @@ impl CallManager {
             incoming_call: None,
             active_call: None,
             recent_log: VecDeque::new(),
+            new_events: 0,
         }
     }
 
@@ -762,6 +775,12 @@ impl CallManager {
             self.recent_log.pop_front();
         }
         self.recent_log.push_back(entry);
+        self.new_events = (self.new_events + 1).min(self.recent_log.len());
+    }
+
+    pub fn take_new_events(&mut self) -> impl Iterator<Item = &CallLogEntry> {
+        let start = self.recent_log.len() - std::mem::take(&mut self.new_events);
+        self.recent_log.iter().skip(start)
     }
 
     fn execute_effect(host: &mut dyn CallHost, effect: &CallEffect) -> Result<(), String> {
@@ -781,10 +800,13 @@ impl CallManager {
             return Err("Nền tảng không hỗ trợ gọi điện.".to_owned());
         };
         let online = host.is_online(&target.platform);
-        let launch = match provider.start(target, mode, online) {
+        let mut launch = match provider.start(target, mode, online) {
             Ok(launch) => launch,
             Err(err) => {
                 self.record_log(CallLogEntry {
+                    account_id: target.account_id.clone(),
+                    outgoing: true,
+                    duration_sec: 0,
                     platform: target.platform.clone(),
                     thread_id: target.thread_id.clone(),
                     call_id: String::new(),
@@ -796,8 +818,22 @@ impl CallManager {
                 return Err(err);
             }
         };
+        // Use one ID from the very first click, even if hangup races host creation.
+        let now_ms = epoch_ms();
+        let call_id = if target.platform == "messenger" {
+            let id = format!("chathub-{now_ms}");
+            if let CallEffect::WorkerCommand { command, .. } = &mut launch.effect {
+                command["call_id"] = json!(id);
+            }
+            id
+        } else {
+            format!("inapp-{now_ms}")
+        };
         if let Err(err) = Self::execute_effect(host, &launch.effect) {
             self.record_log(CallLogEntry {
+                account_id: target.account_id.clone(),
+                outgoing: true,
+                duration_sec: 0,
                 platform: target.platform.clone(),
                 thread_id: target.thread_id.clone(),
                 call_id: String::new(),
@@ -808,17 +844,18 @@ impl CallManager {
             });
             return Err(err);
         }
-        let now_ms = epoch_ms();
         let title = if target.title.is_empty() {
             target.thread_id.clone()
         } else {
             target.title.clone()
         };
         self.active_call = Some(ActiveCall {
+            log_thread_id: target.thread_id.clone(),
+            outgoing: true,
             platform: target.platform.clone(),
             account_id: target.account_id.clone(),
             thread_id: target.thread_id.clone(),
-            call_id: format!("inapp-{now_ms}"),
+            call_id,
             title,
             avatar_url: target.avatar_url.clone(),
             mode,
@@ -830,9 +867,13 @@ impl CallManager {
             screen_source: String::new(),
             remote_video_url: String::new(),
             local_video_url: String::new(),
+            screen_video_url: String::new(),
             status_note: launch.status_note,
         });
         self.record_log(CallLogEntry {
+            account_id: target.account_id.clone(),
+            outgoing: true,
+            duration_sec: 0,
             platform: target.platform.clone(),
             thread_id: target.thread_id.clone(),
             call_id: String::new(),
@@ -874,6 +915,9 @@ impl CallManager {
             Ok(launch) => launch,
             Err(err) => {
                 self.record_log(CallLogEntry {
+                    account_id: call.account_id.clone(),
+                    outgoing: false,
+                    duration_sec: 0,
                     platform: call.platform.clone(),
                     thread_id: call.thread_id.clone(),
                     call_id: call.call_id.clone(),
@@ -888,6 +932,9 @@ impl CallManager {
         };
         if let Err(err) = Self::execute_effect(host, &launch.effect) {
             self.record_log(CallLogEntry {
+                account_id: call.account_id.clone(),
+                outgoing: false,
+                duration_sec: 0,
                 platform: call.platform.clone(),
                 thread_id: call.thread_id.clone(),
                 call_id: call.call_id.clone(),
@@ -901,8 +948,10 @@ impl CallManager {
         }
         let now_ms = epoch_ms();
         self.active_call = Some(ActiveCall {
+            log_thread_id: call.log_thread_id,
+            outgoing: false,
             platform: call.platform.clone(),
-            account_id: call.account_id,
+            account_id: call.account_id.clone(),
             thread_id: call.thread_id.clone(),
             call_id: call.call_id.clone(),
             title: call.caller,
@@ -916,9 +965,13 @@ impl CallManager {
             screen_source: String::new(),
             remote_video_url: String::new(),
             local_video_url: String::new(),
+            screen_video_url: String::new(),
             status_note: launch.status_note,
         });
         self.record_log(CallLogEntry {
+            account_id: call.account_id.clone(),
+            outgoing: false,
+            duration_sec: 0,
             platform: call.platform,
             thread_id: call.thread_id,
             call_id: call.call_id,
@@ -934,15 +987,17 @@ impl CallManager {
         let should_clear = self.active_call.as_ref().is_some_and(|c| {
             call_id.is_empty() || c.call_id.is_empty() || c.call_id == call_id
         });
-        if should_clear && let Some(call) = self.active_call.take() {
-            if let Some(provider) = self.provider(&call.platform)
-                && let Ok(effect) = provider.end(&call)
-            {
-                let _ = Self::execute_effect(host, &effect);
+        if should_clear && let Some(call) = &self.active_call {
+            if let Some(provider) = self.provider(&call.platform) {
+                Self::execute_effect(host, &provider.end(call)?)?;
             }
+            let call = self.active_call.take().unwrap();
             self.record_log(CallLogEntry {
+                account_id: call.account_id.clone(),
+                outgoing: call.outgoing,
+                duration_sec: if call.state == CallState::Open { epoch_ms().saturating_sub(call.started_at).max(0) as u64 / 1000 } else { 0 },
                 platform: call.platform,
-                thread_id: call.thread_id,
+                thread_id: call.log_thread_id,
                 call_id: call.call_id,
                 mode: call.mode,
                 state: CallState::Ended,
@@ -1064,8 +1119,11 @@ impl CallManager {
             let _ = Self::execute_effect(host, &effect);
         }
         self.record_log(CallLogEntry {
+            account_id: call.account_id.clone(),
+            outgoing: false,
+            duration_sec: 0,
             platform: call.platform,
-            thread_id: call.thread_id,
+            thread_id: call.log_thread_id,
             call_id: call.call_id,
             mode: call.mode,
             state: CallState::Rejected,
@@ -1089,6 +1147,9 @@ impl CallManager {
             epoch_ms()
         };
         self.record_log(CallLogEntry {
+            account_id: input.account_id.clone(),
+            outgoing: false,
+            duration_sec: 0,
             platform: input.platform.clone(),
             thread_id: input.thread_id.clone(),
             call_id: input.call_id.clone(),
@@ -1098,6 +1159,7 @@ impl CallManager {
             detail: input.caller.clone(),
         });
         self.incoming_call = Some(IncomingCall {
+            log_thread_id: input.thread_id.clone(),
             platform: input.platform,
             account_id: input.account_id,
             thread_id: input.thread_id,
@@ -1114,46 +1176,15 @@ impl CallManager {
     }
 
     pub fn on_ended(&mut self, platform: &str, call_id: &str, thread_id: &str) -> bool {
-        let mut changed = false;
-        let matches_incoming = self.incoming_call.as_ref().is_some_and(|c| {
-            c.platform == platform
-                && ((!call_id.is_empty() && c.call_id == call_id)
-                    || (!thread_id.is_empty() && c.thread_id == thread_id)
-                    || (call_id.is_empty() && thread_id.is_empty()))
-        });
-        if matches_incoming && let Some(call) = self.incoming_call.take() {
-            self.record_log(CallLogEntry {
-                platform: call.platform,
-                thread_id: call.thread_id,
-                call_id: call.call_id,
-                mode: call.mode,
-                state: CallState::Ended,
-                timestamp: epoch_ms(),
-                detail: String::new(),
-            });
-            changed = true;
-        }
+        self.finish_call(platform, call_id, thread_id, CallState::Ended)
+    }
 
-        let matches_active = self.active_call.as_ref().is_some_and(|c| {
-            c.platform == platform
-                && ((!call_id.is_empty() && !c.call_id.is_empty() && c.call_id == call_id)
-                    || (!thread_id.is_empty() && c.thread_id == thread_id)
-                    || (c.call_id.starts_with("inapp-") && thread_id.is_empty())
-                    || (call_id.is_empty() && thread_id.is_empty()))
+    pub fn finish_call(&mut self, platform: &str, call_id: &str, thread_id: &str, state: CallState) -> bool {
+        let before = (self.incoming_call.is_some(), self.active_call.is_some());
+        self.on_status_update(CallStatusUpdate {
+            platform, call_id, thread_id, ok: true, state: Some(state), ..Default::default()
         });
-        if matches_active && let Some(call) = self.active_call.take() {
-            self.record_log(CallLogEntry {
-                platform: call.platform,
-                thread_id: call.thread_id,
-                call_id: call.call_id,
-                mode: call.mode,
-                state: CallState::Ended,
-                timestamp: epoch_ms(),
-                detail: String::new(),
-            });
-            changed = true;
-        }
-        changed
+        before != (self.incoming_call.is_some(), self.active_call.is_some())
     }
 
     pub fn on_status(&mut self, platform: &str, ok: bool, message: &str) -> Option<String> {
@@ -1177,11 +1208,12 @@ impl CallManager {
 
         let matches_active = self.active_call.as_ref().is_some_and(|c| {
             c.platform == update.platform
+                && (update.thread_id.is_empty() || update.thread_id == c.thread_id || update.call_id == c.call_id)
                 && (update.call_id.is_empty()
                     || c.call_id.is_empty()
                     || c.call_id == update.call_id
                     || c.call_id.starts_with("inapp-")
-                    || (!update.thread_id.is_empty() && c.thread_id == update.thread_id))
+                    || (update.platform != "messenger" && !update.thread_id.is_empty() && c.thread_id == update.thread_id))
         });
 
         if matches_active {
@@ -1189,8 +1221,11 @@ impl CallManager {
                 if let Some(ended) = self.active_call.take() {
                     let final_state = update.state.unwrap_or(CallState::Failed);
                     self.record_log(CallLogEntry {
+                        account_id: ended.account_id.clone(),
+                        outgoing: ended.outgoing,
+                        duration_sec: if ended.state == CallState::Open { epoch_ms().saturating_sub(ended.started_at).max(0) as u64 / 1000 } else { 0 },
                         platform: ended.platform,
-                        thread_id: ended.thread_id,
+                        thread_id: ended.log_thread_id,
                         call_id: if !update.call_id.is_empty() {
                             update.call_id.to_owned()
                         } else {
@@ -1246,6 +1281,11 @@ impl CallManager {
                         active.local_video_url = local_url.to_owned();
                     }
                 }
+                if let Some(url) = update.screen_video_url
+                    && (url.is_empty() || is_allowed_local_video_url(url))
+                {
+                    active.screen_video_url = url.to_owned();
+                }
                 if !note_text.is_empty() {
                     active.status_note = note_text.to_owned();
                 }
@@ -1256,14 +1296,21 @@ impl CallManager {
             let matches_incoming = self.incoming_call.as_ref().is_some_and(|c| {
                 c.platform == update.platform
                     && ((!update.call_id.is_empty() && c.call_id == update.call_id)
-                        || (!update.thread_id.is_empty() && c.thread_id == update.thread_id)
+                        || (update.call_id.is_empty() && !update.thread_id.is_empty() && c.thread_id == update.thread_id)
+                        || (update.platform != "messenger" && !update.thread_id.is_empty() && c.thread_id == update.thread_id)
                         || (update.call_id.is_empty() && update.thread_id.is_empty()))
             });
             if matches_incoming && let Some(call) = self.incoming_call.take() {
-                let final_state = update.state.unwrap_or(CallState::Ended);
+                let final_state = match update.state {
+                    Some(CallState::Ended) if call.platform == "messenger" => CallState::Missed,
+                    state => state.unwrap_or(CallState::Ended),
+                };
                 self.record_log(CallLogEntry {
+                    account_id: call.account_id.clone(),
+                    outgoing: false,
+                    duration_sec: 0,
                     platform: call.platform,
-                    thread_id: call.thread_id,
+                    thread_id: call.log_thread_id,
                     call_id: call.call_id,
                     mode: call.mode,
                     state: final_state,
@@ -1313,8 +1360,11 @@ impl CallManager {
         {
             if let Some(call) = self.incoming_call.take() {
                 self.record_log(CallLogEntry {
+                    account_id: call.account_id.clone(),
+                    outgoing: false,
+                    duration_sec: 0,
                     platform: call.platform,
-                    thread_id: call.thread_id,
+                    thread_id: call.log_thread_id,
                     call_id: call.call_id,
                     mode: call.mode,
                     state: CallState::Missed,
@@ -1429,6 +1479,7 @@ mod tests {
 
         let m_snap = mgr.snapshot();
         assert_eq!(m_snap["active"]["platform"], "messenger");
+        assert_eq!(m_snap["active"]["call_id"], host.sent[0].1["call_id"]);
         assert_eq!(m_snap["active"]["state"], "connecting");
         assert_eq!(m_snap["active"]["muted"], false);
 
@@ -1457,7 +1508,7 @@ mod tests {
         assert_eq!(host.sent.len(), 1);
         assert_eq!(host.sent[0].1["cmd"], "start_call");
         assert_eq!(host.sent[0].1["mode"], "video");
-        assert_eq!(mgr.active_call.as_ref().unwrap().camera_enabled, true);
+        assert!(mgr.active_call.as_ref().unwrap().camera_enabled);
         mgr.set_call_camera(&mut host, "", Some(false)).unwrap();
         assert_eq!(host.sent.last().unwrap().1["cmd"], "set_call_camera");
         assert_eq!(host.sent.last().unwrap().1["enabled"], false);
@@ -1517,6 +1568,7 @@ mod tests {
             muted: Some(false),
             remote_video_url: Some("http://127.0.0.1:45555/remote?token=abc"),
             local_video_url: Some("https://evil.example/local"),
+            screen_video_url: Some("https://evil.example/local"),
             detail: "Đã kết nối thoại Zalo.",
             ..Default::default()
         });
@@ -1526,18 +1578,19 @@ mod tests {
             "http://127.0.0.1:45555/remote?token=abc"
         );
         assert_eq!(mgr.active_call.as_ref().unwrap().local_video_url, "");
+        assert_eq!(mgr.active_call.as_ref().unwrap().screen_video_url, "");
 
         // set_call_mute toggles and forwards set_call_mute to zalo worker
-        assert_eq!(mgr.set_call_mute(&mut host, "zcall-999", None).unwrap(), true);
-        assert_eq!(mgr.active_call.as_ref().unwrap().muted, true);
+        assert!(mgr.set_call_mute(&mut host, "zcall-999", None).unwrap());
+        assert!(mgr.active_call.as_ref().unwrap().muted);
         assert_eq!(host.sent.len(), 2);
         assert_eq!(host.sent[1].0, "zalo");
         assert_eq!(host.sent[1].1["cmd"], "set_call_mute");
         assert_eq!(host.sent[1].1["call_id"], "zcall-999");
         assert_eq!(host.sent[1].1["muted"], true);
 
-        assert_eq!(mgr.set_call_mute(&mut host, "", Some(false)).unwrap(), false);
-        assert_eq!(mgr.active_call.as_ref().unwrap().muted, false);
+        assert!(!mgr.set_call_mute(&mut host, "", Some(false)).unwrap());
+        assert!(!mgr.active_call.as_ref().unwrap().muted);
         assert_eq!(host.sent[2].1["muted"], false);
 
         // end_call forwards end_call to zalo worker with real call_id

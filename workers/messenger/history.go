@@ -451,38 +451,32 @@ func (w *worker) archiveTargets(threadID string) []archiveTarget {
 	return targets
 }
 
-// Initial recent buffer. Older pages are requested separately with their server cursor.
-func readArchivePages(ctx context.Context, fetch func(context.Context, int64) (*securehistory.MessageRange, error), consume func(*securehistory.MessageRange) error) error {
-	before := time.Now().Add(time.Minute).UnixMilli()
-	for pageNo := 0; pageNo < 3; pageNo++ {
-		page, err := fetch(ctx, before)
-		if err != nil {
-			return err
-		}
-		if page == nil || page.Range == nil || page.Range.HasMoreBefore == nil {
-			return errors.New("missing archive cursor")
-		}
-		if err = consume(page); err != nil {
-			return err
-		}
-		if !*page.Range.HasMoreBefore {
-			return nil
-		}
-		if page.Range.Before <= 0 || page.Range.Before >= before {
-			return errors.New("archive cursor did not advance")
-		}
-		before = page.Range.Before
+type archiveProgress struct {
+	before int64
+	pages  int
+}
+
+// Advance only after consuming the whole page. Interruptions leave the
+// last good cursor intact, including when an interactive request takes over.
+func (p *archiveProgress) advance(ctx context.Context, fetch func(context.Context, int64) (*securehistory.MessageRange, error), consume func(*securehistory.MessageRange) error) (bool, error) {
+	before := p.before
+	if before == 0 {
+		before = time.Now().Add(time.Minute).UnixMilli()
 	}
-	return nil
+	next, more, err := readDirectionalArchivePage(ctx, before, false, fetch, consume)
+	if err != nil {
+		return false, err
+	}
+	p.before, p.pages = next, p.pages+1
+	return more && p.pages < 3, nil
 }
 
 // Claim initial batches once per login. Failed or timed-out attempts are released
 // so clicking the conversation or reconnecting can retry them cleanly.
 func (w *worker) initialHistoryTargets(threadID string) []archiveTarget {
 	targets := w.archiveTargets(threadID)
-	priority, _ := w.historyPriorityID.Load().(string)
-	if threadID == "" && priority != "" {
-		w.historyPriorityID.Store("")
+	if threadID == "" {
+		priority, _ := w.historyPriorityID.Swap("").(string)
 		for i, target := range targets {
 			if target.id == priority && i > 0 {
 				copy(targets[1:i+1], targets[0:i])
@@ -539,7 +533,22 @@ func (w *worker) fetchKnownHistory(threadID string) {
 	ctx, cancel := context.WithTimeout(w.baseContext(), 5*time.Minute)
 	defer cancel()
 	failed, skipped, completed := 0, 0, 0
-	for i, target := range targets {
+	if w.historyProgress == nil {
+		w.historyProgress = make(map[string]archiveProgress)
+	}
+	total := len(targets)
+	// Give each conversation its newest page before filling older pages.
+	for i := 0; i < len(targets); i++ {
+		// A selection can change while the background batch is already running.
+		if priority, _ := w.historyPriorityID.Swap("").(string); priority != "" {
+			for j := i; j < len(targets); j++ {
+				if targets[j].id == priority {
+					targets[i], targets[j] = targets[j], targets[i]
+					break
+				}
+			}
+		}
+		target := targets[i]
 		if w.interactiveWaiting.Load() > 0 {
 			// Yield promptly to an interactive scroll request and resume remaining threads afterward.
 			w.releaseHistoryTargets(targets[i:])
@@ -548,12 +557,17 @@ func (w *worker) fetchKnownHistory(threadID string) {
 		}
 		if ctx.Err() != nil {
 			w.releaseHistoryTargets(targets[i:])
-			failed += len(targets) - i
+			if w.baseContext().Err() == nil && (completed > 0 || i > failed) {
+				w.historyPending.Store(true)
+			}
 			break
 		}
-		status(fmt.Sprintf("Messenger: đang tải lịch sử mã hóa %d/%d…", i+1, len(targets)))
+		progress := w.historyProgress[target.id]
+		if progress.pages == 0 {
+			status(fmt.Sprintf("Messenger: đang tải tin gần đây %d/%d…", i+1, total))
+		}
 		history := client.GetSecureHistoryClient()
-		err := readArchivePages(ctx, func(ctx context.Context, before int64) (*securehistory.MessageRange, error) {
+		more, err := progress.advance(ctx, func(ctx context.Context, before int64) (*securehistory.MessageRange, error) {
 			if w.interactiveWaiting.Load() > 0 {
 				return nil, errInteractiveYield
 			}
@@ -611,11 +625,15 @@ func (w *worker) fetchKnownHistory(threadID string) {
 		if err != nil {
 			w.releaseHistoryTargets([]archiveTarget{target})
 			failed++
+		} else if more {
+			w.historyProgress[target.id] = progress
+			targets = append(targets, target)
 		} else {
+			delete(w.historyProgress, target.id)
 			completed++
 		}
 	}
-	status(fmt.Sprintf("Messenger: đã tải phần gần đây của %d/%d hội thoại; %d tin chưa giải mã/hỗ trợ. Cuộn lên để tự lấy tin cũ hơn.", completed, len(targets), skipped))
+	status(fmt.Sprintf("Messenger: đã tải phần gần đây của %d/%d hội thoại; %d tin chưa giải mã/hỗ trợ. Cuộn lên để tự lấy tin cũ hơn.", completed, total, skipped))
 }
 
 var errInteractiveYield = errors.New("yielding background backfill to interactive scroll")
@@ -745,7 +763,8 @@ func (w *worker) startOlderHistory(c command) {
 		w.interactiveWaiting.Add(1)
 		acquired := w.historyBusy.CompareAndSwap(false, true)
 		if !acquired {
-			deadline := time.Now().Add(2 * time.Second)
+			// A background FetchMessages call can take up to 20 seconds.
+			deadline := time.Now().Add(22 * time.Second)
 			for time.Now().Before(deadline) && w.baseContext().Err() == nil {
 				time.Sleep(50 * time.Millisecond)
 				if w.historyBusy.CompareAndSwap(false, true) {
@@ -766,6 +785,9 @@ func (w *worker) startOlderHistory(c command) {
 
 		ctx, cancel := context.WithTimeout(w.baseContext(), 2*time.Minute)
 		defer cancel()
+		if strings.HasPrefix(c.RequestID, "media-") {
+			ctx = context.WithValue(ctx, galleryPageKey{}, true)
+		}
 		target := targets[0]
 		skipped := 0
 		next, more, err := readDirectionalArchivePage(ctx, c.Before, c.Newer, func(ctx context.Context, before int64) (*securehistory.MessageRange, error) {
@@ -801,6 +823,22 @@ func (w *worker) startOlderHistory(c command) {
 					continue
 				}
 				msgCtx := withArchiveMediaPaths(ctx, message.Attachments)
+				if ctx.Value(galleryPageKey{}) == true {
+					media := w.extractE2EEMessageDetailed(msgCtx, decoded.Message)
+					recalled := media.isEditOrRevoke && media.text == "[Tin nhắn đã được thu hồi]"
+					if recalled || len(media.attachments) > 0 || strings.Contains(strings.ToLower(media.text), "http") {
+						id := string(decoded.Info.ID)
+						if recalled {
+							id = media.targetMsgID
+						}
+						emit(map[string]any{
+							"event": "message", "history_page": true, "request_id": c.RequestID,
+							"thread_id": c.ThreadID, "id": id, "timestamp": decoded.Info.Timestamp.UnixMilli(),
+							"attachments": media.attachments, "recalled": recalled, "text": media.text,
+						})
+					}
+					continue
+				}
 				w.emitE2EEMessageTo(msgCtx, decoded, true, func(event map[string]any) {
 					event["history_page"] = true
 					event["request_id"] = c.RequestID
@@ -833,6 +871,9 @@ func (w *worker) startOlderHistory(c command) {
 			}
 		}
 		done(next, more, outCursor, "")
+		if ctx.Value(galleryPageKey{}) == true {
+			return
+		}
 		label := "lịch sử cũ"
 		if c.Newer {
 			label = "lịch sử mới hơn"

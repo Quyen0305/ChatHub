@@ -609,7 +609,11 @@ pub fn bgra_to_yuv420_and_rgb24_bilinear(
     w: u32,
     h: u32,
 ) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let sn = dimensions(sw, sh)?;
+    // A window can have an odd size. Only the encoded YUV output must be even.
+    if !(2..=16384).contains(&sw) || !(2..=16384).contains(&sh) {
+        return Err("invalid BGRA dimensions".into());
+    }
+    let sn = sw as usize * sh as usize;
     let n = dimensions(w, h)?;
     if src.len() < sn * 4 {
         return Err("short BGRA buffer".into());
@@ -630,12 +634,12 @@ pub fn bgra_to_yuv420_and_rgb24_bilinear(
         }
     } else {
         // Fixed-point 16.16 bilinear sampling across source pixels
-        let x_step = (((swu as u64) << 16) / wu as u64) as u32;
-        let y_step = (((shu as u64) << 16) / hu as u64) as u32;
+        let x_step = ((sw - 1) << 16) / (w - 1);
+        let y_step = ((sh - 1) << 16) / (h - 1);
         let max_sx = swu - 1;
         let max_sy = shu - 1;
         for y in 0..hu {
-            let sy_fp = (y as u32).wrapping_mul(y_step);
+            let sy_fp = if y + 1 == hu { (sh - 1) << 16 } else { y as u32 * y_step };
             let sy0 = (sy_fp >> 16) as usize;
             let sy1 = (sy0 + 1).min(max_sy);
             let fy = ((sy_fp >> 8) & 0xFF) as u32;
@@ -644,7 +648,7 @@ pub fn bgra_to_yuv420_and_rgb24_bilinear(
             let row1 = sy1 * swu * 4;
             let out_row = y * wu * 3;
             for x in 0..wu {
-                let sx_fp = (x as u32).wrapping_mul(x_step);
+                let sx_fp = if x + 1 == wu { (sw - 1) << 16 } else { x as u32 * x_step };
                 let sx0 = (sx_fp >> 16) as usize;
                 let sx1 = (sx0 + 1).min(max_sx);
                 let fx = ((sx_fp >> 8) & 0xFF) as u32;
@@ -1114,7 +1118,7 @@ mod tests {
         let mut dec = H264VideoCodec::new().unwrap();
         let mut dep = H264Depacketizer::default();
         let mut seq = 1u16;
-        for (frame, (w, h)) in [(640, 360), (1280, 720), (640, 360)]
+        for (frame, (w, h)) in [(640, 360), (1280, 720), (720, 1280), (640, 360)]
             .into_iter()
             .enumerate()
         {
@@ -1131,7 +1135,7 @@ mod tests {
             }
             let (dw, dh, rgb) = decoded.expect("decoded RGB frame");
             assert_eq!((dw, dh), (w as u32, h as u32));
-            let jpeg = encode_rgb_to_jpeg(&rgb, dw as u16, dh as u16, 75).unwrap();
+            let jpeg = encode_rgb_to_jpeg(&rgb, dw as u16, dh as u16, 96).unwrap();
             assert_eq!(&jpeg[..2], &[0xff, 0xd8]);
             assert_eq!(&jpeg[jpeg.len() - 2..], &[0xff, 0xd9]);
         }
@@ -1174,6 +1178,12 @@ mod tests {
             yuv[5],
             (vals.iter().map(|v| v.2 as u32).sum::<u32>() / 4) as u8
         );
+    }
+    #[test]
+    fn odd_window_keeps_all_four_corners() {
+        let bgra: Vec<_> = (0..35).flat_map(|i| [0, 0, i, 255]).collect();
+        let (_, rgb) = bgra_to_yuv420_and_rgb24_bilinear(&bgra, 7, 5, 4, 2).unwrap();
+        assert_eq!([rgb[0], rgb[9], rgb[12], rgb[21]], [0, 6, 28, 34]);
     }
     #[test]
     fn bgra_nearest_scale_preserves_coordinates() {

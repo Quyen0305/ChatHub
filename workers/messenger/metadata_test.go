@@ -42,6 +42,48 @@ func metadataWorker() *worker {
 	return &worker{userID: 1, kinds: make(map[string]table.ThreadType), titles: make(map[string]string)}
 }
 
+func TestMessengerMappedThreadMuteAndActivity(t *testing.T) {
+	w := metadataWorker()
+	out := captureMetadataEvents(t, func() {
+		w.handleTable(&table.LSTable{
+			LSDeleteThenInsertThread:   []*table.LSDeleteThenInsertThread{{ThreadKey: 777, ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE, MuteExpireTimeMs: -1}},
+			LSVerifyHybridThreadExists: []*table.LSVerifyHybridThreadExists{{ThreadKey: 777, ThreadJID: 42, ThreadType: table.ENCRYPTED_OVER_WA_ONE_TO_ONE}},
+			LSAddParticipantIdToGroupThread: []*table.LSAddParticipantIdToGroupThread{
+				{ThreadKey: 777, ContactId: 42, ReadWatermarkTimestampMs: 2000, DeliveredWatermarkTimestampMs: 3000},
+				{ThreadKey: 777, ContactId: 1, ReadWatermarkTimestampMs: 5000},
+			},
+			LSUpdateTypingIndicator: []*table.LSUpdateTypingIndicator{{ThreadKey: 777, SenderId: 42, IsTyping: true}},
+		})
+		w.handleE2EEEvent(&events.Receipt{MessageSource: waTypes.MessageSource{
+			Chat: waTypes.NewJID("777", waTypes.MessengerServer), Sender: waTypes.NewJID("42", waTypes.MessengerServer)},
+			Type: waTypes.ReceiptTypeRead, MessageIDs: []string{"one"}})
+	})
+	thread := metadataEvent(t, out, "thread", "thread_id", "42")
+	if thread["mute_until"] != float64(-1) || thread["peer_read_ts"] != float64(2000) || thread["peer_delivered_ts"] != float64(3000) {
+		t.Fatal(thread)
+	}
+	if metadataEvent(t, out, "typing", "thread_id", "42")["active"] != true || metadataEvent(t, out, "receipt", "thread_id", "42")["status"] != "read" {
+		t.Fatal(out)
+	}
+	for _, enabled := range []bool{false, true} {
+		cmd := command{AccountID: "1", ThreadID: "42", Enabled: &enabled}
+		task := w.muteTask(cmd)
+		if task == nil || task.ThreadKey != 777 || (task.MuteExpireTimeMS < 0) != enabled {
+			t.Fatal(task)
+		}
+		cmd.AccountID = "2"
+		if w.muteTask(cmd) != nil {
+			t.Fatal("accepted another account")
+		}
+	}
+	out = captureMetadataEvents(t, func() {
+		w.handleTable(&table.LSTable{LSUpdateThreadMuteSetting: []*table.LSUpdateThreadMuteSetting{{ThreadKey: 777, MuteExpireTimeMS: 0}}})
+	})
+	if metadataEvent(t, out, "thread", "thread_id", "42")["mute_until"] != float64(0) {
+		t.Fatal(out)
+	}
+}
+
 func TestExplicitAvatarRefreshFetchesCachedPhotoOnceAndDeduplicatesInFlight(t *testing.T) {
 	w := metadataWorker()
 	w.contacts = map[string]contactMetadata{"42": {name: "An", avatarURL: "https://example.test/stale.jpg"}}

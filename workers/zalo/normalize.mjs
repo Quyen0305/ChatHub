@@ -419,10 +419,8 @@ export function normalizeReceipts(receipts, status, ownId) {
     // Same server msgId used by live messages and phone history; realMsgId is E2EE metadata.
     const id = safeIdString(d?.msgId);
     if (!thread_id || !id) return [];
-    const recipients =
-      receipt.type === 1
-        ? d?.[status === 'read' ? 'seenUids' : 'deliveredUids']
-        : [status === 'read' ? d?.idTo || thread_id : d?.deliveredUids?.[0]];
+    const recipients = status === 'delivered' ? d?.deliveredUids
+      : d?.seenUids ?? (receipt.type === 0 && d?.idTo ? [d.idTo] : []);
     if (!Array.isArray(recipients)) return [];
     const uniqueSenders = [...new Set(recipients.map(safeIdString).filter((uid) => uid && uid !== ownId))];
     return uniqueSenders.map((sender_id) => ({
@@ -435,6 +433,21 @@ export function normalizeReceipts(receipts, status, ownId) {
   });
 }
 
+export function seenMessageParams(message, threadId, type, account) {
+  const data = message?.data;
+  if (!data || ![0, 1].includes(type) || message.type !== type || String(message.threadId) !== threadId ||
+      message.isSelf || String(data.uidFrom) === account || String(data.uidFrom) === '0' ||
+      ['chat.delete', 'chat.undo'].includes(data.msgType)) return null;
+  const msgId = safeIdString(data.msgId);
+  const cliMsgId = safeIdString(data.cliMsgId);
+  const uidFrom = safeIdString(data.uidFrom);
+  const idTo = safeIdString(data.idTo);
+  if (![msgId, cliMsgId, uidFrom, idTo].every(id => /^\d{1,40}$/.test(id)) ||
+      (type === 0 ? uidFrom !== threadId || idTo !== account : idTo !== threadId) ||
+      !data.msgType || !normalizeTimestampMs(data.ts)) return null;
+  return { msgId, cliMsgId, uidFrom, idTo, msgType: data.msgType, st: data.st, at: data.at, cmd: data.cmd, ts: data.ts };
+}
+
 export function normalizeOnlineFriends(snapshot, ownId) {
   if (!Array.isArray(snapshot?.onlines)) return null;
   // status contains custom text. Membership in onlines is online evidence.
@@ -443,17 +456,19 @@ export function normalizeOnlineFriends(snapshot, ownId) {
 
 function extractAttachmentItem(item, msgType) {
   if (!item || typeof item !== 'object') return null;
-  const href = pickFirstValidUrl(item.hdUrl, item.oriUrl, item.normalUrl, item.href, item.rawUrl);
-  const thumb = pickFirstValidUrl(item.thumb, item.thumbUrl);
+  const params = tryParseJsonObject(item.params) || item.params;
+  const href = pickFirstValidUrl(item.hdUrl, item.oriUrl, item.normalUrl, item.href, item.rawUrl,
+    params?.hdUrl, params?.oriUrl, params?.normalUrl);
+  const thumb = pickFirstValidUrl(item.thumb, item.thumbUrl, params?.thumbUrl);
   const title = (typeof item.title === 'string' && item.title.trim()) || (typeof item.fileName === 'string' && item.fileName.trim()) || '';
   if (!href && !thumb) return null;
-  if (msgType === 'chat.photo' || msgType === 'chat.gif' || /\.(jpe?g|png|gif|webp)(\?|$)/i.test(href || thumb)) {
-    const imgUrl = href || thumb;
-    return { kind: 'image', url: imgUrl, preview_url: thumb || imgUrl, name: title };
+  const image = /\.(jpe?g|png|gif|webp)([?#]|$)/i.test(href);
+  if (/\.(mp4|mov|webm|m4v)([?#]|$)/i.test(href) || (msgType === 'chat.video.msg' && !image)) {
+    return { kind: 'video', url: href, preview_url: thumb, name: title || 'Video' };
   }
-  if (msgType === 'chat.video.msg') {
-    const vidUrl = href || thumb;
-    return { kind: 'video', url: vidUrl, preview_url: thumb || vidUrl, name: title || 'Video' };
+  if (msgType === 'chat.photo' || msgType === 'chat.gif' || msgType === 'chat.doodle' || image) {
+    const imgUrl = href || thumb || pickFirstValidUrl(params?.hd);
+    return { kind: 'image', url: imgUrl, preview_url: thumb || imgUrl, name: title };
   }
   if (msgType === 'share.file') {
     if (!href) return null;
@@ -488,6 +503,10 @@ export function extractZaloContent(d) {
 
   if (typeof c === 'string') {
     const trimmed = c.trim();
+    if (msgType === 'chat.video.msg' && sanitizeMediaUrl(trimmed)) {
+      attachments.push({ kind: 'video', url: sanitizeMediaUrl(trimmed), preview_url: '', name: 'Video' });
+      return { text: '[Video]', attachments };
+    }
     if (msgType === 'chat.photo' || msgType === 'chat.gif') {
       const cleanUrl = sanitizeMediaUrl(trimmed);
       if (cleanUrl) {
@@ -592,19 +611,33 @@ export function extractZaloContent(d) {
       }
     }
 
+    if (msgType === 'chat.video.msg') {
+      if (href || thumb) {
+        attachments.push({ kind: 'video', url: href, preview_url: thumb, name: title || 'Video' });
+      }
+      if (Array.isArray(c._extraAttachments)) {
+        for (const extra of c._extraAttachments) {
+          const item = extractAttachmentItem(extra, msgType);
+          if (item) attachments.push(item);
+        }
+      }
+      return { text: title || desc || '[Video]', attachments };
+    }
     if (
       msgType === 'chat.photo' ||
       msgType === 'chat.gif' ||
       msgType === 'chat.doodle' ||
       ((href || thumb) && /\.(jpe?g|png|gif|webp)(\?|$)/i.test(href || thumb))
     ) {
-      const imgUrl = href || thumb;
+      const hd = pickFirstValidUrl(params?.hd);
+      const imgUrl = href || thumb || hd;
       const previewUrl = thumb || href;
       if (imgUrl) {
         attachments.push({
           kind: 'image',
           url: imgUrl,
           preview_url: previewUrl,
+          ...(hd && hd !== imgUrl && hd !== previewUrl ? {hd_url:hd} : {}),
           name: title,
         });
       }
@@ -616,18 +649,6 @@ export function extractZaloContent(d) {
       }
       const caption = desc || title || '[Hình ảnh]';
       return { text: caption, attachments };
-    }
-
-    if (msgType === 'chat.video.msg') {
-      if (href || thumb) {
-        attachments.push({
-          kind: 'video',
-          url: href || thumb,
-          preview_url: thumb || href,
-          name: title || 'Video',
-        });
-      }
-      return { text: title || desc || '[Video]', attachments };
     }
 
     if (msgType === 'chat.voice') {
@@ -721,6 +742,9 @@ export function normalizeMessage(message) {
     timestamp,
     attachments,
   };
+  if (d.msgType === 'chat.undo' && typeof message.recalled_text === 'string') {
+    normalized.recalled_text = message.recalled_text;
+  }
   if (call) {
     normalized.call = call;
   }
@@ -843,4 +867,23 @@ export async function withDeadline(action, timeoutMs) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// zca-js getMute returns separate direct and group lists. setMute uses seconds.
+export function normalizeMuteList(data, now = Date.now()) {
+  if (!Array.isArray(data?.chatEntries) || !Array.isArray(data?.groupChatEntries)) return null;
+  const mutes = new Map();
+  for (const [type, rows] of [data.chatEntries, data.groupChatEntries].entries()) {
+    for (const row of rows) {
+      const id = String(row?.id ?? '');
+      if (!/^\d{1,40}$/.test(id)) continue;
+      const duration = Number(row.duration);
+      const start = normalizeTimestampMs(row.startTime);
+      if (duration !== -1 && (!Number.isSafeInteger(duration) || duration <= 0 || !start)) continue;
+      const until = duration === -1 ? -1 : start + duration * 1000;
+      if (!Number.isSafeInteger(until) || (until !== -1 && until <= now)) continue;
+      mutes.set(type + ':' + id, { thread_type:type, thread_id:id, mute_until:until });
+    }
+  }
+  return mutes;
 }

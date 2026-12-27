@@ -58,7 +58,7 @@ fn is_numeric_id(s: &str) -> bool {
 }
 
 fn is_dm_thread(platform: &str, kind: u32) -> bool {
-    (platform == "messenger" && matches!(kind, 0 | 1 | 15)) || (platform == "zalo" && kind == 0)
+    (platform == "messenger" && matches!(kind, 0 | 1 | 7 | 10 | 13 | 15)) || (platform == "zalo" && kind == 0)
 }
 
 fn clean_str(s: &str) -> Cow<'_, str> {
@@ -142,6 +142,9 @@ pub struct Attachment {
     pub url: String,
     pub preview_url: String,
     pub name: String,
+    pub subtitle: String,
+    pub header: String,
+    pub header_avatar: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -155,6 +158,7 @@ pub struct CallInfo {
     pub mode: String,
     pub state: String,
     pub duration_sec: u64,
+    pub paired: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -169,6 +173,7 @@ pub struct ThreadMember {
 pub struct Contact {
     pub name: String,
     pub avatar_url: String,
+    pub cover_url: String,
     pub online: bool,
     pub last_active_ts: i64,
 }
@@ -194,6 +199,7 @@ pub struct Message {
     pub sender: String,
     pub sender_avatar: String,
     pub text: String,
+    pub recalled_text: Option<String>,
     pub own: bool,
     pub historical: bool,
     pub timestamp: i64,
@@ -224,8 +230,28 @@ fn message_order(a: &Message, b: &Message) -> Ordering {
     })
 }
 
+const RECALLED_TEXT: &str = "[Tin nhắn đã được thu hồi]";
+
+fn recallable(text: &str) -> bool {
+    !text.trim().is_empty() && !is_call_signal(text) && !matches!(text, RECALLED_TEXT
+        | "[Hình ảnh]" | "[Nhãn dán]" | "[Video]" | "[Tin nhắn thoại]"
+        | "[Tin nhắn không phải văn bản]" | "[Liên kết]" | "[Tệp]")
+}
+
 fn merge_message(existing: &mut Message, mut incoming: Message, recalled: bool) {
-    let is_recalled = recalled || incoming.text == "[Tin nhắn đã được thu hồi]";
+    if existing.text == RECALLED_TEXT {
+        if existing.recalled_text.is_none() && incoming.text == RECALLED_TEXT {
+            existing.recalled_text = incoming.recalled_text;
+        }
+        return;
+    }
+    let is_recalled = recalled || incoming.text == RECALLED_TEXT;
+    if is_recalled {
+        incoming.own = existing.own;
+        if existing.call.is_none() && recallable(&existing.text) {
+            incoming.recalled_text = Some(std::mem::take(&mut existing.text));
+        }
+    }
     if incoming.sender_avatar.is_empty() && !existing.sender_avatar.is_empty() {
         incoming.sender_avatar = std::mem::take(&mut existing.sender_avatar);
     }
@@ -253,8 +279,16 @@ fn merge_message(existing: &mut Message, mut incoming: Message, recalled: bool) 
     if !is_recalled && incoming.attachments.is_empty() && !existing.attachments.is_empty() {
         incoming.attachments = std::mem::take(&mut existing.attachments);
     }
-    if !is_recalled && incoming.call.is_none() && existing.call.is_some() {
-        incoming.call = existing.call.take();
+    if !is_recalled {
+        if let (Some(old), Some(new)) = (&existing.call, &mut incoming.call) {
+            new.paired |= old.paired;
+            if old.paired && (old.state == "rejected" || matches!(new.state.as_str(), "ongoing" | "started")) {
+                new.state.clone_from(&old.state);
+                incoming.text.clone_from(&existing.text);
+            }
+        } else if incoming.call.is_none() {
+            incoming.call = existing.call.take();
+        }
     }
     incoming.historical = existing.historical || incoming.historical;
     *existing = incoming;
@@ -328,21 +362,103 @@ pub struct Thread {
     pub kind: u32,
     pub title: String,
     pub avatar_url: String,
+    pub cover_url: String,
+    pub cover_state: CoverState,
     pub snippet: String,
     pub timestamp: i64,
     pub online: bool,
     pub last_active_ts: i64,
     pub typing: Vec<(String, Instant)>,
+    pub mute_until: i64,
     pub member_count: u32,
     pub members: Vec<ThreadMember>,
     pub unread_count: u32,
     pub last_read_ts: i64,
+    peer_read_ts: i64,
+    peer_delivered_ts: i64,
+    peer_receipts: HashMap<String, ReceiptStatus>,
+    peer_receipt_order: std::collections::VecDeque<String>,
+    pub reported_read: HashSet<String>,
     pub messages: Vec<Message>,
     pub draft: String,
     pub history: HistoryWindow,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CoverState {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Unavailable,
+}
+
+impl CoverState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Loading => "loading",
+            Self::Ready => "ready",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ReceiptStatus {
+    Delivered,
+    Read,
+}
+
 impl Thread {
+    pub fn message_status<'a>(&self, message: &'a Message) -> &'a str {
+        if !message.own || message.text == RECALLED_TEXT || message.id.starts_with("local-call:") {
+            return "";
+        }
+        if !matches!(message.status.as_str(), "" | "Đã gửi") {
+            return &message.status;
+        }
+        let exact = self.peer_receipts.get(&message.id).copied();
+        if exact == Some(ReceiptStatus::Read)
+            || (message.timestamp > 0 && message.timestamp <= self.peer_read_ts)
+        {
+            "Đã xem"
+        } else if exact == Some(ReceiptStatus::Delivered)
+            || (message.timestamp > 0 && message.timestamp <= self.peer_delivered_ts)
+        {
+            "Đã nhận"
+        } else {
+            "Đã gửi"
+        }
+    }
+
+    fn record_peer_receipt(&mut self, event: &Value, status: ReceiptStatus) {
+        let watermark = get_timestamp(event, "watermark_ts");
+        if watermark > 0 {
+            let target = match status {
+                ReceiptStatus::Delivered => &mut self.peer_delivered_ts,
+                ReceiptStatus::Read => &mut self.peer_read_ts,
+            };
+            *target = (*target).max(watermark);
+        }
+        for id in event["message_ids"].as_array().into_iter().flatten().take(512) {
+            let Some(id) = id.as_str().filter(|id| !id.is_empty() && id.len() <= 200) else {
+                continue;
+            };
+            if let Some(previous) = self.peer_receipts.get_mut(id) {
+                *previous = (*previous).max(status);
+            } else {
+                if self.peer_receipt_order.len() >= 1024
+                    && let Some(old) = self.peer_receipt_order.pop_front()
+                {
+                    self.peer_receipts.remove(&old);
+                }
+                self.peer_receipt_order.push_back(id.to_owned());
+                self.peer_receipts.insert(id.to_owned(), status);
+            }
+        }
+    }
+
     pub fn web_snapshot(&self, selected: bool) -> Value {
         let encode_messages = |messages: &[Message]| -> Vec<Value> {
             messages
@@ -352,12 +468,22 @@ impl Thread {
                         .attachments
                         .iter()
                         .map(|a| {
-                            json!({
+                            let mut obj = json!({
                                 "kind": a.kind,
                                 "url": a.url,
                                 "preview_url": a.preview_url,
                                 "name": a.name,
-                            })
+                            });
+                            if !a.subtitle.is_empty() {
+                                obj["subtitle"] = json!(a.subtitle);
+                            }
+                            if !a.header.is_empty() {
+                                obj["header"] = json!(a.header);
+                            }
+                            if !a.header_avatar.is_empty() {
+                                obj["header_avatar"] = json!(a.header_avatar);
+                            }
+                            obj
                         })
                         .collect();
                     let reacts: Vec<Value> = m
@@ -379,7 +505,7 @@ impl Thread {
                         "own": m.own,
                         "historical": m.historical,
                         "timestamp": m.timestamp,
-                        "status": m.status,
+                        "status": self.message_status(m),
                         "attachments": atts,
                         "reactions": reacts,
                     });
@@ -389,6 +515,9 @@ impl Thread {
                             "state": call.state,
                             "duration_sec": call.duration_sec,
                         });
+                    }
+                    if selected && let Some(original) = &m.recalled_text {
+                        obj["recalled_text"] = json!(original);
                     }
                     obj
                 })
@@ -405,9 +534,17 @@ impl Thread {
                         "sender": m.sender,
                         "own": m.own,
                         "historical": m.historical,
-                        "text": m.text.chars().take(512).collect::<String>(),
+                        "text": if is_call_signal(&m.text) {
+                            if m.text.len() <= 8192 && m.text.ends_with(']') {
+                                m.text.clone()
+                            } else {
+                                "📞 Cuộc gọi P2P ChatHub".to_owned()
+                            }
+                        } else {
+                            m.text.chars().take(512).collect::<String>()
+                        },
                         "timestamp": m.timestamp,
-                        "status": m.status,
+                        "status": self.message_status(m),
                     })]
                 })
                 .unwrap_or_default()
@@ -435,11 +572,14 @@ impl Thread {
             "kind": self.kind,
             "title": self.title,
             "avatar_url": self.avatar_url,
+            "cover_url": self.cover_url,
+            "cover_state": self.cover_state.as_str(),
             "snippet": self.snippet,
             "timestamp": self.activity_ts(),
             "online": self.online,
             "last_active_ts": self.last_active_ts,
             "typing": typing_names,
+            "mute_until": self.mute_until,
             "member_count": self.member_count.max(self.members.len() as u32),
             "members": members_json,
             "unread_count": self.unread_count,
@@ -492,6 +632,9 @@ pub struct Model {
     pub contacts: HashMap<(String, String, String), Contact>,
     pub live_notifications: Vec<LiveNotification>,
     next_notif_seq: u64,
+    // A server mute list can arrive before the inbox. Do not create phantom chats.
+    pending_mutes: HashMap<(String, String, String), i64>,
+    early_activity: std::collections::VecDeque<(Instant, Value)>,
     thread_index: HashMap<(String, String, String), usize>,
     sender_threads: HashMap<(String, String, String), Vec<usize>>,
 }
@@ -501,6 +644,8 @@ impl Model {
         self.threads.retain(|thread| thread.platform != platform);
         self.contacts.retain(|(p, _, _), _| p != platform);
         self.live_notifications.retain(|n| n.platform != platform);
+        self.pending_mutes.retain(|(p,_,_),_| p != platform);
+        self.early_activity.retain(|(_,e)| e["platform"] != platform);
         self.thread_index.clear();
         self.sender_threads.clear();
         self.sync_indices();
@@ -618,7 +763,12 @@ impl Model {
 
     pub fn expire_typing(&mut self, now: Instant) -> bool {
         let mut changed = false;
+        let wall = now_epoch_ms();
         for thread in &mut self.threads {
+            if thread.mute_until > 0 && thread.mute_until <= wall {
+                thread.mute_until = 0;
+                changed = true;
+            }
             let before = thread.typing.len();
             thread.typing.retain(|(_, expires_at)| *expires_at > now);
             if thread.typing.len() != before {
@@ -705,6 +855,7 @@ impl Model {
             sender: "Bạn".into(),
             sender_avatar: String::new(),
             text: text.into(),
+            recalled_text: None,
             own: true,
             historical: false,
             timestamp,
@@ -778,6 +929,7 @@ impl Model {
             sender: "Bạn".into(),
             sender_avatar: String::new(),
             text: caption.to_owned(),
+            recalled_text: None,
             own: true,
             historical: false,
             timestamp,
@@ -815,7 +967,12 @@ impl Model {
                         if messages[echo_idx].status.is_empty() {
                             messages[echo_idx].status = "Đã gửi".into();
                         }
-                        if messages[echo_idx].attachments.is_empty()
+                        if echo_idx == index {
+                            messages[index].status = "Đã gửi".into();
+                            return true;
+                        }
+                        if messages[echo_idx].text != RECALLED_TEXT
+                            && messages[echo_idx].attachments.is_empty()
                             && !messages[index].attachments.is_empty()
                         {
                             let atts = std::mem::take(&mut messages[index].attachments);
@@ -825,6 +982,7 @@ impl Model {
                     } else {
                         messages[index].id = remote_id.to_owned();
                         messages[index].status = "Đã gửi".into();
+                        messages.sort_by(message_order);
                     }
                 } else {
                     messages[index].status = "Chưa xác nhận gửi".into();
@@ -943,6 +1101,46 @@ impl Model {
             return Ok(());
         }
 
+        if event_kind == "thread_cover" {
+            let id = get_id(event, "thread_id");
+            let cover = get_str(event, "cover_url");
+            if platform == "messenger"
+                && let Some(idx) = self.find_thread_index(&platform, &account_id, &id)
+                && is_dm_thread(&platform, self.threads[idx].kind)
+            {
+                let thread = &mut self.threads[idx];
+                thread.cover_state = if cover.is_empty() {
+                    CoverState::Unavailable
+                } else {
+                    thread.cover_url = cover.into_owned();
+                    CoverState::Ready
+                };
+            }
+            return Ok(());
+        }
+
+        if event_kind == "thread_mute" {
+            let id = get_id(event, "thread_id");
+            let until = event["mute_until"].as_i64().ok_or("Thiếu hạn tắt thông báo.")?;
+            if id.is_empty() { return Err("Thiếu hội thoại."); }
+            let key = (platform.into_owned(), account_id.into_owned(), id.into_owned());
+            if let Some(&idx) = self.thread_index.get(&key) {
+                self.threads[idx].mute_until = until;
+            } else if until == 0 {
+                self.pending_mutes.remove(&key);
+            } else if self.pending_mutes.len() < 20_000 {
+                self.pending_mutes.insert(key, until);
+            }
+            return Ok(());
+        }
+        if platform == "messenger" && matches!(event_kind.as_ref(), "typing" | "receipt") {
+            let id = get_id(event, "thread_id");
+            if !id.is_empty() && self.find_thread_index(&platform, &account_id, &id).is_none() {
+                if self.early_activity.len() >= 512 { self.early_activity.pop_front(); }
+                self.early_activity.push_back((Instant::now(), event.clone()));
+                return Ok(());
+            }
+        }
         if event_kind == "typing" {
             let thread_id = get_id(event, "thread_id");
             if thread_id.is_empty() {
@@ -958,6 +1156,9 @@ impl Model {
             };
             let active = event.get("active").and_then(Value::as_bool).unwrap_or(true);
             let sender_id = get_id(event, "sender_id").into_owned();
+            if !sender_id.is_empty() && sender_id == account_id.as_ref() {
+                return Ok(());
+            }
             let raw_sender = get_str(event, "sender").into_owned();
             let mut resolved_name = raw_sender.clone();
             let lookup_id = if !sender_id.is_empty() {
@@ -1033,10 +1234,16 @@ impl Model {
             let status = get_str(event, "status");
             let is_read_status =
                 event_kind == "read" || status.is_empty() || status == "read" || status == "seen";
-            if is_self
-                && is_read_status
-                && let Some(thread) = self.threads.get_mut(idx)
-            {
+            let thread = &mut self.threads[idx];
+            if is_self && is_read_status {
+                let watermark = get_timestamp(event, "watermark_ts");
+                if watermark > 0 {
+                    thread.last_read_ts = thread.last_read_ts.max(watermark);
+                    if thread.last_read_ts >= thread.activity_ts() {
+                        thread.unread_count = 0;
+                    }
+                    return Ok(());
+                }
                 let read_ts = get_timestamp(event, "last_read_ts")
                     .max(get_timestamp(event, "timestamp"))
                     .max(thread.activity_ts());
@@ -1044,6 +1251,12 @@ impl Model {
                     thread.last_read_ts = read_ts;
                 }
                 thread.unread_count = 0;
+            } else if !is_self {
+                if is_read_status {
+                    thread.record_peer_receipt(event, ReceiptStatus::Read);
+                } else if status == "delivered" {
+                    thread.record_peer_receipt(event, ReceiptStatus::Delivered);
+                }
             }
             return Ok(());
         }
@@ -1062,6 +1275,7 @@ impl Model {
             }
             let name = get_str(event, "name");
             let avatar_url = get_str(event, "avatar_url");
+            let cover_url = get_str(event, "cover_url");
             let contact_key = (
                 platform.as_ref().to_owned(),
                 account_id.as_ref().to_owned(),
@@ -1074,9 +1288,13 @@ impl Model {
             if !avatar_url.is_empty() {
                 entry.avatar_url = avatar_url.into_owned();
             }
+            if !cover_url.is_empty() {
+                entry.cover_url = cover_url.into_owned();
+            }
+            let resolved_cover = entry.cover_url.clone();
             let resolved_name = entry.name.clone();
             let resolved_avatar = entry.avatar_url.clone();
-            if resolved_name.is_empty() && resolved_avatar.is_empty() {
+            if resolved_name.is_empty() && resolved_avatar.is_empty() && resolved_cover.is_empty() {
                 return Ok(());
             }
 
@@ -1095,6 +1313,9 @@ impl Model {
                     continue;
                 };
                 if t.id == cid.as_ref() {
+                    if !resolved_cover.is_empty() && is_dm_thread(&t.platform, t.kind) {
+                        t.cover_url = resolved_cover.clone();
+                    }
                     if !resolved_name.is_empty()
                         && (t.title.is_empty() || t.title == t.id || is_numeric_id(&t.title))
                     {
@@ -1162,7 +1383,7 @@ impl Model {
                     .iter_mut()
                     .chain(thread.history.messages.iter_mut())
                     .chain(thread.history.pending.iter_mut())
-                    .filter(|m| m.id == message_id.as_ref())
+                    .filter(|m| m.id == message_id.as_ref() && m.text != RECALLED_TEXT)
                 {
                     if !sender_id.is_empty() {
                         msg.reactions.retain(|r| r.sender_id != sender_id.as_ref());
@@ -1190,7 +1411,7 @@ impl Model {
         }
 
         let id = get_id(event, "thread_id");
-        let message_id = get_id(event, "id");
+        let mut message_id = get_id(event, "id");
         if id.is_empty() || (event_kind == "message" && message_id.is_empty()) {
             return Err("Dữ liệu hội thoại không hợp lệ.");
         }
@@ -1339,6 +1560,13 @@ impl Model {
             account_id.as_ref().to_owned(),
             id.as_ref().to_owned(),
         );
+        let paged = event["history_page"].as_bool() == Some(true);
+        if paged && !self.thread_index.get(&thread_key).is_some_and(|&idx| {
+            let h = &self.threads[idx].history;
+            h.loading && h.request_id == get_str(event, "request_id").as_ref()
+        }) {
+            return Ok(());
+        }
         let index = match self.thread_index.get(&thread_key).copied() {
             Some(i) => i,
             None => {
@@ -1350,20 +1578,43 @@ impl Model {
                     kind,
                     title: thread_key.2.clone(),
                     avatar_url: String::new(),
+                    cover_url: String::new(),
+                    cover_state: CoverState::Idle,
                     snippet: String::new(),
                     timestamp: 0,
                     online: false,
                     last_active_ts: 0,
                     typing: Vec::new(),
+                    mute_until: 0,
                     member_count: 0,
                     members: Vec::new(),
                     unread_count: 0,
                     last_read_ts: 0,
+                    peer_read_ts: 0,
+                    peer_delivered_ts: 0,
+                    peer_receipts: HashMap::new(),
+                    peer_receipt_order: std::collections::VecDeque::new(),
+                    reported_read: HashSet::new(),
                     messages: vec![],
                     draft: String::new(),
                     history: HistoryWindow::default(),
                 });
                 self.thread_index.insert(thread_key.clone(), idx);
+                if let Some(until) = self.pending_mutes.remove(&thread_key) {
+                    self.threads[idx].mute_until = until;
+                }
+                if platform == "messenger" && !self.early_activity.is_empty() {
+                    for _ in 0..self.early_activity.len() {
+                        let Some((when, ev)) = self.early_activity.pop_front() else { break };
+                        let ttl = if ev["event"] == "typing" { TYPING_TTL } else { Duration::from_secs(300) };
+                        if when.elapsed() >= ttl { continue; }
+                        if ev["account_id"] == thread_key.1 && ev["thread_id"] == thread_key.2 {
+                            self.apply_with_selected(&ev, selected)?;
+                        } else {
+                            self.early_activity.push_back((when, ev));
+                        }
+                    }
+                }
                 idx
             }
         };
@@ -1394,15 +1645,30 @@ impl Model {
             return Ok(());
         }
 
-        let paged = event["history_page"].as_bool() == Some(true);
-        if paged
-            && (!self.threads[index].history.loading
-                || self.threads[index].history.request_id != get_str(event, "request_id").as_ref())
-        {
-            return Ok(());
+        let is_recalled = event_kind == "message"
+            && (event["recalled"].as_bool() == Some(true) || event["text"] == RECALLED_TEXT);
+        let mut ev_ts = get_timestamp(event, "timestamp");
+        let mut recalled_text = None;
+        if event_kind == "message" {
+            let t = &self.threads[index];
+            // An undo can arrive while an older copy is still being paged in.
+            let mut copies = t.messages.iter().chain(&t.history.messages)
+                .chain(&t.history.pending).filter(|m| m.id == message_id);
+            if is_recalled {
+                recalled_text = copies.clone().find_map(|m| {
+                    m.recalled_text.clone().or_else(|| (m.call.is_none() && recallable(&m.text)).then(|| m.text.clone()))
+                }).or_else(|| event["recalled_text"].as_str().filter(|s| recallable(s)).map(str::to_owned));
+                if let Some(original) = copies.find(|m| m.timestamp > 0) {
+                    ev_ts = original.timestamp;
+                }
+                self.live_notifications.retain(|n| {
+                    n.platform != t.platform || n.account_id != t.account_id
+                        || n.thread_id != t.id || n.message_id != message_id
+                });
+            } else if copies.any(|m| m.text == RECALLED_TEXT) {
+                return Ok(());
+            }
         }
-
-        let ev_ts = get_timestamp(event, "timestamp");
         let ev_last_active = get_timestamp(event, "last_active_ts");
         let ev_last_read = get_timestamp(event, "last_read_ts");
         let ev_online = event.get("online").and_then(Value::as_bool).or_else(|| {
@@ -1421,6 +1687,9 @@ impl Model {
             if let Some(avatar) = event["avatar_url"].as_str().filter(|s| !s.is_empty()) {
                 thread.avatar_url = clean_str(avatar).into_owned();
             }
+            if let Some(cover) = event["cover_url"].as_str().filter(|s| !s.is_empty()) {
+                thread.cover_url = clean_str(cover).into_owned();
+            }
             if !paged
                 && let Some(snippet) = event["snippet"].as_str().filter(|s| !s.is_empty())
                 && (ev_ts >= thread.timestamp || thread.snippet.is_empty())
@@ -1434,6 +1703,15 @@ impl Model {
             }
             if !paged && ev_ts > thread.timestamp {
                 thread.timestamp = ev_ts;
+            }
+            if event_kind == "thread" {
+                if let Some(until) = event["mute_until"].as_i64() {
+                    thread.mute_until = until;
+                }
+                if platform == "messenger" {
+                    thread.peer_read_ts = thread.peer_read_ts.max(get_timestamp(event, "peer_read_ts"));
+                    thread.peer_delivered_ts = thread.peer_delivered_ts.max(get_timestamp(event, "peer_delivered_ts"));
+                }
             }
             if event["thread_type"].is_u64() {
                 thread.kind = kind;
@@ -1535,6 +1813,9 @@ impl Model {
                     thread.title = c.name.clone();
                 }
                 if is_dm_thread(&thread.platform, thread.kind) {
+                    if thread.cover_url.is_empty() {
+                        thread.cover_url.clone_from(&c.cover_url);
+                    }
                     if !c.avatar_url.is_empty() && thread.avatar_url.is_empty() {
                         thread.avatar_url = c.avatar_url.clone();
                     }
@@ -1619,21 +1900,24 @@ impl Model {
                                 }
                             };
                             Some(Attachment {
-                                kind,
-                                url: if url.is_empty() {
+                                url: if url.is_empty() && !matches!(kind.as_str(), "link" | "video") {
                                     preview_url.clone()
                                 } else {
                                     url
                                 },
+                                kind,
                                 preview_url,
                                 name: get_str(item, "name").into_owned(),
+                                subtitle: get_str(item, "subtitle").into_owned(),
+                                header: get_str(item, "header").into_owned(),
+                                header_avatar: get_str(item, "header_avatar").into_owned(),
                             })
                         })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
 
-            let call = event.get("call").and_then(Value::as_object).map(|c| {
+            let mut call = event.get("call").and_then(Value::as_object).map(|c| {
                 let mode = if c.get("mode").and_then(Value::as_str) == Some("video") {
                     "video".to_owned()
                 } else {
@@ -1656,15 +1940,63 @@ impl Model {
                     mode,
                     state,
                     duration_sec,
+                    paired: c.get("paired").and_then(Value::as_bool).unwrap_or(false),
                 }
             });
 
-            let text = get_str(event, "text").into_owned();
+            let mut text = if is_recalled {
+                RECALLED_TEXT.to_owned()
+            } else {
+                get_str(event, "text").into_owned()
+            };
             let sender_id_for_index = sender_id.clone();
             let sender_for_index = sender.clone();
 
             {
                 let thread = &mut self.threads[index];
+                // A local hangup and Meta's RTC card have different message IDs.
+                // Pair only opposite sources, once, in the same account and thread.
+                let local = message_id.starts_with("local-call:");
+                if platform == "messenger" && !is_recalled && ev_ts > 0
+                    && let Some(info) = &mut call
+                    && !info.paired && !matches!(info.state.as_str(), "ongoing" | "started")
+                    && !thread.messages.iter().any(|m| m.id == message_id)
+                {
+                    let nearest = thread.messages.iter().filter_map(|m| {
+                        let other = m.call.as_ref()?;
+                        if other.paired || m.id.starts_with("local-call:") == local || m.own != own
+                            || info.mode != other.mode || m.timestamp <= 0 { return None; }
+                        let (local_id, remote_id) = if local { (message_id.as_ref(), m.id.as_str()) }
+                            else { (m.id.as_str(), message_id.as_ref()) };
+                        if local_id.strip_prefix("local-call:") == Some(remote_id) { return Some((0, m)); }
+                        if matches!(other.state.as_str(), "ongoing" | "started") { return None; }
+                        let gap = m.timestamp.abs_diff(ev_ts);
+                        let duration = info.duration_sec.max(other.duration_sec).saturating_mul(1000);
+                        let delta = gap.min(gap.abs_diff(duration));
+                        (delta <= 4000).then_some((delta + 1, m))
+                    }).min_by_key(|(delta, _)| *delta);
+                    if let Some((_, m)) = nearest {
+                        let other = m.call.as_ref().unwrap();
+                        info.paired = true;
+                        info.duration_sec = info.duration_sec.max(other.duration_sec);
+                        if other.state == "rejected" || (local && other.state == "missed" && info.state != "rejected") {
+                            info.state.clone_from(&other.state);
+                            text.clone_from(&m.text);
+                        }
+                        if local {
+                            message_id = Cow::Owned(m.id.clone());
+                        } else {
+                            let old = m.id.clone();
+                            for window in [&mut thread.messages, &mut thread.history.messages, &mut thread.history.pending] {
+                                if let Some(entry) = window.iter_mut().find(|x| x.id == old) {
+                                    entry.id = message_id.to_string();
+                                    entry.call.clone_from(&call);
+                                    entry.text.clone_from(&text);
+                                }
+                            }
+                        }
+                    }
+                }
                 if !own && is_dm_thread(&thread.platform, thread.kind) {
                     if !sender.is_empty()
                         && !is_numeric_id(&sender)
@@ -1702,9 +2034,7 @@ impl Model {
                     }
                 }
 
-                let recalled = event["recalled"].as_bool() == Some(true);
                 let historical = event["historical"].as_bool() == Some(true);
-                let is_recalled = recalled || text == "[Tin nhắn đã được thu hồi]";
                 let is_new_message =
                     !paged && !thread.messages.iter().any(|m| m.id == message_id.as_ref());
                 if !paged && !own && !historical {
@@ -1718,15 +2048,23 @@ impl Model {
                     sender,
                     sender_avatar,
                     text,
+                    recalled_text,
                     own,
                     historical,
                     timestamp: ev_ts,
                     status: String::new(),
-                    attachments,
+                    attachments: if is_recalled { Vec::new() } else { attachments },
                     reactions: Vec::new(),
-                    call,
+                    call: if is_recalled { None } else { call },
                 };
                 let mut pending_live_notif: Option<LiveNotification> = None;
+                if is_recalled {
+                    for window in [&mut thread.messages, &mut thread.history.messages, &mut thread.history.pending] {
+                        if let Some(old) = window.iter_mut().find(|m| m.id == message.id) {
+                            merge_message(old, message.clone(), true);
+                        }
+                    }
+                }
                 if paged {
                     let keep_oldest = !thread.history.newer;
                     upsert_message(
@@ -1734,7 +2072,7 @@ impl Model {
                         message,
                         100,
                         keep_oldest,
-                        recalled,
+                        is_recalled,
                     );
                 } else {
                     let mirror_live = thread.history.active && !thread.history.detached_tail;
@@ -1744,22 +2082,14 @@ impl Model {
                             message.clone(),
                             300,
                             false,
-                            recalled,
+                            is_recalled,
                         );
                         if evicted {
                             thread.history.has_more = true;
                         }
-                    } else if thread.history.active
-                        && is_recalled
-                        && let Some(pos) = thread
-                            .history
-                            .messages
-                            .iter()
-                            .rposition(|m| m.id == message.id)
-                    {
-                        merge_message(&mut thread.history.messages[pos], message.clone(), true);
                     }
                     let notif_candidate = if !own
+                        && thread.mute_until >= 0 && thread.mute_until <= now_epoch_ms()
                         && !historical
                         && !is_recalled
                         && is_new_message
@@ -1786,14 +2116,14 @@ impl Model {
                     } else {
                         None
                     };
-                    upsert_message(&mut thread.messages, message, 300, false, recalled);
-                    if own && !historical {
+                    upsert_message(&mut thread.messages, message, 300, false, is_recalled);
+                    if own && !historical && !is_recalled {
                         thread.unread_count = 0;
                         let activity = thread.activity_ts();
                         if activity > thread.last_read_ts {
                             thread.last_read_ts = activity;
                         }
-                    } else if own && historical {
+                    } else if own && historical && !is_recalled && !local {
                         if ev_ts > thread.last_read_ts {
                             thread.last_read_ts = ev_ts;
                         }
@@ -1990,6 +2320,90 @@ mod tests {
     }
 
     #[test]
+    fn muted_messages_still_arrive_and_unmute_restores_notifications() {
+        for (platform, kind) in [("messenger", 15), ("zalo", 0)] {
+            let mut model = Model::default();
+            let mut mute = json!({"event":"thread_mute","platform":platform,"account_id":"1",
+                "thread_id":"42","mute_until":-1});
+            model.apply(&mute).unwrap();
+            assert!(model.threads.is_empty());
+            let mut message = json!({"event":"message","platform":platform,"account_id":"1",
+                "thread_id":"42","thread_type":kind,"id":"m1","text":"hello","timestamp":now_epoch_ms()});
+            model.apply(&message).unwrap();
+            assert_eq!(model.threads[0].web_snapshot(true)["mute_until"], -1);
+            assert_eq!(model.threads[0].unread_count, 1);
+            assert!(model.live_notifications.is_empty());
+            mute["mute_until"] = json!(0);
+            model.apply(&mute).unwrap();
+            message["id"] = json!("m2");
+            model.apply(&message).unwrap();
+            assert_eq!(model.live_notifications.len(), 1);
+            assert_eq!(model.threads[0].messages.len(), 2);
+        }
+    }
+
+    #[test]
+    fn messenger_activity_can_precede_thread_metadata() {
+        let mut model = Model::default();
+        model.apply(&json!({"event":"typing","platform":"messenger","account_id":"1",
+            "thread_id":"42","sender_id":"42","sender":"An","active":true})).unwrap();
+        model.apply(&json!({"event":"receipt","platform":"messenger","account_id":"1",
+            "thread_id":"42","sender_id":"42","message_ids":["sent"],"status":"read"})).unwrap();
+        assert!(model.threads.is_empty());
+        model.apply(&json!({"event":"thread","platform":"messenger","account_id":"1",
+            "thread_id":"42","thread_type":15,"title":"An","peer_read_ts":1500})).unwrap();
+        for (id, ts) in [("earlier",1000),("sent",2000),("newer",3000)] {
+            model.apply(&json!({"event":"message","platform":"messenger","account_id":"1",
+                "thread_id":"42","thread_type":15,"id":id,"timestamp":ts,"text":"hi","own":true})).unwrap();
+        }
+        let snap = model.threads[0].web_snapshot(true);
+        assert_eq!(snap["typing"], json!(["An"]));
+        assert_eq!(snap["messages"][0]["status"], "Đã xem");
+        assert_eq!(snap["messages"][1]["status"], "Đã xem");
+        assert_eq!(snap["messages"][2]["status"], "Đã gửi");
+    }
+
+    #[test]
+    fn receipts_survive_out_of_order_echoes_and_keep_unread_separate() {
+        let mut model = Model::default();
+        model.apply(&json!({"event":"message","platform":"messenger","account_id":"1",
+            "thread_id":"42","thread_type":1,"id":"incoming","text":"hi","own":false,"timestamp":4000})).unwrap();
+        for (status, ids, watermark) in [("read", vec!["seen"], 0), ("delivered", vec!["seen", "delivered"], 2000)] {
+            model.apply(&json!({"event":"receipt","platform":"messenger","account_id":"1",
+                "thread_id":"42","sender_id":"42","status":status,"message_ids":ids,"watermark_ts":watermark})).unwrap();
+        }
+        assert_eq!(model.threads[0].unread_count, 1);
+        for (id, ts) in [("seen",1000), ("delivered",2500), ("sent",3500), ("watermarked",1500)] {
+            model.apply(&json!({"event":"message","platform":"messenger","account_id":"1",
+                "thread_id":"42","thread_type":1,"id":id,"text":"reply","own":true,"timestamp":ts,"historical":true})).unwrap();
+        }
+        let snap = model.threads[0].web_snapshot(true);
+        let statuses: Vec<_> = snap["messages"].as_array().unwrap().iter().map(|m| m["status"].as_str().unwrap()).collect();
+        assert_eq!(statuses, ["Đã xem", "Đã nhận", "Đã nhận", "Đã gửi", ""]);
+        model.apply(&json!({"event":"thread_cover","platform":"messenger","account_id":"1",
+            "thread_id":"42","cover_url":"https://scontent.fbcdn.net/cover.jpg"})).unwrap();
+        assert_eq!(model.threads[0].cover_url, "https://scontent.fbcdn.net/cover.jpg");
+        assert_eq!(model.threads[0].activity_ts(), 4000);
+    }
+
+    #[test]
+    fn cover_and_video_poster_are_scoped_to_the_correct_chat() {
+        let mut model = Model::default();
+        for (platform, kind) in [("zalo", 0), ("messenger", 15)] {
+            model.apply(&json!({"event":"message","platform":platform,"account_id":"a",
+                "thread_id":"42","thread_type":kind,"id":"v","timestamp":1234,"text":"[Video]",
+                "attachments":[{"kind":"video","url":"","preview_url":"https://example.test/p.jpg"}]})).unwrap();
+        }
+        model.apply(&json!({"event":"contact","platform":"zalo","account_id":"a","id":"42",
+            "cover_url":"https://example.test/cover.jpg"})).unwrap();
+        let snap = model.threads[0].web_snapshot(true);
+        assert_eq!(snap["cover_url"], "https://example.test/cover.jpg");
+        assert_eq!(snap["messages"][0]["attachments"][0]["url"], "");
+        assert_eq!(snap["messages"][0]["attachments"][0]["preview_url"], "https://example.test/p.jpg");
+        assert!(model.threads[1].cover_url.is_empty());
+    }
+
+    #[test]
     fn refreshed_contact_photo_replaces_old_photo_in_dm_and_existing_messages() {
         let mut model = Model::default();
         for account in ["self-1", "self-2"] {
@@ -2077,6 +2491,20 @@ mod tests {
         model.ack("req-1",None);
         assert_eq!(model.threads[0].draft,"Bản nháp 👋");
         assert_eq!(model.threads[0].messages.last().unwrap().status,"Chưa xác nhận gửi");
+    }
+
+    #[test]
+    fn ack_preserves_same_id_and_resorts_equal_timestamps() {
+        let mut model = Model::default();
+        model.apply(&msg("zalo", "10")).unwrap();
+        model.queue(0, "req", "hello").unwrap();
+        model.threads[0].messages[0].timestamp = model.threads[0].messages[1].timestamp;
+        model.ack("req", Some("2"));
+        assert_eq!(model.threads[0].messages[0].id, "2");
+        model.queue(0, "same", "again").unwrap();
+        model.ack("same", Some("same"));
+        assert_eq!(model.threads[0].messages.len(), 3);
+        assert_eq!(model.threads[0].messages.last().unwrap().status, "Đã gửi");
     }
 
     #[test]
@@ -2508,6 +2936,47 @@ mod tests {
     }
 
     #[test]
+    fn recalled_text_stays_in_selected_chat_only() {
+        for platform in ["zalo", "messenger"] {
+            let mut model = Model::default();
+            let mut event = msg(platform, "a");
+            model.apply(&event).unwrap();
+            event["text"] = json!("[Tin nhắn đã được thu hồi]");
+            model.apply(&event).unwrap();
+            model.apply(&event).unwrap();
+            let t = &model.threads[0];
+            assert_eq!(t.web_snapshot(true)["messages"][0]["recalled_text"], "Tiếng Việt 👋");
+            assert!(!t.web_snapshot(false).to_string().contains("Tiếng Việt"));
+            assert!(model.live_notifications.is_empty());
+            event["account_id"] = json!("other");
+            model.apply(&event).unwrap();
+            assert!(model.threads[1].messages[0].recalled_text.is_none());
+        }
+    }
+
+    #[test]
+    fn local_and_meta_call_cards_merge_in_either_order() {
+        for local_first in [true, false] {
+            let mut model = Model::default();
+            let mut local = msg("messenger", "local-call:a");
+            local["timestamp"] = json!(50000);
+            local["call"] = json!({"mode":"video","state":"ended","duration_sec":20});
+            let mut remote = local.clone();
+            remote["id"] = json!("mid.1");
+            remote["timestamp"] = json!(30000);
+            for m in if local_first { [&local,&remote] } else { [&remote,&local] } {
+                model.apply(m).unwrap();
+            }
+            assert_eq!(model.threads[0].messages.len(), 1);
+            assert_eq!(model.threads[0].messages[0].id, "mid.1");
+            local["id"] = json!("local-call:b");
+            local["timestamp"] = json!(51000);
+            model.apply(&local).unwrap();
+            assert_eq!(model.threads[0].messages.len(), 2);
+        }
+    }
+
+    #[test]
     fn recalled_message_clears_attachments_and_reactions_while_keeping_position() {
         let mut model = Model::default();
         model.apply(&json!({
@@ -2564,6 +3033,51 @@ mod tests {
         assert_eq!(m1.text, "[Tin nhắn đã được thu hồi]");
         assert!(m1.attachments.is_empty(), "recalled attachments must be cleared");
         assert!(m1.reactions.is_empty(), "recalled reactions must be cleared");
+        assert_eq!(model.threads[0].timestamp, 2000);
+        assert_eq!(model.threads[0].snippet, "Tin sau đó");
+    }
+
+    #[test]
+    fn history_replay_cannot_restore_recalled_content_or_move_the_live_tail() {
+        let mut model = Model::default();
+        let mut original = msg("messenger", "m1");
+        original["timestamp"] = json!(1000);
+        original["attachments"] = json!([{"kind":"image","url":"https://example.test/a.jpg"}]);
+        model.apply(&original).unwrap();
+        let mut recall = original.clone();
+        recall["text"] = json!("[Tin nhắn đã được thu hồi]");
+        recall["timestamp"] = json!(9999);
+        model.apply(&recall).unwrap();
+        let mut page = original.clone();
+        page["event"] = json!("history_page_start");
+        page["request_id"] = json!("p1");
+        model.apply(&page).unwrap();
+        original["historical"] = json!(true);
+        model.apply(&original).unwrap();
+        original["history_page"] = json!(true);
+        original["request_id"] = json!("p1");
+        model.apply(&original).unwrap();
+        page["event"] = json!("history_page");
+        model.apply(&page).unwrap();
+        let thread = &model.threads[0];
+        for m in [&thread.messages[0], &thread.history.messages[0]] {
+            assert_eq!(m.text, "[Tin nhắn đã được thu hồi]");
+            assert_eq!(m.recalled_text.as_deref(), Some("Tiếng Việt 👋"));
+            assert!(m.attachments.is_empty());
+            assert_eq!(m.timestamp, 1000);
+        }
+        assert_eq!(thread.snippet, "[Tin nhắn đã được thu hồi]");
+        assert_eq!(thread.timestamp, 1000);
+    }
+
+    #[test]
+    fn stale_page_from_another_account_does_not_create_a_phantom_thread() {
+        let mut model = Model::default();
+        let mut late = msg("zalo", "old");
+        late["history_page"] = json!(true);
+        late["request_id"] = json!("expired");
+        model.apply(&late).unwrap();
+        assert!(model.threads.is_empty());
     }
 
     #[test]
@@ -2997,6 +3511,7 @@ mod tests {
                 url: String::new(),
                 preview_url: String::new(),
                 name: "anh.png".into(),
+                ..Default::default()
             },
         ).unwrap();
         assert_eq!(model.threads[0].unread_count, 0);
@@ -3052,6 +3567,9 @@ mod tests {
             model.threads[0].messages[0].text, raw_signal,
             "raw signal text must remain on Message for UI WebRTC decoder"
         );
+        let long_signal = format!("{CALL_SIGNAL_PREFIX}j:{}]", "x".repeat(1600));
+        model.threads[0].messages[0].text = long_signal.clone();
+        assert_eq!(model.threads[0].web_snapshot(false)["messages"][0]["text"], long_signal);
     }
 
     #[test]
