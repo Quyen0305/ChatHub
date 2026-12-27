@@ -51,7 +51,23 @@ fn appearance_query(prefs: &Value) -> Option<String> {
     let effects = u8::from(prefs["effects"].as_bool()?);
     let reduce = u8::from(prefs["reduce"].as_bool()?);
     let alerts = u8::from(prefs["alerts"].as_bool()?);
-    Some(format!("&theme={theme}&level={level}&effects={effects}&reduce={reduce}&alerts={alerts}"))
+    let mut query = format!("&theme={theme}&level={level}&effects={effects}&reduce={reduce}&alerts={alerts}");
+    // Older builds saved just the five fields above.
+    match prefs.as_object()?.len() {
+        5 => {}
+        9 => {
+            let clarity = prefs["clarity"].as_u64().filter(|n| *n <= 100)?;
+            let volume = prefs["ambienceVolume"].as_u64().filter(|n| *n <= 100)?;
+            let ambience = u8::from(prefs["ambienceOn"].as_bool()?);
+            let track = match prefs["musicChoice"].as_str()? {
+                choice @ ("sails" | "breeze" | "lights" | "sea") => choice,
+                _ => return None,
+            };
+            query.push_str(&format!("&clarity={clarity}&volume={volume}&ambience={ambience}&track={track}"));
+        }
+        _ => return None,
+    }
+    Some(query)
 }
 
 fn load_appearance_query(data: &Path) -> String {
@@ -1706,16 +1722,42 @@ fn handle_http_client(
 
     let path = target.split('?').next().unwrap_or("/");
     if method == "GET" && path.starts_with("/brand/") {
-        let image: &[u8] = match path {
-            "/brand/banner.webp" => include_bytes!("../assets/banner.webp"),
-            "/brand/bubble.webp" => include_bytes!("../assets/bubble.webp"),
-            "/brand/logo.webp" => include_bytes!("../assets/logo.webp"),
+        let (mime, bytes): (&str, &[u8]) = match path {
+            "/brand/banner.webp" => ("image/webp", include_bytes!("../assets/banner.webp")),
+            "/brand/bubble.webp" => ("image/webp", include_bytes!("../assets/bubble.webp")),
+            "/brand/logo.webp" => ("image/webp", include_bytes!("../assets/logo.webp")),
+            "/brand/halong/day.webp" => ("image/webp", include_bytes!("../assets/halong/day.webp")),
+            "/brand/halong/night.webp" => ("image/webp", include_bytes!("../assets/halong/night.webp")),
+            "/brand/halong/boat-day.webp" => ("image/webp", include_bytes!("../assets/halong/boat-day.webp")),
+            "/brand/halong/boat-night.webp" => ("image/webp", include_bytes!("../assets/halong/boat-night.webp")),
+            "/brand/halong/ref-day.webp" => ("image/webp", include_bytes!("../assets/halong/ref-day.webp")),
+            "/brand/halong/ref-night.webp" => ("image/webp", include_bytes!("../assets/halong/ref-night.webp")),
+            "/brand/halong/inbox-day.webp" => ("image/webp", include_bytes!("../assets/halong/inbox-day.webp")),
+            "/brand/halong/inbox-night.webp" => ("image/webp", include_bytes!("../assets/halong/inbox-night.webp")),
+            "/brand/halong/cover-night.webp" => ("image/webp", include_bytes!("../assets/halong/cover-night.webp")),
+            "/brand/halong/cover-day.webp" => ("image/webp", include_bytes!("../assets/halong/cover-day.webp")),
+            "/brand/halong/village.webp" => ("image/webp", include_bytes!("../assets/halong/village.webp")),
+            "/brand/halong/be-vietnam-pro-400-vietnamese.woff2" => ("font/woff2", include_bytes!("../assets/halong/be-vietnam-pro-400-vietnamese.woff2")),
+            "/brand/halong/be-vietnam-pro-400-latin.woff2" => ("font/woff2", include_bytes!("../assets/halong/be-vietnam-pro-400-latin.woff2")),
+            "/brand/halong/be-vietnam-pro-500-vietnamese.woff2" => ("font/woff2", include_bytes!("../assets/halong/be-vietnam-pro-500-vietnamese.woff2")),
+            "/brand/halong/be-vietnam-pro-500-latin.woff2" => ("font/woff2", include_bytes!("../assets/halong/be-vietnam-pro-500-latin.woff2")),
+            "/brand/halong/be-vietnam-pro-600-vietnamese.woff2" => ("font/woff2", include_bytes!("../assets/halong/be-vietnam-pro-600-vietnamese.woff2")),
+            "/brand/halong/be-vietnam-pro-600-latin.woff2" => ("font/woff2", include_bytes!("../assets/halong/be-vietnam-pro-600-latin.woff2")),
+            "/brand/halong/be-vietnam-pro-700-vietnamese.woff2" => ("font/woff2", include_bytes!("../assets/halong/be-vietnam-pro-700-vietnamese.woff2")),
+            "/brand/halong/be-vietnam-pro-700-latin.woff2" => ("font/woff2", include_bytes!("../assets/halong/be-vietnam-pro-700-latin.woff2")),
+            "/brand/halong/playfair-display-500-vietnamese.woff2" => ("font/woff2", include_bytes!("../assets/halong/playfair-display-500-vietnamese.woff2")),
+            "/brand/halong/playfair-display-500-latin.woff2" => ("font/woff2", include_bytes!("../assets/halong/playfair-display-500-latin.woff2")),
+            "/brand/halong/sails.mp3" => ("audio/mpeg", include_bytes!("../assets/halong/sails.mp3")),
+            "/brand/halong/lights.mp3" => ("audio/mpeg", include_bytes!("../assets/halong/lights.mp3")),
+            "/brand/halong/breeze.mp3" => ("audio/mpeg", include_bytes!("../assets/halong/breeze.mp3")),
+            "/brand/halong/halong-bed.mp3" => ("audio/mpeg", include_bytes!("../assets/halong/halong-bed.mp3")),
+            "/brand/halong/OFL.txt" => ("text/plain; charset=utf-8", include_bytes!("../assets/halong/OFL.txt")),
             _ => {
                 write_http_response(&mut stream, "404 Not Found", None, "", b"");
                 return;
             }
         };
-        write_http_response(&mut stream, "200 OK", Some("image/webp"), "", image);
+        write_http_response(&mut stream, "200 OK", Some(mime), "", bytes);
     } else if method == "GET" && path == "/" {
         let dev_ui = std::env::var("CHATHUB_DEV_UI").as_deref() == Ok("1");
         let html_owned;
@@ -3662,6 +3704,9 @@ impl App {
         calls["zalo_pc"] = json!(ZALO_PC.get_or_init(|| std::env::var_os("LOCALAPPDATA")
             .is_some_and(|dir| PathBuf::from(dir).join("Programs/Zalo/Zalo.exe").is_file())));
         calls["can_share_messenger"] = json!(self.messenger_call_host.is_some());
+        if !self.messenger_share.id.is_empty() {
+            calls["share_id"] = json!(self.messenger_share.id);
+        }
         let call_json = Arc::new(json!({
             "rev":rev, "calls":calls,
             "share": { "id":self.messenger_share.id, "answer":self.messenger_share.answer,
@@ -5207,7 +5252,7 @@ impl App {
             }
             "set_appearance" => {
                 let prefs = &payload["prefs"];
-                if prefs.as_object().map(|p| p.len()) != Some(5) || appearance_query(prefs).is_none() {
+                if appearance_query(prefs).is_none() {
                     return Err("Tùy chọn giao diện không hợp lệ.".into());
                 }
                 secure::save(&self.data.join(APPEARANCE_PREF), prefs.to_string().as_bytes())
@@ -6423,7 +6468,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     DefWindowProcW(hwnd, msg, wp, lp)
 }
 
-pub fn run() { unsafe { run_native(); } }
+pub fn run() {
+    // Configure this process before starting the UI server and worker threads.
+    let key = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+    let mut args = std::env::var_os(key).unwrap_or_default();
+    args.push(" --autoplay-policy=no-user-gesture-required");
+    unsafe {
+        std::env::set_var(key, args);
+        run_native();
+    }
+}
 
 unsafe fn run_native() {
     SetProcessDPIAware();
@@ -8216,6 +8270,23 @@ mod lifecycle_tests {
             assert_eq!(t.cover_url, "https://scontent.fbcdn.net/cover.jpg");
             assert_eq!(t.cover_state, CoverState::Ready);
             assert!(t.history.loading);
+        }
+    }
+
+    #[test]
+    fn halong_preferences_validate_track_and_preserve_mute_and_transparency() {
+        let valid = json!({
+            "theme":"system","effects":false,"level":0,"reduce":false,"alerts":true,
+            "clarity":100,"ambienceVolume":0,"ambienceOn":false,"musicChoice":"lights"
+        });
+        assert_eq!(appearance_query(&valid).unwrap(),
+            "&theme=system&level=0&effects=0&reduce=0&alerts=1&clarity=100&volume=0&ambience=0&track=lights");
+        for (key, bad) in [("musicChoice", json!("sea&demo=1")), ("musicChoice", json!("")),
+                          ("clarity", json!(-1)), ("ambienceVolume", json!(101)), ("ambienceOn", json!(1)),
+                          ("unexpected", json!(false))] {
+            let mut prefs = valid.clone();
+            prefs[key] = bad;
+            assert!(appearance_query(&prefs).is_none());
         }
     }
 

@@ -15,7 +15,17 @@ const fixture={meta_state:2,zalo_state:2,threads:[
   {platform:'zalo',account_id:'fixture',id:'43',kind:0,title:'Bình',messages:[{id:'other',sender:'Bình',text:'Tin lúc 9:30',own:false,timestamp:Date.parse('2026-11-09T09:30:00+07:00')}]}
 ]};
 before(async()=>{
-  server=http.createServer((req,res)=>{res.setHeader('Content-Type','text/html; charset=utf-8');res.end(fs.readFileSync(path.join(__dirname,'../src/ui.html')));});
+  server=http.createServer((req,res)=>{
+    const file = new URL(req.url, 'http://localhost').pathname;
+    if (/^\/brand\/(?:halong\/)?[a-z0-9-]+\.(webp|mp3|woff2)$/.test(file)) {
+      const asset = path.join(__dirname, '../assets', file.slice(7));
+      if (!fs.existsSync(asset)) {res.writeHead(404);res.end();return;}
+      res.setHeader('Content-Type', {'.webp':'image/webp','.mp3':'audio/mpeg','.woff2':'font/woff2'}[path.extname(file)]);
+      return fs.createReadStream(asset).pipe(res);
+    }
+    res.setHeader('Content-Type','text/html; charset=utf-8');
+    res.end(fs.readFileSync(path.join(__dirname,'../src/ui.html')));
+  });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   base=`http://127.0.0.1:${server.address().port}`;
   browser=await chromium.launch({executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',headless:true});
@@ -37,7 +47,8 @@ test('welcome, demo filters, unread clearing, and exit stay local',async()=>{
     await tab.goto(base);
     assert.equal(await tab.locator('.arrival-actions button').count(),2);
     assert.equal(await tab.locator('#composerBar').isVisible(),false);
-    assert.equal(await tab.locator('.ch-scene-plane').evaluate(el=>getComputedStyle(el).animationName),'chGlide');
+    assert.equal(await tab.locator('.boat:not(.far)').evaluate(el=>getComputedStyle(el).animationName),'sail');
+    assert.equal(await tab.locator('.fireflies i').count(),56);
     await tab.locator('.arrival-demo').click();
     assert.equal(await tab.locator('#composerBar').isVisible(),true);
     await tab.locator('[data-list="group"]').click();
@@ -62,14 +73,15 @@ test('system and manual motion reduction stop decorative animations, including a
   const tab=await browser.newPage({reducedMotion:'reduce'});
   try {
     await tab.goto(base);
-    const plane=tab.locator('.ch-scene-plane');
-    assert.equal(await plane.evaluate(el=>getComputedStyle(el).animationName),'none');
+    const boat=tab.locator('.boat:not(.far)');
+    assert.equal(await boat.evaluate(el=>getComputedStyle(el).animationName),'none');
     await tab.locator('#btnSettings').click();
     assert.equal(await tab.locator('#toggleMotion').isDisabled(),true);
     await tab.emulateMedia({reducedMotion:'no-preference'});
     await tab.locator('#toggleMotion').click();
     await tab.reload();
-    assert.equal(await plane.evaluate(el=>getComputedStyle(el).animationName),'none');
+    assert.equal(await boat.evaluate(el=>getComputedStyle(el).animationName),'none');
+    assert.equal(await tab.locator('.fireflies').evaluate(el=>el.getAnimations({subtree:true}).length),0);
     await tab.locator('.arrival-demo').click();
     assert.equal(await tab.locator('#chatViewport').evaluate(el=>el.getAnimations().length),0);
   } finally { await tab.close(); }
@@ -87,7 +99,7 @@ test('interaction volume and mute persist separately from notification audio',as
     await tab.locator('#toggleEffects').click();
     await tab.reload();
     await tab.locator('.arrival-demo').click();
-    assert.deepEqual(await tab.evaluate(()=>[effectLevel, effectsEnabled, soundEnabled, notifAudioCtx]),[5,false,true,null]);
+    assert.deepEqual(await tab.evaluate(()=>[effectLevel, effectsEnabled, soundEnabled, effectsBus, !!musicNode]),[5,false,true,null,false]);
     await tab.locator('#btnFeedback').click();
     await tab.waitForFunction(()=>notifAudioCtx?.state==='running');
     const first=await tab.evaluate(()=>lastFeedbackMs);
@@ -2208,8 +2220,12 @@ test('Zalo renders independent screen, camera and remote streams in compact and 
     assert.ok(start.x>1500 && start.y<100);
     await win.mouse.move(start.x+20,start.y+20);
     await win.mouse.down();
+    await win.mouse.move(start.x-80,start.y+80,{steps:4});
+    const dragging=await cameras.boundingBox();
+    assert.ok(Math.abs(dragging.x-start.x+100)<2 && Math.abs(dragging.y-start.y-60)<2);
     await win.mouse.move(50,900,{steps:5});
     await win.mouse.up();
+    await cameras.evaluate(tile=>Promise.all(tile.getAnimations().map(a=>a.finished)));
     const moved=await cameras.boundingBox();
     assert.ok(moved.x<20 && moved.y>600);
     for(const id of ['#callLocalMjpeg','#callRemoteMjpeg']) assert.ok(await win.locator(id).isVisible());
