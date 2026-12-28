@@ -762,6 +762,7 @@ fn run_session_loop(
                     video.force_idr.store(true, Ordering::Relaxed);
                     if let Some(hub) = &video.hub {
                         hub.clear_screen();
+                        hub.clear_local();
                     }
                     emitter.emit(&EngineEvent::State {
                         call_id: cfg.call_id.clone(),
@@ -2237,7 +2238,8 @@ impl SessionVideo {
                         }
                         let generation = screen_source_gen.load(Ordering::Acquire);
                         let sharing = screen.load(Ordering::Relaxed);
-                        let cam_on = camera.load(Ordering::Relaxed);
+                        let camera_requested = camera.load(Ordering::Relaxed);
+                        let cam_on = camera_requested && !sharing;
                         if generation != last_screen_gen {
                             desktop = None;
                             screen_retry = Instant::now();
@@ -2254,19 +2256,17 @@ impl SessionVideo {
                             camera_frame = None;
                             camera_retry = Instant::now();
                         } else if Instant::now() >= camera_retry {
-                            // The webcam callback must not stall desktop capture.
-                            let wait = if sharing { Duration::ZERO } else { Duration::from_millis(20) };
                             let captured = (|| {
                                 if webcam.is_none() { webcam = Some(CameraCapturer::new()?); }
-                                webcam.as_mut().unwrap().capture(wait)
+                                webcam.as_mut().unwrap().capture(Duration::from_millis(20))
                             })();
                             match captured {
-                                Ok(Some(frame)) if camera.load(Ordering::Relaxed) => {
+                                Ok(Some(frame)) if camera.load(Ordering::Relaxed) && !screen.load(Ordering::Relaxed) => {
                                     if last_camera_preview.elapsed() >= Duration::from_millis(50) {
                                         last_camera_preview = Instant::now();
                                         if let Ok(jpeg) = encode_rgb_to_jpeg(&frame.rgb24,
                                             frame.width as u16, frame.height as u16, 86)
-                                            && camera.load(Ordering::Relaxed) {
+                                            && camera.load(Ordering::Relaxed) && !screen.load(Ordering::Relaxed) {
                                             frames.push_local_jpeg(jpeg);
                                         }
                                     }
@@ -2289,7 +2289,7 @@ impl SessionVideo {
                         let current = || !stop.load(Ordering::Relaxed)
                             && screen_source_gen.load(Ordering::Acquire) == generation
                             && screen.load(Ordering::Relaxed) == sharing
-                            && camera.load(Ordering::Relaxed) == cam_on;
+                            && (sharing || camera.load(Ordering::Relaxed) == camera_requested);
                         if !current() { continue; }
                         let frame = if sharing {
                             if Instant::now() < screen_retry { continue; }
@@ -2298,9 +2298,9 @@ impl SessionVideo {
                                     let spec = ScreenCaptureSpec::parse(&screen_source.lock().unwrap());
                                     desktop = Some(ScreenCapturer::new(spec)?);
                                 }
-                                desktop.as_mut().unwrap().capture(camera_frame.is_some())
+                                desktop.as_mut().unwrap().capture()
                             })();
-                            let mut frame = match captured {
+                            let frame = match captured {
                                 Ok(frame) => frame,
                                 Err(message) => {
                                     tx_cap_err.fetch_add(1, Ordering::Relaxed);
@@ -2322,9 +2322,6 @@ impl SessionVideo {
                                     && current() {
                                     frames.push_screen_jpeg(jpeg);
                                 }
-                            }
-                            if let Some(cam) = &camera_frame {
-                                frame.append_camera(cam, (frame.width / 5 & !1).max(2));
                             }
                             frame
                         } else if let Some(frame) = camera_frame.take() {

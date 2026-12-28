@@ -5737,6 +5737,11 @@ body.welcome .ink-wash {transition:opacity .42s var(--ease-glass);}
 
 
 .sleeping *,.sleeping *::after,.sleeping *::before {animation-play-state:paused!important;}
+.sleeping *,.sleeping *::after,.sleeping *::before {transition:none!important;}
+/* Keep the bay artwork, without repainting the full window while it sits idle. */
+.gpu-saver .panorama *, .gpu-saver .fireflies i, .gpu-saver .fireflies i::after,
+.gpu-saver #bayAudio i {animation-play-state:paused!important;}
+#gpuSaverNote {display:block;font-size:11px;line-height:1.4;color:var(--text-muted);}
 
 /* Direct manipulation of the two glass selectors */
 .toggle-switch {touch-action:none;}
@@ -6138,6 +6143,60 @@ html[data-motion=off] .fireflies {opacity:.45;}
 }
 @media(forced-colors:active){.fireflies{display:none}.source-grid input:checked + .source-card{border-color:Highlight;outline:2px solid Highlight;}}
 
+/* Paint the inbox through its static glass textures instead of re-blurring it while scrolling. */
+.app-shell:not(.welcome) :is(.nav-rail,.conv-pane,.info-drawer,.chat-header,.composer-card,.settings-popover,.msg-row.incoming .bubble),
+.call-overlay,.call-modal .call-window-actions {
+  backdrop-filter:none;
+  -webkit-backdrop-filter:none;
+}
+#brandMark[role=button] {cursor:pointer; border-radius:28%;}
+#brandMark[role=button]:focus-visible {outline:3px solid var(--lit);outline-offset:4px;}
+body.welcome[data-sky=night] .bay {--alt-art:1;--base-art:0;}
+body.welcome:not([data-sky=night]) .bay {--alt-art:0;--base-art:1;}
+body.welcome.gpu-idle .bay *,body.welcome.gpu-idle .bay *::after {animation-play-state:paused!important;}
+body.welcome .incoming-call-banner {top:96px;}
+.gpu-saver .fireflies i:nth-child(even), .gpu-saver .sparkles i:nth-child(even) {display:none;}
+#cursorLight {
+  position:fixed;left:0;top:0;width:268px;height:268px;pointer-events:none;
+  border-radius:50%;z-index:12;opacity:0;transition:opacity .18s;
+  background:radial-gradient(circle,#fff9df62 0%,#fff8da36 25%,#f3efc620 46%,transparent 70%);
+}
+[data-theme=dark] #cursorLight {background:radial-gradient(circle,#e2fff841,#99e9eb1f 33%,transparent 70%);}
+#cursorLight.lit {opacity:1;}
+.sleeping #cursorLight,[data-motion=off] #cursorLight {display:none;}
+body.welcome[data-sky=sunrise] .bay-shade {background:linear-gradient(157deg,#ffe2a346,transparent 53%,#06303648);}
+body.welcome[data-sky=sunset] .bay-shade {background:linear-gradient(155deg,#78304840,transparent 40%),linear-gradient(0deg,#60263950,#ff9d484a 43%,#fc744214 75%);}
+body.welcome:not([data-sky=night]) .fireflies {visibility:hidden;}
+body.welcome[data-sky=night] .fireflies {visibility:visible;opacity:1;}
+body.welcome[data-sky=night] .birds {color:#0b2334;}
+body.welcome .arrival-copy.home-card {width:clamp(390px,35vw,500px);padding:clamp(24px,4vh,46px) clamp(28px,3vw,48px);background-color:rgb(4 31 39 / calc(.84 - var(--clear)*.36));}
+.app-shell.welcome .arrival-copy.home-card h2 {font-size:clamp(32px,3.2vw,48px);line-height:1.18;margin:16px 0 0;letter-spacing:-.035em;}
+.home-card h2 .home-name {display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.home-card .home-count {font-variant-numeric:tabular-nums;color:white;}
+.home-channels {margin:20px 0 22px;display:grid;gap:8px;width:100%;}
+.home-channel {display:flex;align-items:center;text-align:left;gap:12px;min-height:52px;border-radius:16px;padding:9px 14px;background:#ffffff13;color:#fff;border:1px solid #ffffff29;font-size:14px;font-weight:500;}
+.home-channel:not(:disabled):hover {background:#ffffff26;}
+.home-channel:disabled {cursor:default;opacity:.85;}
+.home-service {display:grid;place-items:center;height:28px;width:28px;color:#365cc9;background:#f3f8ff;border-radius:10px;font-size:10px;font-weight:700;}
+.home-service svg {width:19px;height:19px;}
+.home-service.zalo {color:#0666cf;}
+.home-channel .channel-status {margin-left:auto;font-size:12px;font-weight:400;color:#dcefee;font-variant-numeric:tabular-nums;}
+.home-channel .channel-status.new {color:#052b31;background:#ffe9ae;padding:4px 10px;border-radius:30px;font-weight:600;}
+.home-card .resume-chat {display:flex;align-items:center;justify-content:center;gap:14px;background:#ffedc4;color:#093338;border:0;border-radius:16px;font-size:15px;font-weight:600;padding:14px;width:100%;min-height:51px;}
+.home-card .resume-chat:hover {background:#fff5dc;}
+.resume-chat svg {width:18px;height:18px;}
+.home-card :is(.resume-chat,.home-channel):focus-visible {outline:3px solid #ffe399;outline-offset:2px;}
+@media(max-height:690px),(max-width:695px) {
+  body.welcome .arrival-copy.home-card {width:min(392px,100% - 36px);padding:20px 26px;}
+  .app-shell.welcome .arrival-copy.home-card h2 {font-size:32px;margin-top:8px;}
+  .home-channels {margin:13px 0;}
+  .home-channel {min-height:44px;padding:7px 12px;}
+  .home-card .lotus svg {height:24px;}
+}
+@media(max-width:420px) {
+  body.welcome .arrival-copy.home-card {padding:16px 18px;}
+  .home-channel {gap:7px;font-size:13px;}
+}
 </style>
 </head>
 <body>
@@ -6160,7 +6219,7 @@ html[data-motion=off] .fireflies {opacity:.45;}
 <div class="app-shell">
   <!-- 1. LEFT NAVIGATION RAIL -->
   <nav class="nav-rail" aria-label="Điều hướng kênh">
-    <img class="rail-brand" id="brandMark" alt="ChatHub" title="ChatHub — Messenger &amp; Zalo">
+    <img class="rail-brand" id="brandMark" alt="ChatHub" title="Trang chủ ChatHub" draggable="false">
 
     <span class="brand-name" aria-hidden="true"><span>C</span><span>h</span><span>a</span><span>t</span><span>H</span><span>u</span><span>b</span></span>
     <div class="rail-nav" role="tablist" aria-orientation="vertical" aria-label="Lọc theo nền tảng">
@@ -6255,6 +6314,15 @@ html[data-motion=off] .fireflies {opacity:.45;}
       <div class="popover-toggle-row">
         <span class="popover-toggle-label" id="motionLabel">Giảm chuyển động</span>
         <button type="button" class="toggle-switch" id="toggleMotion" role="switch" aria-checked="false" aria-labelledby="motionLabel"></button>
+      </div>
+      <div class="popover-toggle-row">
+        <span class="popover-toggle-label" id="gpuSaverLabel">Tiết kiệm GPU</span>
+        <button type="button" class="toggle-switch" id="toggleGpuSaver" role="switch" aria-checked="true" aria-labelledby="gpuSaverLabel" aria-describedby="gpuSaverNote"></button>
+      </div>
+      <small id="gpuSaverNote" role="status"></small>
+      <div class="popover-toggle-row">
+        <span class="popover-toggle-label" id="resumeChatLabel">Mở cuộc trò chuyện gần nhất khi khởi động</span>
+        <button type="button" class="toggle-switch" id="toggleResumeChat" role="switch" aria-checked="false" aria-labelledby="resumeChatLabel"></button>
       </div>
     </section>
     <div id="settingsPopoverBody"></div>
@@ -6464,6 +6532,7 @@ html[data-motion=off] .fireflies {opacity:.45;}
   <button data-mini="end" aria-label="Kết thúc cuộc gọi mẫu"><svg width="22" height="22" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" fill="none"><path d="M2 14Q1 11 4 10Q12 6 20 10Q23 11 22 14L21 16 16 14 16 12Q12 11 8 12L8 14 3 16Z"/></svg></button>
 </div>
 
+<div id="cursorLight" aria-hidden="true"></div>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 
@@ -6472,7 +6541,24 @@ const params = new URLSearchParams(window.location.search);
 const TOKEN = params.get('token') || '';
 const isCallWindow = params.get('callWindow') === '1';
 document.body.classList.toggle('call-window', isCallWindow);
+let hostHidden = false;
+const pageHidden = () => hostHidden || document.hidden;
+let lastHidden = pageHidden();
+function reportPageVisibility() {
+  const hidden = pageHidden();
+  if (lastHidden === hidden) return;
+  lastHidden = hidden;
+  document.dispatchEvent(new Event('chathubvisibilitychange'));
+}
+document.addEventListener('visibilitychange', reportPageVisibility);
+window.chrome?.webview?.addEventListener('message', event => {
+  if (event.data !== 'window-shown' && event.data !== 'window-hidden') return;
+  hostHidden = event.data === 'window-hidden';
+  reportPageVisibility();
+});
 let callWindowReady = false;
+let mainPageReady = false;
+let mainPageReadyPending = false;
 let messengerDisplay = null;
 const brandImage = name => '/brand/' + name + '.webp?token=' + encodeURIComponent(TOKEN);
 document.getElementById('brandMark').src = brandImage('bubble');
@@ -6659,8 +6745,46 @@ function emptyInbox() {
   </div>`;
 }
 
-function arrivalView(hasThreads) {
+function timeOfDay(hour) {
+  if (hour < 5 || hour >= 18) return { greeting:'Chào buổi tối', sky:'night' };
+  if (hour < 11) return { greeting:'Chào buổi sáng', sky:hour < 8 ? 'sunrise' : 'day' };
+  if (hour < 14) return { greeting:'Chào buổi trưa', sky:'day' };
+  return { greeting:'Chào buổi chiều', sky:hour < 16 ? 'day' : 'sunset' };
+}
+
+let skyOverride = '';
+function updateSky() {
+  const period = timeOfDay(new Date().getHours());
+  const sky = skyOverride || period.sky;
+  if (document.body.dataset.sky !== sky) {
+    document.body.dataset.sky = sky;
+    if (onWelcome) syncScenery();
+  }
+  if (onWelcome) paintThemeButton(sky === 'night');
+  return period.greeting;
+}
+
+function homeChannel(platform, count) {
+  const zalo = platform === 'zalo';
+  const hasChats = activeThreads().some(t => t.platform === platform);
+  const status = count ? count + ' chưa đọc' : isConnecting(platform) ? 'Đang kết nối…'
+    : isConnected(platform) || demoMode ? 'Đã đọc hết' : hasChats ? 'Ngoại tuyến' : 'Kết nối';
+  return `<button type="button" class="home-channel" data-platform="${platform}"
+    data-action="${hasChats ? 'home-channel' : 'connect'}" ${!hasChats && (isConnecting(platform) || isConnected(platform) || demoMode) ? 'disabled' : ''}>
+    <span class="home-service ${platform}" aria-hidden="true">${zalo ? 'Zalo' : messengerGlyph}</span>
+    ${zalo ? 'Zalo' : 'Messenger'}<span class="channel-status${count ? ' new' : ''}">${status}</span>
+  </button>`;
+}
+
+function arrivalView(hasThreads, metaUnread, zaloUnread) {
   const online = isConnected('messenger') || isConnected('zalo');
+  const greeting = updateSky();
+  const personal = homeOpen && (hasThreads || online || state.meta_has_session || state.zalo_has_session);
+  const name = !demoMode && typeof state.profile_name === 'string' ? state.profile_name.trim() : '';
+  const total = metaUnread + zaloUnread;
+  const summary = total ? `Bạn có <strong class="home-count">${total} tin nhắn chưa đọc</strong>.`
+    : !hasThreads ? (online || isConnecting('messenger') || isConnecting('zalo') ? 'Đang đồng bộ hội thoại…' : 'Chọn tài khoản để tiếp tục.')
+    : 'Bạn đã đọc hết tin nhắn.';
   const description = hasThreads ? 'Chọn một cuộc trò chuyện trong danh sách để bắt đầu.'
     : online ? 'Các cuộc trò chuyện sẽ xuất hiện khi đồng bộ xong.'
     : 'Messenger và Zalo trong cùng một hộp thư.';
@@ -6671,17 +6795,22 @@ function arrivalView(hasThreads) {
     </button>`;
   }).join('');
   return `<div class="arrival" data-render-key="arrival">
-    <div class="arrival-copy">
+    <div class="arrival-copy${personal ? ' home-card' : ''}">
       <div class="lotus" aria-hidden="true">
         <svg viewBox="0 0 56 40" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
           <path d="M28 34C18 25 17 14 28 2c11 12 10 23 0 32Z"/>
           <path d="M28 34Q8 34 8 10q6 1 12 6M28 34q20 0 20-24-6 1-12 6M13 26q-6-2-12-1 7 13 26 10m16-9q6-2 12-1-7 13-26 10"/>
         </svg>
       </div>
-      <h2>Xin chào<span>.</span></h2>
+      ${personal ? `<h2>${greeting}${name ? ',<span class="home-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' : '<span>!</span>'}</h2>
+      <p aria-live="polite">${summary}</p>
+      <div class="home-channels">${homeChannel('messenger',metaUnread)}${homeChannel('zalo',zaloUnread)}</div>
+      ${hasThreads ? `<button type="button" class="resume-chat" data-action="resume-chat">Tiếp tục trò chuyện ${arrowRight}</button>` : ''}
+      ${demoMode ? '<button type="button" class="arrival-demo" data-action="toggle-demo">Thoát mẫu</button>' : ''}`
+      : `<h2>Xin chào<span>.</span></h2>
       <p>${description}</p>
       ${actions ? `<div class="arrival-actions">${actions}</div>` : ''}
-      ${hasThreads ? '' : `<button type="button" class="arrival-demo" data-action="toggle-demo">Dùng thử ngay ${arrowRight}</button>`}
+      ${hasThreads ? '' : `<button type="button" class="arrival-demo" data-action="toggle-demo">Dùng thử ngay ${arrowRight}</button>`}`}
     </div>
     <div class="bay-caption">
       <svg viewBox="0 0 24 26" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="10.5" r="3.1"/><path d="M20 10.5C20 15.8 12 23 12 23S4 15.8 4 10.5a8 8 0 0 1 16 0Z"/></svg>
@@ -6777,6 +6906,10 @@ let state = {
 };
 
 let demoMode = params.get('demo') === '1';
+let homeOpen = false;
+let resumeChat = false;
+let waitingForRecent = false;
+let homeReturnKey = '';
 let filterMode = 'all';
 let listFilter = 'all';
 let searchQuery = '';
@@ -6889,6 +7022,7 @@ let historyGapKey = '';
 const draftsByKey = new Map();
 const dirtyDraftKeys = new Set();
 let lastKnownSelectedTailId = '';
+let lastKnownSelectedTailTs = 0;
 let liveUnreadInThread = 0;
 let liveTailSnapshotId = '';
 const restoredFailedMsgIds = new Set();
@@ -6905,6 +7039,8 @@ function isDrawerOpen(hasThread) {
 let effectsEnabled = true;
 let effectLevel = 55;
 let reduceMotion = false;
+let gpuSaver = true;
+let runningGpuSaver = true;
 let themeChoice = 'system';
 const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
@@ -6918,12 +7054,21 @@ function initExperience() {
     reduce: params.get('reduce') === '1', theme: params.get('theme'), alerts: params.get('alerts') === '1',
     clarity: params.has('clarity') ? Number(params.get('clarity')) : 65,
     ambienceOn: params.get('ambience') !== '0', musicChoice: params.get('track'),
-    ambienceVolume: params.has('volume') ? Number(params.get('volume')) : 38
+    ambienceVolume: params.has('volume') ? Number(params.get('volume')) : 38,
+    gpuSaver: params.get('eco') !== '0', resumeChat: params.get('resumeChat') === '1'
   } : settings;
   if (typeof saved?.effects === 'boolean') effectsEnabled = saved.effects;
   else effectsEnabled = soundEnabled;
   if (Number.isInteger(saved?.level) && saved.level >= 0 && saved.level <= 100 && saved.level % 5 === 0) effectLevel = saved.level;
   reduceMotion = saved?.reduce === true;
+  resumeChat = saved?.resumeChat === true;
+  document.getElementById('toggleResumeChat').setAttribute('aria-checked',String(resumeChat));
+  homeOpen = !isCallWindow && !demoMode && params.get('home') === '1';
+  waitingForRecent = homeOpen && resumeChat;
+  gpuSaver = TOKEN ? params.get('eco') !== '0' : saved?.gpuSaver !== false;
+  runningGpuSaver = gpuSaver && !isCallWindow;
+  document.documentElement.classList.toggle('gpu-saver', runningGpuSaver);
+  syncGpuSaverControl();
   ambienceOn=saved?.ambienceOn!==false;
   if([...songSelector.options].some(o=>o.value===saved?.musicChoice))musicChoice=saved.musicChoice;
   if(Number.isInteger(saved?.ambienceVolume)&&saved.ambienceVolume>=0&&saved.ambienceVolume<=100)ambienceVolume=saved.ambienceVolume;
@@ -6947,8 +7092,15 @@ function initExperience() {
   syncEffectsControls();
 }
 
+function syncGpuSaverControl() {
+  document.getElementById('toggleGpuSaver').setAttribute('aria-checked', String(gpuSaver));
+  document.getElementById('gpuSaverNote').textContent = gpuSaver === runningGpuSaver
+    ? 'Giảm tải khi cuộn và giới hạn chuyển động trên Trang chủ. Có thể tăng mức dùng CPU.'
+    : 'Để áp dụng, chọn Thoát ChatHub ở khay hệ thống rồi mở lại.';
+}
+
 function saveAppearance() {
-  const prefs = { ambienceOn, ambienceVolume, musicChoice, clarity:glassRange.valueAsNumber, theme: themeChoice, effects: effectsEnabled, level: effectLevel, reduce: reduceMotion, alerts: soundEnabled };
+  const prefs = { ambienceOn, ambienceVolume, musicChoice, clarity:glassRange.valueAsNumber, theme: themeChoice, effects: effectsEnabled, level: effectLevel, reduce: reduceMotion, alerts: soundEnabled, gpuSaver, resumeChat };
   try { localStorage.setItem('chathub_appearance', JSON.stringify(prefs)); } catch (_) {}
   if (!TOKEN || isCallWindow) return;
   savingAppearance = savingAppearance.then(async () => {
@@ -6967,7 +7119,8 @@ function syncEffectsControls() {
   document.getElementById('effectsLevelText').value = effectLevel + '%';
   const off = reduceMotion || motionPreference.matches;
   document.documentElement.dataset.motion = off ? 'off' : 'on';
-  if (off) { settleMotion(); cancelAnimationFrame(pointerFrame); }
+  if (off) { settleMotion(); clearPointerLight(); }
+  syncScenery();
   const toggle = document.getElementById('toggleMotion');
   toggle.setAttribute('aria-checked', String(off));
   toggle.disabled = motionPreference.matches;
@@ -6981,7 +7134,7 @@ function settleMotion(){
   surfaceMotion.clear();
 }
 function moveSurface(node,frames,duration=300,delay=0,easing='cubic-bezier(.18,.78,.22,1)'){
-  if(!node||reduced()||!node.animate||node.hidden||document.hidden)return;
+  if(!node||reduced()||!node.animate||node.hidden||pageHidden())return;
   surfaceMotion.get(node)?.cancel();
   const motion=node.animate(frames,{duration,delay,easing,fill:'backwards'});
   surfaceMotion.set(node,motion);
@@ -7123,7 +7276,7 @@ function chooseList(mode){
   shiftList();
 }
 function leaveWelcome(){
-  if(reduced()||document.hidden)return;
+  if(reduced()||pageHidden())return;
   // Keep only the outgoing panel for the short interval when the inbox fades up.
   const panel=document.querySelector('.arrival-copy');
   if(!panel)return;
@@ -7225,7 +7378,7 @@ const decoded=new Map();
 const loading=new Set(),failed=new Set();
 let onWelcome = false;
 function shouldHearBay(){
-  return onWelcome && ambienceOn && ambienceVolume > 0 && !document.hidden
+  return onWelcome && ambienceOn && ambienceVolume > 0 && !pageHidden()
     && !getCallsState().incoming && !getEffectiveActiveCall();
 }
 function paintSound(){
@@ -7280,7 +7433,7 @@ function loopClip(ctx,buffer){
   return [source,volume];
 }
 function syncBay(){
-  if(!shouldHearBay()){fadeBay(document.hidden ? .035 : !onWelcome ? .68 : .16);return;}
+  if(!shouldHearBay()){fadeBay(pageHidden() ? .035 : !onWelcome ? .68 : .16);return;}
   const ctx=getAudioCtx();
   if(!ctx){paintSound();return;}
   if(ctx!==audioEngine){
@@ -7337,7 +7490,7 @@ ambientLevel.addEventListener('input',()=>{
   syncBay();
 });
 ambientLevel.addEventListener('change',saveAppearance);
-document.addEventListener('visibilitychange',syncBay);
+document.addEventListener('chathubvisibilitychange',syncBay);
 window.addEventListener('pagehide',()=>fadeBay(0));
 window.addEventListener('pageshow',e=>{if(e.persisted)syncBay()});
 
@@ -7373,7 +7526,7 @@ function dockDrawer(open) {
     .map(selector=>document.querySelector(selector))
     .map(node=>[node,node.getBoundingClientRect().width]);
   const cover=window.innerWidth<820;
-  const doAnimate=!reduced()&&!document.hidden;
+  const doAnimate=!reduced()&&!pageHidden();
   if (doAnimate&&!open&&!drawer.hidden) {
     const ghost=drawer.cloneNode(true);
     const b=drawer.getBoundingClientRect();
@@ -7428,14 +7581,48 @@ function setGlass(value) {
 glassRange.addEventListener('input',()=>setGlass(glassRange.valueAsNumber));
 glassRange.addEventListener('change',saveAppearance);
 
-let pointerFrame=0;
+// Only advance the decorative loops while Home is visible. Keep the intro,
+// controls, notifications and call media independent of this cadence.
+let sceneryTimer=0;
+function syncScenery() {
+  clearInterval(sceneryTimer);
+  sceneryTimer=0;
+  const active = onWelcome && !pageHidden() && !reduced() && !isCallWindow;
+  document.body.classList.toggle('gpu-idle', !active);
+  if (!active || !runningGpuSaver) return;
+  const loops = document.querySelector('.bay').getAnimations({subtree:true}).filter(a=>
+    a instanceof CSSAnimation && a.effect.getTiming().iterations === Infinity &&
+    (document.body.dataset.sky==='night'||!a.effect.target.closest('.fireflies')));
+  if (!loops.length) return;
+  let prev = performance.now();
+  sceneryTimer=setInterval(()=>{
+    const now=performance.now();
+    const elapsed=Math.min(160,now-prev);
+    prev=now;
+    for(const a of loops) a.currentTime = (a.currentTime || 0) + elapsed;
+  }, 1000/15);
+}
+
+let pointerFrame=0, pointerEvent=null, lastPointerPaint=-Infinity;
+const cursorLight=document.getElementById('cursorLight');
 const panorama=document.querySelector('.panorama');
 const appShell=document.querySelector('.app-shell');
-appShell.addEventListener('pointermove',e=>{
-  if(reduced()||e.pointerType==='touch'||e.buttons)return;
+function clearPointerLight() {
   cancelAnimationFrame(pointerFrame);
-  pointerFrame=requestAnimationFrame(()=>{
-    if(reduced()||!e.target.isConnected)return;
+  pointerFrame=0;
+  pointerEvent=null;
+  cursorLight.classList.remove('lit');
+}
+function paintPointerLight(now) {
+    pointerFrame=0;
+    const e=pointerEvent;
+    if(!e||reduced()||pageHidden()||!e.target.isConnected)return clearPointerLight();
+    if(now-lastPointerPaint < (runningGpuSaver ? 32 : 15)) {
+      pointerFrame=requestAnimationFrame(paintPointerLight);
+      return;
+    }
+    lastPointerPaint=now;
+    pointerEvent=null;
     const lens=e.target.closest('.nav-rail,.arrival-copy,.conv-pane,.info-drawer,.chat-header,.composer-card,.settings-popover');
     const button=e.target.closest('.rail-btn,.rail-util-btn,.send-btn,.header-icon-btn,.arrival-actions button,.arrival-demo,.drawer-call-btn');
     const b=button?.getBoundingClientRect(), box=lens?.getBoundingClientRect();
@@ -7443,19 +7630,31 @@ appShell.addEventListener('pointermove',e=>{
       button.style.setProperty('--x',(e.clientX-b.left)+'px');
       button.style.setProperty('--y',(e.clientY-b.top)+'px');
     }
-    if(box){
+    if(box && (!runningGpuSaver || onWelcome)){
       lens.style.setProperty('--lx',(e.clientX-box.left)+'px');
       lens.style.setProperty('--ly',(e.clientY-box.top)+'px');
     }
-    if(onWelcome) {
+    cursorLight.style.transform='translate3d('+(e.clientX-134)+'px,'+(e.clientY-134)+'px,0)';
+    cursorLight.classList.add('lit');
+    if(onWelcome && !runningGpuSaver) {
       panorama.style.setProperty('--pan-x',(e.clientX/innerWidth-.5)*Math.min(14,innerWidth*.014)+'px');
       panorama.style.setProperty('--pan-y',(e.clientY/innerHeight-.5)*Math.min(9,innerHeight*.014)+'px');
     }
-  });
+}
+appShell.addEventListener('pointermove',e=>{
+  if(isCallWindow||reduced()||e.pointerType==='touch'||e.buttons||pageHidden())return clearPointerLight();
+  pointerEvent=e;
+  if(!pointerFrame)pointerFrame=requestAnimationFrame(paintPointerLight);
 },{passive:true});
-document.addEventListener('visibilitychange',()=>{
-  if(document.hidden) settleMotion();
-  document.documentElement.classList.toggle('sleeping',document.hidden);
+appShell.addEventListener('pointerleave',clearPointerLight);
+window.addEventListener('blur',clearPointerLight);
+document.addEventListener('chathubvisibilitychange',()=>{
+  if(pageHidden()) {
+    clearPointerLight();
+    settleMotion();
+  }
+  document.documentElement.classList.toggle('sleeping',pageHidden());
+  syncScenery();
 });
 
 
@@ -7471,7 +7670,7 @@ let lastFeedbackMs = -Infinity;
 let effectsBus = null;
 
 function playFeedback(kind) {
-  if (!effectsEnabled || effectLevel === 0 || isCallWindow || document.hidden ||
+  if (!effectsEnabled || effectLevel === 0 || isCallWindow || pageHidden() ||
       getEffectiveActiveCall() || getCallsState().incoming || navigator.userActivation?.hasBeenActive === false) return;
   const now = performance.now();
   if (now-lastFeedbackMs < (kind==='select'?90:52)) return;
@@ -7551,10 +7750,10 @@ function getAudioCtx() {
 function playMessageChime() {
   if (!notificationsEnabled || !soundEnabled) return;
   const nowMs = Date.now();
-  if (nowMs - lastChimeAt < 1500) return;
-  lastChimeAt = nowMs;
+  if (nowMs - lastChimeAt < 400) return;
   const ctx = getAudioCtx();
-  if (!ctx) return;
+  if (!ctx || ctx.state !== 'running') return;
+  lastChimeAt = nowMs;
   try {
     const t0 = ctx.currentTime;
     const notes = [587.33, 880.0];
@@ -7572,6 +7771,14 @@ function playMessageChime() {
       osc.stop(t0 + i * 0.085 + 0.17);
     });
   } catch (_) {}
+}
+
+// User activation applies even when the first interaction is typing in the composer.
+for (const type of ['pointerdown', 'keydown']) {
+  document.addEventListener(type, () => {
+    if (TOKEN && !isCallWindow && notificationsEnabled && soundEnabled &&
+        (!notifAudioCtx || notifAudioCtx.state === 'suspended')) getAudioCtx();
+  }, { capture: true });
 }
 
 let ringGain=null;
@@ -7698,16 +7905,24 @@ function isSharedFileAttachment(att) {
   return Boolean(url);
 }
 
+function paintThemeButton(isDark) {
+  const icon = document.getElementById('themeIcon');
+  const btn = document.getElementById('btnTheme');
+  if (icon.childElementCount && btn.getAttribute('aria-pressed')===String(isDark)) return;
+  icon.innerHTML = isDark ? SVG_SUN : SVG_MOON;
+  btn.setAttribute('aria-pressed', String(isDark));
+  btn.title=isDark?"Chuyển sang ban ngày":"Chuyển sang ban đêm";
+}
 function applyTheme(theme, persist = true) {
   const isDark = theme === 'dark';
   document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
-  const icon = document.getElementById('themeIcon');
-  const btn = document.getElementById('btnTheme');
-  if (icon) icon.innerHTML = isDark ? SVG_SUN : SVG_MOON;
-  if (btn) btn.setAttribute('aria-pressed', String(isDark));
-  document.getElementById("btnTheme").title=isDark?"Chuyển sang ban ngày":"Chuyển sang ban đêm";
+  paintThemeButton(isDark);
   if (persist) {
     themeChoice = isDark ? 'dark' : 'light';
+    if (onWelcome) {
+      skyOverride = isDark ? 'night' : 'day';
+      updateSky();
+    }
     try { localStorage.setItem('chathub_theme', themeChoice); } catch (_) {}
     saveAppearance();
   }
@@ -8065,7 +8280,7 @@ function collectSharedItems(session, m, id, archived) {
     add('links', safeUrl(url.replace(/[.,;:!?]+$/, '').replace(/\)$/, s => url.includes('(') ? s : '')));
   }
   const previous = session.shared.get(id);
-  if (archived && previous) return;
+  if (archived && previous && (m.from_cache || !previous[0].fromCache)) return;
   if (!rows.size) {
     if (previous && !previous[0].archived) {
       session.shared.delete(id);
@@ -8077,7 +8292,7 @@ function collectSharedItems(session, m, id, archived) {
   if (previous?.length === next.length && next.every((row,i) =>
     row.href === previous[i].href && row.name === previous[i].name &&
     row.type === previous[i].type && row.timestamp === previous[i].timestamp)) return;
-  session.shared.set(id, next.map(row=>({...row,archived})));
+  session.shared.set(id, next.map(row=>({...row,archived,fromCache:m.from_cache===true})));
   session.sortedShared = null;
 }
 let galleryExpanded = false;
@@ -8113,8 +8328,9 @@ function absorbMedia(session, messages, archived = false) {
       const attIdx = archived && Number.isInteger(att.index) ? att.index : index;
       const url = safeUrl(att.url, { allowDataImage: !video });
       const preview = safeUrl(att.preview_url, { allowDataImage: true });
-      if (!url && !preview) return;
+      if (!url && !preview && !m.from_cache) return;
       const existing = media.get(attIdx);
+      if (m.from_cache && existing) return;
       if (!archived && existing?.archived && existing.origSrc) return;
       const caption = att.name || (video ? 'Video' : 'Hình ảnh');
       const original = url || existing?.origSrc || '';
@@ -8148,6 +8364,22 @@ function releaseMediaPage(session) {
   }
 }
 
+async function hydrateGalleryCache(session, thread) {
+  const query = new URLSearchParams({
+    platform:thread.platform, account:String(thread.account_id), thread:String(thread.id)
+  });
+  try {
+    const res = await fetch('/api/gallery-cache?' + query, {
+      headers:{'X-ChatHub-Token':TOKEN}, signal:AbortSignal.timeout(5000)
+    });
+    if (!res.ok) return;
+    const {items} = await res.json();
+    if (!Array.isArray(items) || galleryCache.get(session.key) !== session) return;
+    absorbMedia(session,items.map(m=>({...m,from_cache:true})),true);
+    if (session === gallerySession && session.key === selectedKey) renderUI();
+  } catch {}
+}
+
 function updateGallerySession(t, msgs, open) {
   const key = t && threadKey(t);
   const generation = t && galleryGeneration(t);
@@ -8162,11 +8394,13 @@ function updateGallerySession(t, msgs, open) {
   }
   if (!t) return;
   if (!gallerySession) {
-    gallerySession = cachedConversation(t) || {key, platform:t.platform, generation, syncRev,
+    const reused = cachedConversation(t);
+    gallerySession = reused || {key, platform:t.platform, generation, syncRev,
       byMessage:new Map(), shared:new Map(), removed:new Set(), boundaries:new Set(),
       request:'', cursor:'', before:0, reference:'', done:false, error:'', limit:90, pages:0};
     galleryCache.delete(key);
     galleryCache.set(key,gallerySession);
+    if (!reused && TOKEN && !demoMode) void hydrateGalleryCache(gallerySession,t);
     // Cap both the number of chats and the accumulated index of older chats.
     let entries = 0;
     for (const [id, cached] of [...galleryCache].reverse()) {
@@ -8185,7 +8419,6 @@ function updateGallerySession(t, msgs, open) {
     session.browsing = Boolean(t.history?.active);
   }
   if (!open) galleryExpanded = false;
-  if (!open && session.timer) releaseMediaPage(session);
   if (session.request && (t.platform === 'zalo' ? state.zalo_state : state.meta_state) !== 2) {
     releaseMediaPage(session);
     session.error = 'Kết nối lại để tải thêm ảnh và video.';
@@ -8210,7 +8443,7 @@ function updateGallerySession(t, msgs, open) {
         Object.assign(session,{before,cursor,reference:ref});
       }
     }
-    if (session.done || session.error || !galleryExpanded) releaseMediaPage(session);
+    if (session.done || session.error) releaseMediaPage(session);
     else session.request = '';
   }
   if (session.syncRev !== syncRev && !session.request) {
@@ -8226,7 +8459,7 @@ function updateGallerySession(t, msgs, open) {
       loadOlderHistory(newer);
     }
   }
-  const warmPreview = open && state.selected_key === key && !session.pages && !session.pendingScroll && !t.history?.active;
+  const warmPreview = state.selected_key === key && !session.pendingScroll;
   if ((!galleryExpanded && !warmPreview) || session.request || session.done || session.error || demoMode) return;
   if (state.selected_key !== undefined && state.selected_key !== key) return;
   if ((t.platform === 'zalo' ? state.zalo_state : state.meta_state) !== 2) {
@@ -8261,7 +8494,7 @@ function updateGallerySession(t, msgs, open) {
       platform:t.platform,account_id:t.account_id,thread_id:t.id,
       before:session.before,reference_id:session.reference,cursor:session.cursor});
     if (!result.ok) fail(result.error || 'Không tải được lịch sử.');
-  }, galleryExpanded ? 0 : 450);
+  }, galleryExpanded ? 0 : pageHidden() ? 1500 : 450);
 }
 
 function mediaTile(item) {
@@ -8918,7 +9151,7 @@ async function toggleCallMic() {
 
 async function toggleCallCamera() {
   const active = getEffectiveActiveCall();
-  if (!active) return;
+  if (!active || (active.platform === 'zalo' && callScreenSharing)) return;
   const nextEnabled = callCamOff;
   callCamOff = !nextEnabled;
   if (!callP2pCid && !demoMode) {
@@ -9490,9 +9723,11 @@ function setScreenFocus(modal, enabled) {
   modal.classList.remove('controls-idle');
   modal.classList.toggle('screen-focus', enabled);
   const button = modal.querySelector('[data-call-ctrl="screen-focus"]');
-  button.textContent = enabled ? 'Quay lại' : 'Xem lớn';
-  button.title = enabled ? 'Trở về bố cục thường (Esc)' : 'Xem màn hình chia sẻ kín cửa sổ';
-  button.setAttribute('aria-pressed', String(enabled));
+  if (button) {
+    button.textContent = enabled ? 'Quay lại' : 'Xem lớn';
+    button.title = enabled ? 'Trở về bố cục thường (Esc)' : 'Xem màn hình chia sẻ kín cửa sổ';
+    button.setAttribute('aria-pressed', String(enabled));
+  }
   const cameras = modal.querySelector('.call-video-wrap');
   liveCameraDrag?.abort();
   cameras.title = enabled ? 'Kéo hai camera sang góc khác' : '';
@@ -9552,7 +9787,8 @@ function updateCallOverlayDynamic() {
         !isCallWindow || Boolean(ownsDisplay));
     }
   }
-  const hasNativeLocalCam = bindCallImage(lImg, !callCamOff && !messengerDisplay?.viaCamera ? localMjpegUrl : '');
+  const zaloSharing = active.platform === 'zalo' && callScreenSharing;
+  const hasNativeLocalCam = bindCallImage(lImg, !zaloSharing && !callCamOff && !messengerDisplay?.viaCamera ? localMjpegUrl : '');
   const screenUrl = isNativeCall && callScreenSharing && active.platform === 'zalo' && active.screen_video_url?.startsWith('http://127.0.0.1:') ? active.screen_video_url : '';
   bindCallImage(screenImg, screenUrl);
   const hasAnyRemoteVideo = hasRemoteVideo || bindCallImage(rImg, remoteMjpegUrl);
@@ -9684,11 +9920,11 @@ function updateCallOverlayDynamic() {
   }
   if (camBtn) {
     camBtn.hidden = false;
-    camBtn.disabled = callCamRequestInFlight || Boolean(messengerDisplay?.viaCamera);
-    const camDisabled = callCamOff;
+    camBtn.disabled = zaloSharing || callCamRequestInFlight || Boolean(messengerDisplay?.viaCamera);
+    const camDisabled = zaloSharing || callCamOff;
     camBtn.classList.toggle('active-off', camDisabled);
     camBtn.setAttribute('aria-pressed', String(!camDisabled));
-    camBtn.title = messengerDisplay?.viaCamera ? 'Dừng chia sẻ để dùng lại camera' : camDisabled ? 'Bật camera' : 'Tắt camera';
+    camBtn.title = zaloSharing || messengerDisplay?.viaCamera ? 'Dừng chia sẻ để dùng lại camera' : camDisabled ? 'Bật camera' : 'Tắt camera';
     if (camBtn.dataset.icon !== String(camDisabled)) {
       camBtn.innerHTML = camDisabled ? SVG_VIDEO_OFF : SVG_VIDEO;
       camBtn.dataset.icon = String(camDisabled);
@@ -9807,7 +10043,7 @@ function renderInAppCallOverlay() {
           <div class="call-screen-bar">
             <span class="call-screen-bar-title" id="callScreenTitle">Đang chia sẻ màn hình</span>
             <div class="call-screen-bar-actions">
-              <button type="button" class="call-screen-mini-btn" data-call-ctrl="screen-focus" aria-pressed="false" title="Xem màn hình chia sẻ kín cửa sổ">Xem lớn</button>
+              ${platform === 'zalo' ? '<button type="button" class="call-screen-mini-btn" data-call-ctrl="screen-focus" aria-pressed="false" title="Xem màn hình chia sẻ kín cửa sổ">Xem lớn</button>' : ''}
               ${platform === 'zalo' ? '<button type="button" class="call-screen-mini-btn" data-call-ctrl="screen-pick">Đổi nguồn</button>' : ''}
               <button type="button" class="call-screen-mini-btn danger" data-call-ctrl="screen-stop">Dừng</button>
             </div>
@@ -10052,7 +10288,7 @@ function buildThreadPresence(t) {
   const typingList = Array.isArray(t.typing) ? t.typing.filter(Boolean) : [];
   const groupChat = isGroupThread(t);
   const memberCount = Math.max(0, Number(t.member_count) || (Array.isArray(t.members) ? t.members.length : 0));
-  const peerOnline = Boolean(t.online === true);
+  const peerOnline = t.online === true && (!t.presence_until || t.presence_until > Date.now());
   const lastActiveTs = normalizeTsMs(t.last_active_ts);
 
   if (!clientConnected) {
@@ -10225,7 +10461,7 @@ function scheduleReadVisibility() {
 async function reportVisibleMessages() {
   readVisibilityFrame = 0;
   if (state.hide_read_receipts !== false || readPrivacyPending || demoMode ||
-      document.hidden || !document.hasFocus() || state.selected_key !== selectedKey ||
+      pageHidden() || !document.hasFocus() || state.selected_key !== selectedKey ||
       document.querySelector('.img-lightbox.open, #authModal.open, #inAppCallOverlay:not([hidden])') ||
       !document.getElementById('settingsPopover').hidden) return;
   const thread = state.threads.find(t => threadKey(t) === selectedKey);
@@ -10327,10 +10563,41 @@ function syncComposerDraftForSelected() {
   updateCharCount();
 }
 
+function showHome() {
+  if (isCallWindow || onWelcome) return;
+  flushDraftSync();
+  if (!settingsPop.hidden) toggleSettingsPopover(false);
+  homeReturnKey = selectedKey || '';
+  selectedKey = null;
+  lastBackendSelection = '';
+  homeOpen = true;
+  waitingForRecent = false;
+  if (TOKEN && !demoMode) apiPost({action:'show_home'});
+  renderUI();
+  document.querySelector('.home-card .resume-chat')?.focus({preventScroll:true});
+}
+
+function continueChat(platform = '') {
+  const threads = activeThreads().filter(t=>!platform || t.platform === platform);
+  if (!threads.length) return;
+  const unread = platform ? threads.filter(t=>threadUnreadCount(t)) : [];
+  const candidates = unread.length ? unread : threads;
+  const recent = !unread.length && candidates.find(t=>threadKey(t)===(homeReturnKey || state.recent_key));
+  const target = recent || candidates.reduce((best,t)=>threadActivityTs(t)>threadActivityTs(best)?t:best);
+  filterMode = platform || 'all';
+  listFilter = 'all';
+  searchQuery = '';
+  document.getElementById('searchInput').value = '';
+  updateSearchIndicators();
+  selectThread(threadKey(target));
+}
+
 function selectThread(key) {
   if (selectedKey === key) return;
   flushDraftSync();
-  clearPendingAttachments();
+  if (!homeOpen || homeReturnKey !== key) clearPendingAttachments();
+  homeOpen = waitingForRecent = false;
+  homeReturnKey = '';
   selectedKey = key;
   playFeedback('select');
   lastMsgCount = -1;
@@ -10344,8 +10611,10 @@ function selectThread(key) {
     target.unread_count = 0;
     const tail = orderedMessages(target).at(-1);
     lastKnownSelectedTailId = tail ? String(tail.id || '') : '';
+    lastKnownSelectedTailTs = normalizeTsMs(tail?.timestamp);
   } else {
     lastKnownSelectedTailId = '';
+    lastKnownSelectedTailTs = 0;
   }
   renderUI(true);
   syncComposerDraftForSelected();
@@ -10488,11 +10757,12 @@ function checkHistoryScroll(e) {
   isScrolledUp = distFromBottom > 240;
   pinnedToBottom = distFromBottom < 80;
   const t = activeThreads().find(x => threadKey(x) === selectedKey);
-  const browsing = Boolean(t?.history?.active && (t.history.loaded || t.history.before > 0 || t.history.messages?.length > 0));
-  if (pinnedToBottom && !browsing) {
+  const history = t?.history;
+  const detached = history?.detached_tail ?? Boolean(history?.active);
+  if (pinnedToBottom && !detached) {
     liveUnreadInThread = 0;
   }
-  updateJumpPillUI(t, browsing);
+  updateJumpPillUI(t, detached);
   if (viewport.scrollTop < 80) loadOlderHistory(false);
   else if (distFromBottom < 80) loadOlderHistory(true);
 }
@@ -10681,11 +10951,11 @@ atCall('.stage-scenery .sparkles').replaceWith(document.querySelector('.bay .spa
 let trialCall=null;
 function syncTrialRing(){
   if(!trialCall)return;
-  const ring=trialCall?.state==='incoming' && !document.hidden && effectsEnabled && effectLevel>0;
+  const ring=trialCall?.state==='incoming' && !pageHidden() && effectsEnabled && effectLevel>0;
   syncCallRingtone(ring?{call_id:'preview'}:null);
   if(ringGain)ringGain.gain.setTargetAtTime(effectLevel/80,ringGain.context.currentTime,.02);
 }
-document.addEventListener('visibilitychange',syncTrialRing);
+document.addEventListener('chathubvisibilitychange',syncTrialRing);
 
 // Use the pointer's actual displacement while dragging. Only dock on release.
 let liveCameraDrag;
@@ -11803,13 +12073,16 @@ function reconcileIncomingState(nextState) {
 
     if (key === selectedKey) {
       if (tailId && lastKnownSelectedTailId && lastKnownSelectedTailId !== tailId) {
-        const browsing = Boolean(t.history?.active && (t.history.loaded || t.history.before > 0 || t.history.messages?.length > 0));
-        if ((browsing || isScrolledUp) && !tail.own && !tail.historical && liveTailSnapshotId !== tailId) {
+        if ((t.history?.detached_tail || isScrolledUp) && !tail.own && liveTailSnapshotId !== tailId &&
+            (!tail.historical || normalizeTsMs(tail.timestamp) > lastKnownSelectedTailTs)) {
           liveUnreadInThread++;
           liveTailSnapshotId = tailId;
         }
       }
-      if (tailId) lastKnownSelectedTailId = tailId;
+      if (tailId) {
+        lastKnownSelectedTailId = tailId;
+        lastKnownSelectedTailTs = normalizeTsMs(tail.timestamp);
+      }
     }
 
     if (!callSignalsHydrated) {
@@ -11877,7 +12150,10 @@ function reconcileIncomingState(nextState) {
     callSignalsHydrated = true;
   }
 
-  if (threads.length > 0) {
+  if (waitingForRecent && threads.length && !nextState.recent_pending) {
+    homeOpen = waitingForRecent = false;
+  }
+  if (threads.length > 0 && !homeOpen) {
     const hasSelected = selectedKey && threads.some(t => threadKey(t) === selectedKey);
     if (!hasSelected) {
       let best = threads[0];
@@ -11886,9 +12162,13 @@ function reconcileIncomingState(nextState) {
         const ts = threadActivityTs(threads[i]);
         if (ts > bestTs) { bestTs = ts; best = threads[i]; }
       }
+      if (!selectedKey && nextState.recent_key) {
+        best = threads.find(t=>threadKey(t)===nextState.recent_key) || best;
+      }
       selectedKey = threadKey(best);
       const bestTail = orderedMessages(best).at(-1);
       lastKnownSelectedTailId = bestTail ? String(bestTail.id || '') : '';
+      lastKnownSelectedTailTs = normalizeTsMs(bestTail?.timestamp);
       lastMsgCount = -1;
       lastTailMsgId = '';
       syncComposerDraftForSelected();
@@ -11924,13 +12204,22 @@ function renderUI(forceScrollBottom = false) {
   const busy = Boolean(getCallsState().incoming || getEffectiveActiveCall());
   if (busy && trialCall) dismissTrial();
   document.getElementById('incomingTrial').hidden = !demoMode || busy;
-  const welcome = !demoMode && !hasRealThreads;
+  const welcome = homeOpen || (!demoMode && !hasRealThreads);
   const enteringChat = onWelcome && !welcome;
   const enteringWelcome = !onWelcome && welcome;
   const priorLogo = enteringChat ? document.getElementById('brandMark').getBoundingClientRect() : null;
-  if (enteringChat || enteringWelcome) settleMotion();
+  if (enteringChat || enteringWelcome) {settleMotion();clearPointerLight();}
   if (enteringChat) leaveWelcome();
+  if (enteringChat) {
+    skyOverride = '';
+    paintThemeButton(document.documentElement.dataset.theme === 'dark');
+  }
   onWelcome = welcome;
+  const logo = document.getElementById('brandMark');
+  logo.tabIndex = welcome ? -1 : 0;
+  if (welcome) logo.removeAttribute('role');
+  else logo.setAttribute('role','button');
+  logo.alt = welcome ? 'ChatHub' : 'Trang chủ ChatHub';
   document.body.classList.toggle('welcome', welcome);
   appShell.classList.toggle('welcome', welcome);
   appShell.classList.toggle('drawer-open', isDrawerOpen(Boolean(selectedThread)));
@@ -12119,7 +12408,7 @@ function renderUI(forceScrollBottom = false) {
       lastHeaderHtml = nextHeader;
     }
 
-    const nextViewport = arrivalView(all.length > 0);
+    const nextViewport = arrivalView(all.length > 0,metaUnread,zaloUnread);
     if (nextViewport !== lastViewportHtml) {
       updateContent(viewportEl, nextViewport);
       lastViewportHtml = nextViewport;
@@ -12207,7 +12496,9 @@ function renderUI(forceScrollBottom = false) {
       animateControl(headerEl.querySelector('.avatar-wrap'), [{transform: 'scale(.89)'}, {transform: 'none'}], 240);
     }
     const tailChanged = tailId !== lastTailMsgId || msgs.length !== lastMsgCount;
-    const shouldScroll = forceScrollBottom || threadSwitched || (!browsing && tailChanged &&
+    const detached = history?.detached_tail ?? browsing;
+    const shouldScroll = forceScrollBottom || threadSwitched || (!detached && tailChanged &&
+      (!browsing || tailId !== lastTailMsgId) &&
       viewportEl.scrollHeight - viewportEl.scrollTop - viewportEl.clientHeight < 80);
     lastMsgCount = msgs.length;
     lastTailMsgId = tailId;
@@ -12388,7 +12679,7 @@ function renderUI(forceScrollBottom = false) {
       releaseHistoryScrollSuppress();
     }
 
-    updateJumpPillUI(selectedThread, browsing);
+    updateJumpPillUI(selectedThread, detached);
     scheduleReadVisibility();
 
     const platformPending = all.some(x => x.platform === selectedThread.platform && (x.messages || []).some(m => m.status === 'Đang gửi'));
@@ -12512,6 +12803,7 @@ function renderUI(forceScrollBottom = false) {
   }
 
   sweepBlobCache();
+  if (enteringChat || enteringWelcome) syncScenery();
   if (enteringChat) enterInbox(priorLogo);
   if (enteringWelcome) {
     viewportEl.scrollTop = 0;
@@ -12533,6 +12825,9 @@ function toggleDemo() {
   updateSearchIndicators();
   playFeedback('panel');
   demoMode = !demoMode;
+  homeOpen = !demoMode && params.get('home') === '1';
+  waitingForRecent = false;
+  homeReturnKey = '';
   drawerUserOverride = null;
   document.getElementById('threadList').scrollTop = 0;
   if (demoMode) {
@@ -12554,6 +12849,10 @@ function autoResizeCompose() {
 // ================= EVENT LISTENERS =================
 initNotificationPrefs();
 initExperience();
+document.getElementById('brandMark').addEventListener('click', showHome);
+document.getElementById('brandMark').addEventListener('keydown', e=>{
+  if (e.key==='Enter' || e.key===' ') {e.preventDefault();showHome();}
+});
 installSelector(document.querySelector('.rail-nav'),true);
 installSelector(document.getElementById('threadFilters'),false);
 installSwitchDrag(document.getElementById('settingsPopover'));
@@ -12562,6 +12861,16 @@ document.getElementById('toggleEffects').addEventListener('click', toggleEffects
 document.getElementById('toggleMotion').addEventListener('click', () => {
   reduceMotion = !reduceMotion;
   syncEffectsControls();
+  saveAppearance();
+});
+document.getElementById('toggleGpuSaver').addEventListener('click', () => {
+  gpuSaver = !gpuSaver;
+  syncGpuSaverControl();
+  saveAppearance();
+});
+document.getElementById('toggleResumeChat').addEventListener('click', e=>{
+  resumeChat = !resumeChat;
+  e.currentTarget.setAttribute('aria-checked',String(resumeChat));
   saveAppearance();
 });
 const effectsSlider = document.getElementById('effectsLevel');
@@ -12582,7 +12891,7 @@ document.getElementById('threadFilters').addEventListener('click', e => {
 });
 
 document.getElementById('btnTheme').addEventListener('click', () => {
-  const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+  const isDark = onWelcome ? document.body.dataset.sky === 'night' : document.documentElement.dataset.theme === 'dark';
   applyTheme(isDark ? 'light' : 'dark', true);
   playFeedback('theme');
   animateControl(document.getElementById('themeIcon'), [{transform: 'rotate(-55deg) scale(.6)'}, {transform: 'none'}], 290);
@@ -13071,7 +13380,11 @@ chatViewportEl.addEventListener('click', (e) => {
   const actEl = e.target.closest('[data-action]');
   if (!actEl) return;
   const action = actEl.dataset.action;
-  if (action === 'connect') {
+  if (action === 'resume-chat') {
+    continueChat();
+  } else if (action === 'home-channel') {
+    continueChat(actEl.dataset.platform);
+  } else if (action === 'connect') {
     connectPlatform(actEl.dataset.platform);
   } else if (action === 'toggle-demo') {
     toggleDemo();
@@ -13093,6 +13406,54 @@ window.addEventListener('focus', scheduleReadVisibility);
 chatViewportEl.addEventListener('wheel', (e) => {
   if (e.deltaY < 0 && e.currentTarget.scrollTop < 80) checkHistoryScroll();
 }, { passive: true });
+
+// Coalesce wheel input on fast displays. Keep native zoom, horizontal input,
+// nested member lists, scrollbar dragging and programmatic history anchors.
+function limitWheelUpdates(view) {
+  const period = 1000 / 60;
+  let pending = 0, next = 0, frame = 0, context;
+  const current = () => view === threadListEl ? filterMode + ':' + listFilter : selectedKey;
+  function cancel() {
+    if (frame) cancelAnimationFrame(frame);
+    frame = pending = next = 0;
+  }
+  function flush(now) {
+    if (context !== current() || pageHidden() || view.hidden) return cancel();
+    if (now + 0.5 < next) {
+      frame = requestAnimationFrame(flush);
+      return;
+    }
+    frame = 0;
+    next = (now - next >= period ? now : next) + period;
+    const before = view.scrollTop;
+    // A newly visible row may resize before the next scroll event. Release
+    // bottom anchoring now so its ResizeObserver cannot undo an upward wheel.
+    if (view === chatViewportEl && pending < 0 && before > 0) pinnedToBottom = false;
+    view.scrollTop = before + pending;
+    // Preserve subpixel trackpad deltas, but never accumulate overscroll at the ends.
+    pending -= view.scrollTop - before;
+    if (Math.abs(pending) >= 1 || view.scrollTop <= 0 ||
+        view.scrollTop + view.clientHeight >= view.scrollHeight) pending = 0;
+  }
+  view.addEventListener('wheel', e => {
+    if (!e.cancelable || e.defaultPrevented || !e.deltaY || e.ctrlKey || e.shiftKey ||
+        e.altKey || e.metaKey || Math.abs(e.deltaX) > Math.abs(e.deltaY) ||
+        e.target.closest('.drawer-members-list,video,audio,textarea,select')) return;
+    if (context !== current()) cancel();
+    context = current();
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? view.clientHeight : 1;
+    pending += e.deltaY * unit;
+    if (!frame) frame = requestAnimationFrame(flush);
+  }, {passive:false});
+  view.addEventListener('pointerdown', cancel, {passive:true});
+  document.addEventListener('chathubvisibilitychange', cancel);
+}
+if (runningGpuSaver) {
+  for (const view of [chatViewportEl,threadListEl,document.getElementById('infoDrawer')]) {
+    limitWheelUpdates(view);
+  }
+}
 
 // Posters and late image loads may reflow several rows after the initial scroll.
 const mediaResize = new ResizeObserver(() => {
@@ -13511,6 +13872,7 @@ window.addEventListener('keydown', (e) => {
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
+    if (homeOpen) continueChat();
     const inp = document.getElementById('searchInput');
     inp.focus();
     inp.select();
@@ -13521,6 +13883,7 @@ window.addEventListener('keydown', (e) => {
       else if (callOv.querySelector('.screen-focus')) setScreenFocus(document.getElementById('callModalBox'), false);
       else hideActiveCall();
     } else if (!settingsPop.hidden) toggleSettingsPopover(false);
+    else if (homeOpen) continueChat();
     else if (document.activeElement === document.getElementById('searchInput') && searchQuery) clearSearch();
     else if (galleryExpanded) { galleryExpanded = false; renderUI(); }
     else if (isDrawerOpen(Boolean(selectedKey))) { dockDrawer(false);document.getElementById('btnToggleDrawer')?.focus(); }
@@ -13565,7 +13928,7 @@ window.addEventListener('beforeunload', () => {
 // ================= ADAPTIVE POLLING WITH 304 / REV SUPPORT =================
 function scheduleNextPoll() {
   if (pollTimer) clearTimeout(pollTimer);
-  const delay = document.hidden ? 2000 : gallerySession?.request ? 90 : 350;
+  const delay = pageHidden() ? 2000 : gallerySession?.request ? 90 : 350;
   pollTimer = setTimeout(() => {
     pollTimer = null;
     pollState();
@@ -13604,6 +13967,12 @@ async function pollState() {
       renderUI();
     }
   } catch (_) {} finally {
+    if (!isCallWindow && lastStateRev !== null && !mainPageReady && !mainPageReadyPending) {
+      mainPageReadyPending = true;
+      apiPost({action:'main_page_ready'}, {skipPoll:true, quiet:true})
+        .then(result => { mainPageReady = result.ok; })
+        .finally(() => { mainPageReadyPending = false; });
+    }
     statePollPending = false;
     if (pollRequestedAgain) {
       pollRequestedAgain = false;
@@ -13614,13 +13983,25 @@ async function pollState() {
   }
 }
 
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && TOKEN) {
+document.addEventListener('chathubvisibilitychange', () => {
+  if (!pageHidden() && onWelcome) renderUI();
+  if (!pageHidden() && TOKEN) {
     scheduleReadVisibility();
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
     pollState();
   }
 });
+
+if (!isCallWindow) setInterval(() => {
+  if (pageHidden()) return;
+  if (onWelcome) {renderUI();syncScenery();return;}
+  if (!TOKEN || demoMode) return;
+  const thread = activeThreads().find(t => threadKey(t) === selectedKey);
+  if (thread?.last_active_ts > 0) renderUI();
+  if (thread?.platform === 'zalo' && !isGroupThread(thread) && state.zalo_state === 2) {
+    apiPost({action:'refresh_zalo_presence', key:selectedKey}, {skipPoll:true, quiet:true});
+  }
+}, 60_000);
 
 if (demoMode) {
   selectedKey = threadKey(DEMO_THREADS[0]);

@@ -136,6 +136,8 @@ let keepAliveTimer;
 let presenceBusy = false;
 let presenceGeneration = 0;
 let onlineFriends = new Set();
+const hiddenActivity = new Set();
+const presenceQueries = new Map();
 
 let muteTimer;
 let muteVersion = 0;
@@ -168,6 +170,37 @@ function stopPresence() {
   keepAliveTimer = undefined;
   presenceGeneration++;
   onlineFriends.clear();
+  hiddenActivity.clear();
+  presenceQueries.clear();
+}
+
+async function refreshPeerActivity(id) {
+  const source = api;
+  const generation = presenceGeneration;
+  const now = Date.now();
+  if (!source?.lastOnline || !/^\d{1,40}$/.test(id) || id === account ||
+      now - (presenceQueries.get(id) || 0) < 60_000) return;
+  boundedSet(presenceQueries, id, now, MAX_CACHE_ENTRIES);
+  try {
+    const row = await withDeadline(() => source.lastOnline(id), 12_000);
+    if (source !== api || generation !== presenceGeneration) return;
+    if (row?.settings?.show_online_status === false) {
+      if (hiddenActivity.size >= MAX_CACHE_ENTRIES) hiddenActivity.delete(hiddenActivity.values().next().value);
+      hiddenActivity.add(id);
+      lastActiveTimes.delete(id);
+      onlineFriends.delete(id);
+      emit({ event:'presence', thread_id:id, hidden:true });
+    } else if (row?.settings?.show_online_status === true) {
+      hiddenActivity.delete(id);
+      const timestamp = normalizeTimestampMs(row.lastOnline);
+      if (timestamp >= 1_000_000_000_000 && timestamp <= Date.now()) {
+        boundedSet(lastActiveTimes, id, Math.max(lastActiveTimes.get(id) || 0, timestamp), MAX_CACHE_ENTRIES);
+        emit({ event:'presence', thread_id:id, last_active_ts:timestamp });
+      }
+    }
+  } catch {
+    // The bulk presence snapshot remains usable if the per-friend lookup fails.
+  }
 }
 
 function startPresence() {
@@ -192,15 +225,15 @@ function startPresence() {
     if (presenceBusy) return;
     presenceBusy = true;
     try {
-      const snapshot = await source.getFriendOnlines();
+      const snapshot = await withDeadline(() => source.getFriendOnlines(), 12_000);
       if (source !== api || generation !== presenceGeneration) return;
       const ids = normalizeOnlineFriends(snapshot, account);
       if (ids === null) return;
-      const next = new Set(ids);
+      const next = new Set(ids.filter(id => !hiddenActivity.has(id)));
       const now = Date.now();
       for (const id of next) {
-        const lastTs = lastActiveTimes.get(id) || now;
-        const ev = buildPresenceEvent(id, true, lastTs);
+        boundedSet(lastActiveTimes, id, now, MAX_CACHE_ENTRIES);
+        const ev = buildPresenceEvent(id, true, now);
         if (ev) emit(ev);
       }
       for (const id of onlineFriends) {
@@ -376,7 +409,7 @@ async function flushProfileQueue() {
         const avatarUrl = profile?.avatar || '';
         recordContact(resolvedId, displayName, avatarUrl, { cover: profile?.cover || profile?.bgavatar });
         const lastTs = normalizeTimestampMs(profile?.lastActionTime);
-        if (lastTs > 0) {
+        if (lastTs > 0 && !hiddenActivity.has(resolvedId)) {
           boundedSet(lastActiveTimes, resolvedId, lastTs, MAX_CACHE_ENTRIES);
           const presenceEv = buildPresenceEvent(resolvedId, onlineFriends.has(resolvedId), lastTs);
           if (presenceEv) emit(presenceEv);
@@ -464,6 +497,17 @@ async function resolveStickerIfNeeded(rawMsg, normalized, { isPaged = false } = 
 
 function handleMessageEvent(message, historical = false, page = {}, { skipCacheWrite = false } = {}) {
   try {
+    if (message?.data?.msgType === 'chat.undo' || message?.data?.content?.deleteMsg !== undefined) {
+      const undo = normalizeUndo({ ...message, isGroup: message.type === 1 });
+      if (!undo) return;
+      message = {
+        ...message,
+        threadId: undo.thread_id,
+        data: { ...message.data, msgId: undo.id, ts: undo.timestamp, msgType: 'chat.undo', content: undo.text },
+      };
+      photos?.forget(undo);
+      recentSeenParams.delete(`${undo.thread_type}:${undo.thread_id}:${undo.id}`);
+    }
     if (page.request_id?.startsWith('media-')) {
       const normalized = normalizeMessage(messageStore?.recalledCopy(message) || message);
       photos?.attach(normalized);
@@ -476,6 +520,7 @@ function handleMessageEvent(message, historical = false, page = {}, { skipCacheW
     if (!replayingCache && messageStore) {
       saveCache(() => {
         if (!skipCacheWrite && messageStore.put(message)) return;
+        if (skipCacheWrite && messageStore.recalledCopy(message)) messageStore.put(message, false);
         const recalled = messageStore.recalledCopy(message);
         if (recalled) {
           message = recalled;
@@ -557,19 +602,9 @@ function handleUndoEvent(undo) {
   try {
     const norm = normalizeUndo(undo);
     if (!norm) return;
-    photos?.forget(norm);
-    recentSeenParams.delete(`${norm.thread_type}:${norm.thread_id}:${norm.id}`);
-    saveCache(() => {
-      if (!messageStore?.markRecalled(norm.thread_id, norm.thread_type, norm.id)) return;
-      const copy = messageStore.recalledCopy({ threadId: norm.thread_id, type: norm.thread_type, data: { msgId: norm.id } });
-      if (copy?.recalled_text) norm.recalled_text = copy.recalled_text;
-      if (copy) norm.timestamp = copy.data.ts;
-    });
-    const senderName = names.get(norm.sender_id);
-    if (senderName) norm.sender = senderName;
-    const threadName = names.get(norm.thread_id);
-    if (threadName) norm.title = threadName;
-    emit(norm);
+    handleMessageEvent({ threadId: norm.thread_id, type: norm.thread_type, isSelf: norm.own,
+      data: { uidFrom: norm.sender_id, dName: norm.sender, msgId: norm.id, ts: norm.timestamp,
+        msgType: 'chat.undo', content: norm.text } });
   } catch {
     // Ignore malformed undo event.
   }
@@ -868,7 +903,7 @@ async function syncInitialMetadata(activeApi) {
           const id = String(friend.userId);
           const title = String(friend.displayName || friend.zaloName || friend.username || id).trim() || id;
           const avatarUrl = sanitizeMediaUrl(friend.avatar || '');
-          const lastTs = normalizeTimestampMs(friend.lastActionTime);
+          const lastTs = hiddenActivity.has(id) ? 0 : normalizeTimestampMs(friend.lastActionTime);
           if (lastTs > 0) boundedSet(lastActiveTimes, id, lastTs, MAX_CACHE_ENTRIES);
           recordContact(id, title, avatarUrl, { cover: friend.cover || friend.bgavatar });
           emit({
@@ -944,6 +979,7 @@ async function restoreLocalMessages(gen) {
             ...event,
             timestamp: normalizeTimestampMs(event.timestamp),
             unread_count: 0,
+            online: false,
           });
         }
       }
@@ -1225,12 +1261,22 @@ async function handle(command) {
     if (source && source === api) void refreshMutes(source);
     return;
   }
+  if (command.cmd === 'refresh_presence') {
+    try {
+      validateAccount(command, account);
+      if (command.thread_type === 0) void refreshPeerActivity(String(command.thread_id));
+    } catch {}
+    return;
+  }
   if (command.cmd === 'fetch_history' || command.cmd === 'fetch_older') {
     try {
       validateAccount(command, account);
       if (!api || !history) throw new Error('Offline');
       if (command.cmd === 'fetch_history') {
-        if (command.thread_type === 0) ensureUserProfile(command.thread_id, true);
+        if (command.thread_type === 0) {
+          ensureUserProfile(command.thread_id, true);
+          void refreshPeerActivity(String(command.thread_id));
+        }
         const cachedPage = readCache({
           thread_id: command.thread_id,
           thread_type: command.thread_type,

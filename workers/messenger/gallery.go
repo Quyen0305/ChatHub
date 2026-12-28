@@ -229,8 +229,9 @@ func (w *worker) galleryAttachment(ctx context.Context, tr *waMediaTransport.WAM
 	paths := archiveMediaPaths(ctx)
 	preview := ""
 	if thumb := anc.GetThumbnail().GetJPEGThumbnail(); len(thumb) > 0 && len(thumb) <= maxThumbBytes {
-		// Only small message previews survive a restart. Gallery URLs expire with this worker.
-		if !video && ctx.Value(galleryPageKey{}) != true && len(thumb) <= 12<<10 {
+		// Small embedded thumbnails can be shown before reconnecting to the media worker.
+		if (!video && ctx.Value(galleryPageKey{}) != true && len(thumb) <= 12<<10) ||
+			(ctx.Value(galleryPageKey{}) == true && len(thumb) <= 6<<10) {
 			preview = "data:image/jpeg;base64," + base64.StdEncoding.EncodeToString(thumb)
 		} else {
 			digest := sha256.Sum256(thumb)

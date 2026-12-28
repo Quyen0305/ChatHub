@@ -334,6 +334,7 @@ type worker struct {
 	coverRequests       map[string]bool
 	viewingEncrypted    atomic.Bool
 	presenceMu          sync.Mutex
+	viewingPeer         atomic.Value
 	metadata            map[string]threadMetadata
 	participants        map[string][]string
 	participantRoles    map[string]map[string]string
@@ -696,6 +697,9 @@ func (w *worker) connect(s *session) {
 
 	w.installClientEventHandler(c)
 	w.syncTable(ctx, initial, true, false, false)
+	if name := strings.TrimSpace(user.GetName()); name != "" {
+		emit(map[string]any{"event": "contact", "id": strconv.FormatInt(user.GetFBID(), 10), "name": name})
+	}
 
 	if err = c.Connect(w.baseContext()); err != nil {
 		w.mu.Lock()
@@ -1253,8 +1257,17 @@ func main() {
 		case "viewed_messages":
 			go w.sendReadReceipt(c)
 		case "set_viewing_encrypted":
-			if c.Enabled != nil && accountMatches(c.AccountID, w.getUserID()) && w.viewingEncrypted.Swap(*c.Enabled) != *c.Enabled {
-				go w.updateViewingPresence()
+			if c.Enabled != nil && accountMatches(c.AccountID, w.getUserID()) {
+				peer := ""
+				w.mu.RLock()
+				if *c.Enabled && w.kinds[c.ThreadID] == table.ENCRYPTED_OVER_WA_ONE_TO_ONE {
+					peer = firstNonempty(w.metadata[c.ThreadID].peerID, c.ThreadID)
+				}
+				w.mu.RUnlock()
+				previousPeer := w.viewingPeer.Swap(peer)
+				if w.viewingEncrypted.Swap(*c.Enabled) != *c.Enabled || previousPeer != peer {
+					go w.updateViewingPresence()
+				}
 			}
 		case "open_call", "listen_calls":
 			go w.openCall(c)

@@ -119,6 +119,7 @@ type contactMetadata struct {
 	name, avatarURL string
 	online          bool
 	lastActiveTS    int64
+	presenceUntil   int64
 }
 type threadMetadata struct {
 	avatarURL                   string
@@ -180,10 +181,11 @@ func (w *worker) updateContact(id int64, name, avatar string) (bool, map[string]
 	key := strconv.FormatInt(id, 10)
 	old := w.contacts[key]
 	next := contactMetadata{
-		name:         firstNonempty(name, old.name, builtinContactName(key)),
-		avatarURL:    firstNonempty(avatar, old.avatarURL),
-		online:       old.online,
-		lastActiveTS: old.lastActiveTS,
+		name:          firstNonempty(name, old.name, builtinContactName(key)),
+		avatarURL:     firstNonempty(avatar, old.avatarURL),
+		online:        old.online,
+		lastActiveTS:  old.lastActiveTS,
+		presenceUntil: old.presenceUntil,
 	}
 	if next == old {
 		return false, nil
@@ -539,6 +541,10 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		lastActive := normalizeTimestampMs(pres.LastActiveTimestampMs)
 		cm := w.contacts[cid]
 		cm.online = online
+		cm.presenceUntil = expMs
+		if cm.presenceUntil == 0 {
+			cm.presenceUntil = nowMs + 90_000
+		}
 		if lastActive > cm.lastActiveTS {
 			cm.lastActiveTS = lastActive
 		}
@@ -548,6 +554,7 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 			"thread_id":      cid,
 			"online":         online,
 			"last_active_ts": cm.lastActiveTS,
+			"until":          cm.presenceUntil,
 		})
 	}
 	for _, contact := range t.LSVerifyContactRowExists {
@@ -899,7 +906,8 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 			peer := firstNonempty(w.metadata[id].peerID, id)
 			cMeta := w.contacts[peer]
 			if cMeta.online || cMeta.lastActiveTS > 0 {
-				ev["online"] = cMeta.online
+				ev["online"] = cMeta.online && cMeta.presenceUntil > nowMs
+				ev["until"] = cMeta.presenceUntil
 				ev["last_active_ts"] = cMeta.lastActiveTS
 			}
 		} else if members := w.threadMembers(id, kind); len(members) > 0 {
@@ -1223,16 +1231,26 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		addRichAtt(att.MessageId, kind, target, img, firstNonempty(title, subtitle), subtitle, header, headerAvatar)
 	}
 
-	ranges := make(map[int64]bool, len(t.LSInsertNewMessageRange))
+	ranges := make(map[int64][]*table.LSInsertNewMessageRange, len(t.LSInsertNewMessageRange))
 	for _, span := range t.LSInsertNewMessageRange {
-		ranges[span.ThreadKey] = true
+		ranges[span.ThreadKey] = append(ranges[span.ThreadKey], span)
 	}
 	for _, m := range t.LSInsertMessage {
 		if m.SenderId > 0 {
 			missingContacts = append(missingContacts, m.SenderId)
 		}
+		// A single publish can contain a history range and a live insert in the same conversation.
+		fromHistory := historical
+		for _, span := range ranges[m.ThreadKey] {
+			if m.MessageId == span.MinMessageId || m.MessageId == span.MaxMessageId ||
+				((span.MinTimestampMs <= 0 || m.TimestampMs >= span.MinTimestampMs) &&
+					(span.MaxTimestampMs <= 0 || m.TimestampMs <= span.MaxTimestampMs)) {
+				fromHistory = true
+				break
+			}
+		}
 		if info := callByMsg[m.MessageId]; info != nil && info.State == "ongoing" &&
-			!historical && !ranges[m.ThreadKey] && !m.IsUnsent && m.SenderId > 0 && m.SenderId != w.getUserID() {
+			!fromHistory && !m.IsUnsent && m.SenderId > 0 && m.SenderId != w.getUserID() {
 			w.mu.RLock()
 			pub, ok := resolvePublicID(strconv.FormatInt(m.ThreadKey, 10))
 			w.mu.RUnlock()
@@ -1240,7 +1258,7 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 				w.recordAndEmitIncomingCall(pub, m.MessageId, strconv.FormatInt(m.SenderId, 10), waTypes.JID{}, info.Mode, "", normalizeTimestampMs(m.TimestampMs), false)
 			}
 		}
-		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, historical || ranges[m.ThreadKey], m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId])
+		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, fromHistory, m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId])
 	}
 	for _, m := range t.LSUpsertMessage {
 		if m.SenderId > 0 {
@@ -1278,6 +1296,13 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		origin, ok := w.msgMeta[del.MessageId]
 		w.mu.RUnlock()
 		if !ok {
+			if del.ThreadKey > 0 {
+				emit(map[string]any{
+					"event": "message", "thread_id": strconv.FormatInt(del.ThreadKey, 10),
+					"id": del.MessageId, "text": "[Tin nhắn đã được thu hồi]",
+					"historical": true, "recall_cached_only": true,
+				})
+			}
 			continue
 		}
 		sid, err := strconv.ParseInt(origin.senderID, 10, 64)
@@ -2327,11 +2352,13 @@ func (w *worker) emitE2EEMessageTo(ctx context.Context, e *events.FBMessage, his
 	var groupMembers []map[string]any
 	var peerOnline bool
 	var peerLastActive int64
+	var peerPresenceUntil int64
 	if kind.IsOneToOne() {
 		peer := firstNonempty(w.metadata[id].peerID, id)
 		cMeta := w.contacts[peer]
-		peerOnline = cMeta.online
+		peerOnline = cMeta.online && cMeta.presenceUntil > time.Now().UnixMilli()
 		peerLastActive = cMeta.lastActiveTS
+		peerPresenceUntil = cMeta.presenceUntil
 	} else {
 		groupMembers = w.threadMembers(id, kind)
 	}
@@ -2364,6 +2391,7 @@ func (w *worker) emitE2EEMessageTo(ctx context.Context, e *events.FBMessage, his
 		if kind.IsOneToOne() && (peerOnline || peerLastActive > 0) {
 			threadEv["online"] = peerOnline
 			threadEv["last_active_ts"] = peerLastActive
+			threadEv["until"] = peerPresenceUntil
 		} else if len(groupMembers) > 0 {
 			threadEv["members"] = groupMembers
 			threadEv["member_count"] = len(groupMembers)
@@ -2551,6 +2579,26 @@ func (w *worker) handleE2EEEvent(event any) {
 		w.mu.Unlock()
 	case *events.FBMessage:
 		w.emitE2EE(e)
+	case *events.Presence:
+		if e.From.Server != waTypes.MessengerServer || e.From.User == "" ||
+			e.From.User == strconv.FormatInt(w.getUserID(), 10) {
+			return
+		}
+		until := time.Now().Add(90 * time.Second).UnixMilli()
+		w.mu.Lock()
+		if w.contacts == nil {
+			w.contacts = make(map[string]contactMetadata)
+		}
+		c := w.contacts[e.From.User]
+		c.online = !e.Unavailable
+		c.presenceUntil = until
+		if !e.LastSeen.IsZero() {
+			c.lastActiveTS = max(c.lastActiveTS, e.LastSeen.UnixMilli())
+		}
+		w.contacts[e.From.User] = c
+		w.mu.Unlock()
+		emit(map[string]any{"event": "presence", "thread_id": e.From.User, "online": c.online,
+			"last_active_ts": c.lastActiveTS, "until": until})
 	case *events.Receipt:
 		w.emitEncryptedReceipt(e)
 	case *events.ChatPresence:

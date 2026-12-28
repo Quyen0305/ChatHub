@@ -175,6 +175,7 @@ pub struct Contact {
     pub avatar_url: String,
     pub cover_url: String,
     pub online: bool,
+    presence_until: i64,
     pub last_active_ts: i64,
 }
 
@@ -367,6 +368,7 @@ pub struct Thread {
     pub snippet: String,
     pub timestamp: i64,
     pub online: bool,
+    presence_until: i64,
     pub last_active_ts: i64,
     pub typing: Vec<(String, Instant)>,
     pub mute_until: i64,
@@ -578,6 +580,7 @@ impl Thread {
             "timestamp": self.activity_ts(),
             "online": self.online,
             "last_active_ts": self.last_active_ts,
+            "presence_until": self.presence_until,
             "typing": typing_names,
             "mute_until": self.mute_until,
             "member_count": self.member_count.max(self.members.len() as u32),
@@ -595,6 +598,7 @@ impl Thread {
                 "cursor": self.history.cursor,
                 "newer": self.history.newer,
                 "newer_end": self.history.newer_end,
+                "detached_tail": self.history.detached_tail,
                 "request_id": self.history.request_id,
                 "has_more": self.history.has_more,
                 "error": self.history.error,
@@ -761,10 +765,14 @@ impl Model {
         order
     }
 
-    pub fn expire_typing(&mut self, now: Instant) -> bool {
+    pub fn expire_activity(&mut self, now: Instant) -> bool {
         let mut changed = false;
         let wall = now_epoch_ms();
         for thread in &mut self.threads {
+            if thread.online && thread.presence_until <= wall {
+                thread.online = false;
+                changed = true;
+            }
             if thread.mute_until > 0 && thread.mute_until <= wall {
                 thread.mute_until = 0;
                 changed = true;
@@ -792,7 +800,16 @@ impl Model {
     }
 
     pub fn fail_pending(&mut self, platform: &str) {
+        for ((contact_platform, _, _), contact) in &mut self.contacts {
+            if contact_platform == platform {
+                contact.online = false;
+                contact.presence_until = 0;
+            }
+        }
         for thread in self.threads.iter_mut().filter(|t| t.platform == platform) {
+            thread.online = false;
+            thread.presence_until = 0;
+            thread.typing.clear();
             for message in thread
                 .messages
                 .iter_mut()
@@ -1074,10 +1091,11 @@ impl Model {
             if peer_id.is_empty() {
                 return Err("Dữ liệu trạng thái hoạt động không hợp lệ.");
             }
-            let online = event
-                .get("online")
-                .and_then(Value::as_bool)
-                .unwrap_or_else(|| event["state"].as_str() == Some("online"));
+            let online = event["online"].as_bool().or_else(|| match event["state"].as_str() {
+                Some("online") => Some(true),
+                Some("offline" | "unknown") => Some(false),
+                _ => None,
+            });
             let last_active_ts = get_timestamp(event, "last_active_ts");
             let contact_key = (
                 platform.as_ref().to_owned(),
@@ -1085,18 +1103,25 @@ impl Model {
                 peer_id.as_ref().to_owned(),
             );
             let entry = self.contacts.entry(contact_key.clone()).or_default();
-            entry.online = online;
-            if last_active_ts > entry.last_active_ts {
-                entry.last_active_ts = last_active_ts;
+            if event["hidden"] == true {
+                entry.online = false;
+                entry.presence_until = 0;
+                entry.last_active_ts = 0;
+            } else {
+                if let Some(online) = online {
+                    let until = get_timestamp(event, "until");
+                    entry.presence_until = if until > 0 { until } else { now_epoch_ms() + 90_000 };
+                    entry.online = online && entry.presence_until > now_epoch_ms();
+                }
+                entry.last_active_ts = entry.last_active_ts.max(last_active_ts);
             }
             if let Some(&idx) = self.thread_index.get(&contact_key)
                 && let Some(thread) = self.threads.get_mut(idx)
                 && is_dm_thread(&thread.platform, thread.kind)
             {
-                thread.online = online;
-                if last_active_ts > thread.last_active_ts {
-                    thread.last_active_ts = last_active_ts;
-                }
+                thread.online = entry.online && entry.presence_until > now_epoch_ms();
+                thread.presence_until = entry.presence_until;
+                thread.last_active_ts = entry.last_active_ts;
             }
             return Ok(());
         }
@@ -1561,6 +1586,15 @@ impl Model {
             id.as_ref().to_owned(),
         );
         let paged = event["history_page"].as_bool() == Some(true);
+        if event["recall_cached_only"] == true
+            && !self.thread_index.get(&thread_key).is_some_and(|&idx| {
+                let t = &self.threads[idx];
+                t.messages.iter().chain(&t.history.messages).chain(&t.history.pending)
+                    .any(|m| m.id == message_id)
+            })
+        {
+            return Ok(());
+        }
         if paged && !self.thread_index.get(&thread_key).is_some_and(|&idx| {
             let h = &self.threads[idx].history;
             h.loading && h.request_id == get_str(event, "request_id").as_ref()
@@ -1583,6 +1617,7 @@ impl Model {
                     snippet: String::new(),
                     timestamp: 0,
                     online: false,
+                    presence_until: 0,
                     last_active_ts: 0,
                     typing: Vec::new(),
                     mute_until: 0,
@@ -1666,6 +1701,21 @@ impl Model {
                         || n.thread_id != t.id || n.message_id != message_id
                 });
             } else if copies.any(|m| m.text == RECALLED_TEXT) {
+                let original = get_str(event, "text");
+                if event["own"] == false && event["call"].is_null() && recallable(&original) {
+                    let t = &mut self.threads[index];
+                    for window in [&mut t.messages, &mut t.history.messages, &mut t.history.pending] {
+                        if let Some(m) = window.iter_mut().find(|m| m.id == message_id
+                            && m.text == RECALLED_TEXT && m.recalled_text.is_none())
+                        {
+                            m.recalled_text = Some(original.to_string());
+                            if ev_ts > 0 {
+                                m.timestamp = ev_ts;
+                                window.sort_by(message_order);
+                            }
+                        }
+                    }
+                }
                 return Ok(());
             }
         }
@@ -1678,7 +1728,7 @@ impl Model {
                 .map(|s| s == "online")
         });
         let mut member_ids_to_index: Vec<String> = Vec::new();
-        let mut update_contact_presence: Option<(bool, i64)> = None;
+        let mut update_contact_presence = None;
         {
             let thread = &mut self.threads[index];
             if let Some(title) = event["title"].as_str().filter(|s| !s.is_empty()) {
@@ -1718,13 +1768,15 @@ impl Model {
             }
             if is_dm_thread(&thread.platform, thread.kind) {
                 if let Some(online) = ev_online {
-                    thread.online = online;
+                    let until = get_timestamp(event, "until");
+                    thread.presence_until = if until > 0 { until } else { now_epoch_ms() + 90_000 };
+                    thread.online = online && thread.presence_until > now_epoch_ms();
                 }
                 if ev_last_active > thread.last_active_ts {
                     thread.last_active_ts = ev_last_active;
                 }
                 if ev_online.is_some() || ev_last_active > 0 {
-                    update_contact_presence = Some((thread.online, thread.last_active_ts));
+                    update_contact_presence = Some((thread.online, thread.presence_until, thread.last_active_ts));
                 }
             }
             if let Some(mc) = event.get("member_count").and_then(Value::as_u64) {
@@ -1819,8 +1871,9 @@ impl Model {
                     if !c.avatar_url.is_empty() && thread.avatar_url.is_empty() {
                         thread.avatar_url = c.avatar_url.clone();
                     }
-                    if ev_online.is_none() && c.online {
+                    if ev_online.is_none() && c.online && c.presence_until > now_epoch_ms() {
                         thread.online = true;
+                        thread.presence_until = c.presence_until;
                     }
                     if thread.last_active_ts == 0 && c.last_active_ts > 0 {
                         thread.last_active_ts = c.last_active_ts;
@@ -1828,9 +1881,10 @@ impl Model {
                 }
             }
         }
-        if let Some((online, last_active)) = update_contact_presence {
+        if let Some((online, until, last_active)) = update_contact_presence {
             let entry = self.contacts.entry(thread_key.clone()).or_default();
             entry.online = online;
+            entry.presence_until = until;
             if last_active > entry.last_active_ts {
                 entry.last_active_ts = last_active;
             }
@@ -2094,7 +2148,8 @@ impl Model {
                         && !is_recalled
                         && is_new_message
                         && !is_call_signal(&message.text)
-                        && (thread.last_read_ts == 0 || ev_ts == 0 || ev_ts > thread.last_read_ts)
+                        && (selected == Some(index) || thread.last_read_ts == 0
+                            || ev_ts == 0 || ev_ts > thread.last_read_ts)
                         && is_fresh_for_live_notification(ev_ts, now_epoch_ms())
                     {
                         Some(LiveNotification {
@@ -3308,8 +3363,8 @@ mod tests {
             "active": true
         })).unwrap();
         assert_eq!(model.threads[0].web_snapshot(true)["typing"], json!(["Minh"]));
-        assert!(!model.expire_typing(Instant::now() + Duration::from_secs(3)));
-        assert!(model.expire_typing(Instant::now() + Duration::from_secs(9)));
+        assert!(!model.expire_activity(Instant::now() + Duration::from_secs(3)));
+        assert!(model.expire_activity(Instant::now() + Duration::from_secs(9)));
         assert_eq!(model.threads[0].web_snapshot(true)["typing"], json!([]));
 
         // Typing clears immediately when sender delivers a live message
@@ -3660,5 +3715,66 @@ mod tests {
         // Clearing platform removes its notifications.
         model.clear_platform("messenger");
         assert!(model.live_notifications.is_empty());
+    }
+
+    #[test]
+    fn same_timestamp_live_messages_notify_in_the_open_conversation() {
+        let mut model = Model::default();
+        let now = now_epoch_ms();
+        for (id, own) in [("mine", true), ("reply", false), ("reply", false)] {
+            model.apply_with_selected(&json!({
+                "event": "message", "platform": "zalo", "account_id": "u1",
+                "thread_id": "42", "id": id, "text": id, "own": own, "timestamp": now
+            }), Some(0)).unwrap();
+        }
+        assert_eq!(model.threads[0].unread_count, 0);
+        assert_eq!(model.live_notifications.len(), 1);
+        assert_eq!(model.live_notifications[0].message_id, "reply");
+    }
+
+    #[test]
+    fn late_original_fills_recalled_message_without_restoring_it_as_live() {
+        for platform in ["zalo", "messenger"] {
+            let mut model = Model::default();
+            let mut event = json!({
+                "event":"message","platform":platform,"account_id":"1","thread_id":"42","id":"10",
+                "text":super::RECALLED_TEXT,"timestamp":1_710_000_001_500i64,"historical":true
+            });
+            model.apply(&event).unwrap();
+            event["text"] = json!("nội dung nhận lại lúc đồng bộ");
+            event["own"] = json!(false);
+            event["timestamp"] = json!(1_710_000_001_000i64);
+            model.apply(&event).unwrap();
+            let t = &model.threads[0];
+            let m = &t.messages[0];
+            assert_eq!(m.text, super::RECALLED_TEXT);
+            assert_eq!(m.recalled_text.as_deref(), event["text"].as_str());
+            assert_eq!(m.timestamp, 1_710_000_001_000);
+            assert_eq!(t.snippet, super::RECALLED_TEXT);
+            assert!(model.live_notifications.is_empty());
+            assert!(t.web_snapshot(false)["messages"][0]["recalled_text"].is_null());
+        }
+    }
+
+    #[test]
+    fn presence_expires_respects_hidden_state_and_does_not_leak_across_platforms() {
+        let mut model = Model::default();
+        let now = now_epoch_ms();
+        for platform in ["zalo", "messenger"] {
+            model.apply(&json!({"event":"thread","platform":platform,"account_id":"1",
+                "thread_id":"42","thread_type":1u32 - u32::from(platform == "zalo")})).unwrap();
+            let mut presence = json!({"event":"presence","platform":platform,"account_id":"1",
+                "thread_id":"42","online":true,"until":now + 60_000,"last_active_ts":now - 5_000});
+            model.apply(&presence).unwrap();
+            let i = model.find_thread_index(platform, "1", "42").unwrap();
+            assert!(model.threads[i].online);
+            presence["until"] = json!(now - 1);
+            model.apply(&presence).unwrap();
+            assert!(!model.threads[i].online);
+            assert_eq!(model.threads[i].last_active_ts, now - 5_000);
+            presence["hidden"] = json!(true);
+            model.apply(&presence).unwrap();
+            assert_eq!(model.threads[i].last_active_ts, 0);
+        }
     }
 }

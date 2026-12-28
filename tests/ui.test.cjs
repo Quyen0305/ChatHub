@@ -122,6 +122,141 @@ test('system and manual motion reduction stop decorative animations, including a
   } finally { await tab.close(); }
 });
 
+test('GPU saver defaults on and a saved opt-out takes effect after restart',async()=>{
+  const tab=await browser.newPage();
+  try {
+    await tab.goto(base);
+    const toggle=tab.locator('#toggleGpuSaver');
+    assert.equal(await toggle.getAttribute('aria-checked'),'true');
+    assert.equal(await tab.locator('.boat.far').evaluate(el=>getComputedStyle(el).animationPlayState),'paused');
+    await tab.locator('#btnSettings').click();
+    await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-checked'),'false');
+    assert.match(await tab.locator('#gpuSaverNote').textContent(),/Thoát ChatHub/);
+    assert.equal(await tab.evaluate(()=>runningGpuSaver),true);
+    await tab.reload();
+    assert.equal(await tab.evaluate(()=>runningGpuSaver),false);
+    assert.equal(await tab.locator('.boat.far').evaluate(el=>getComputedStyle(el).animationPlayState),'running');
+  } finally { await tab.close(); }
+});
+
+test('wheel batching preserves distance and drops pending input on hide or thread switch',async()=>{
+  const tab=await browser.newPage({reducedMotion:'reduce'});
+  try {
+    await tab.addInitScript(()=>{window.chrome.webview=new EventTarget();});
+    await tab.goto(base+'/?demo=1');
+    const result=await tab.evaluate(async()=>{
+      DEMO_THREADS[0].messages=Array.from({length:80},(_,i)=>({id:String(i),text:'Test '+i,own:true,timestamp:1700000000000+i}));
+      renderUI(true);
+      const v=chatViewportEl;
+      const wait=()=>new Promise(resolve=>setTimeout(resolve,90));
+      const wheel=(extra={})=>v.dispatchEvent(new WheelEvent('wheel',{deltaY:-25,cancelable:true,...extra}));
+      const visibility=data=>window.chrome.webview.dispatchEvent(new MessageEvent('message',{data}));
+      await wait();
+      // The scroll height can change as offscreen rows acquire their actual height.
+      const distanceFromTail=()=>v.scrollHeight-v.scrollTop-v.clientHeight;
+      const initial=distanceFromTail();
+      const ignored=[wheel({ctrlKey:true}),wheel({deltaX:50}),wheel({shiftKey:true})];
+      for(let i=0;i<6;i++) wheel();
+      const immediately=distanceFromTail()-initial;
+      await wait();
+      const distance=distanceFromTail()-initial;
+      wheel();
+      visibility('window-hidden');
+      const sleeping=document.documentElement.classList.contains('sleeping');
+      visibility('window-shown');
+      await wait();
+      wheel();
+      selectedKey=threadKey(DEMO_THREADS[1]);
+      await wait();
+      return {ignored,immediately,distance,sleeping,hidden:pageHidden(),final:distanceFromTail()-initial};
+    });
+    assert.deepEqual(result,{ignored:[true,true,true],immediately:0,distance:150,sleeping:true,hidden:false,final:150});
+  } finally { await tab.close(); }
+});
+
+test('Home counts unread messages without selecting a chat, restores the draft and opens notifications',async()=>{
+  const tab=await browser.newPage({reducedMotion:'reduce'});
+  const requests=[];
+  try {
+    await tab.route('**/api/action',route=>{requests.push(route.request().postDataJSON());return route.fulfill({json:{ok:true}});});
+    await tab.goto(base+'/?home=1');
+    await tab.evaluate(f=>{
+      state={...f,profile_name:'<Test & Co>',recent_key:'zalo:fixture:43',selected_key:null};
+      state.threads[0].unread_count=3;
+      state.threads[1].unread_count=4;
+      reconcileIncomingState(state);renderUI(true);
+    },fixture);
+    assert.equal(await tab.locator('.home-name').textContent(),'<Test & Co>');
+    assert.equal(await tab.locator('.home-count').textContent(),'7 tin nhắn chưa đọc');
+    assert.equal(await tab.evaluate(()=>selectedKey),null);
+    assert.ok(!requests.some(r=>r.action==='select'||r.action==='viewed_messages'));
+    await tab.locator('.resume-chat').click();
+    assert.equal(await tab.evaluate(()=>selectedKey),'zalo:fixture:43');
+    await tab.locator('#composeInput').fill('Bản nháp đang viết');
+    await tab.locator('#brandMark').press('Enter');
+    assert.equal(await tab.locator('.home-count').textContent(),'3 tin nhắn chưa đọc');
+    await tab.locator('.resume-chat').click();
+    assert.equal(await tab.locator('#composeInput').inputValue(),'Bản nháp đang viết');
+    await tab.locator('#brandMark').click();
+    await tab.evaluate(()=>{
+      state.live_notifications=[{seq:1,platform:'messenger',account_id:'fixture',thread_id:'42',text:'Hello'}];
+      state.threads[0].unread_count++;
+      state.profile_name=null;
+      state.calls={incoming:{call_id:'in1',platform:'zalo',caller:'Callback',mode:'audio'}};
+      reconcileIncomingState(state);renderUI();
+    });
+    assert.equal(await tab.locator('.home-name').count(),0);
+    assert.equal(await tab.locator('.home-count').textContent(),'4 tin nhắn chưa đọc');
+    assert.ok(await tab.locator('#incomingCallBanner').isVisible());
+    await tab.locator('#msgNotifToast').click({timeout:2500});
+    assert.equal(await tab.evaluate(()=>selectedKey),'messenger:fixture:42');
+    await tab.locator('#brandMark').click();
+    await tab.locator('.home-channel[data-platform=zalo]').click();
+    assert.equal(await tab.evaluate(()=>selectedKey),'zalo:fixture:43');
+  } finally { await tab.close(); }
+});
+
+test('Home waits for the correct saved account on startup and updates the scene by hour',async()=>{
+  const tab=await browser.newPage({reducedMotion:'reduce'});
+  try {
+    await tab.route('**/api/action',r=>r.fulfill({json:{ok:true}}));
+    await tab.goto(base+'/?home=1');
+    await tab.locator('#btnSettings').click();
+    await tab.locator('#toggleResumeChat').click();
+    await tab.reload();
+    const result=await tab.evaluate(f=>{
+      const periods=[4,6,10,12,15,17,21].map(h=>timeOfDay(h).sky);
+      state={...f,threads:[f.threads[0]],recent_pending:true};
+      reconcileIncomingState(state);renderUI();
+      const before=selectedKey;
+      state={...f,recent_pending:false,recent_key:'zalo:fixture:43'};
+      reconcileIncomingState(state);renderUI();
+      return {periods,before,selectedKey,onWelcome};
+    },fixture);
+    assert.deepEqual(result,{periods:['night','sunrise','day','day','day','sunset','night'],before:null,selectedKey:'zalo:fixture:43',onWelcome:false});
+  } finally { await tab.close(); }
+});
+
+test('the pointer light follows motion in chat and the reduced-rate scenery stops outside Home',async()=>{
+  const tab=await browser.newPage({reducedMotion:'no-preference'});
+  try {
+    await tab.goto(base+'/?home=1&demo=1');
+    await tab.mouse.move(112,218);
+    await tab.waitForFunction(()=>cursorLight.classList.contains('lit'));
+    const start=await tab.locator('#cursorLight').boundingBox();
+    await tab.mouse.move(212,218);
+    await tab.waitForFunction(x=>cursorLight.getBoundingClientRect().left>x+95,start.x);
+    await tab.locator('#brandMark').click();
+    await tab.waitForFunction(()=>sceneryTimer && document.querySelector('.boat').getAnimations()[0]?.currentTime>75);
+    await tab.locator('.resume-chat').click();
+    assert.equal(await tab.evaluate(()=>sceneryTimer),0);
+    await tab.emulateMedia({reducedMotion:'reduce'});
+    await tab.mouse.move(212,288);
+    assert.ok(await tab.locator('#cursorLight').isHidden());
+  } finally { await tab.close(); }
+});
+
 test('interaction volume and mute persist separately from notification audio',async()=>{
   const tab=await browser.newPage();
   try {
@@ -445,6 +580,73 @@ test('300-message ring buffer keeps auto-scrolling via tail message ID',async()=
   });
   assert.equal(result.lastText, 'Msg 300');
   assert.ok(result.dist <= 4, `expected bottom scroll, got dist=${result.dist}`);
+});
+
+test('an open Messenger archive at its live tail scrolls on the next snapshot and plays the alert',async()=>{
+  const tab=await browser.newPage({reducedMotion:'reduce'});
+  const next=structuredClone(fixture);
+  const thread=next.threads[0];
+  next.threads=[thread];
+  next.rev=1;
+  next.selected_key='messenger:fixture:42';
+  thread.messages=Array.from({length:35},(_,i)=>({
+    id:'old-'+i,timestamp:1700000000000+i*1000,sender:'An',text:'Tin '+i
+  }));
+  thread.history={active:true,loaded:true,detached_tail:false,messages:[...thread.messages]};
+  try {
+    await tab.route('**/api/action',r=>r.fulfill({json:{ok:true}}));
+    await tab.route('**/api/state?*',r=>r.fulfill({json:next}));
+    await tab.goto(base+'/?token=test');
+    await tab.waitForFunction(()=>lastStateRev===1 && pinnedToBottom);
+    await tab.evaluate(()=>{
+      window.chimes=0;
+      playMessageChime=()=>{window.chimes++;};
+    });
+    const incoming={id:'latest',sender:'An',timestamp:1700000035000,text:'Tin đến mới'};
+    thread.messages.push(incoming);
+    thread.history.messages.push(incoming);
+    next.live_notifications=[{seq:1,platform:'messenger',account_id:'fixture',
+      thread_id:'42',message_id:incoming.id,sender:incoming.sender,text:incoming.text}];
+    next.rev=2;
+    await tab.waitForFunction(()=>lastStateRev===2);
+    assert.equal(await tab.locator('.bubble-text').last().textContent(),incoming.text);
+    assert.ok(await tab.evaluate(()=>chatViewportEl.scrollHeight-chatViewportEl.clientHeight-chatViewportEl.scrollTop<3));
+    assert.equal(await tab.evaluate(()=>window.chimes),1);
+    assert.ok(await tab.locator('#jumpLatestBtn').isHidden());
+  } finally {await tab.close();}
+});
+
+test('older saved gallery media appears while the network scan is still pending',async()=>{
+  const tab=await browser.newPage({reducedMotion:'reduce'});
+  const snapshot={...fixture, rev:1, selected_key:'messenger:fixture:42', threads:[fixture.threads[0]]};
+  const items=[{
+    id:'saved-gallery',timestamp:1690000000000,text:'https://example.test/archive',
+    attachments:[
+      {kind:'image',index:0,url:'https://example.test/photo.webp',name:'Ảnh cũ'},
+      {kind:'video',index:1,url:'',name:'Video cũ'},
+      {kind:'file',index:2,url:'',name:'bao-cao-cu.pdf'}
+    ]
+  }];
+  try {
+    await tab.route('**/api/state?*',r=>r.fulfill({json:snapshot}));
+    await tab.route('**/api/gallery-cache?*',r=>r.fulfill({json:{items}}));
+    await tab.route('https://example.test/photo.webp',r=>r.fulfill({
+      contentType:'image/svg+xml',body:'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>'
+    }));
+    let scanStarted;
+    const scan=new Promise(resolve=>{scanStarted=resolve});
+    await tab.route('**/api/action',r=>{
+      if(r.request().postDataJSON().action==='fetch_media') scanStarted();
+      return r.fulfill({json:{ok:true}});
+    });
+    await tab.goto(base+'/?token=test');
+    await tab.locator('[data-drawer-photo-msg="saved-gallery"]').first().waitFor();
+    await scan;
+    assert.ok(await tab.getByText('bao-cao-cu.pdf',{exact:true}).isVisible());
+    assert.ok(await tab.locator('#infoDrawer a[href="https://example.test/archive"]').isVisible());
+    assert.equal(await tab.locator('[data-drawer-photo-msg="saved-gallery"]').count(),2);
+    assert.ok(await tab.evaluate(()=>!!gallerySession.request));
+  } finally {await tab.close();}
 });
 
 test('long chats preserve the reading position and expose actions on older messages',async()=>{
@@ -2062,7 +2264,8 @@ test('Messenger supports separate and reused video senders, preserves portrait r
     await win.evaluate(()=>{state.calls.active.screen_sharing=true;renderUI()});
     assert.equal(await win.locator('#callScreenPreview').isVisible(),true);
     assert.equal(await win.locator('#btnCallCam').isEnabled(),true);
-    await win.locator('[data-call-ctrl="screen-focus"]').click();
+    assert.equal(await win.locator('[data-call-ctrl="screen-focus"]').count(),0);
+    await win.locator('#callScreenPreview').dblclick();
     assert.equal(await win.evaluate(()=>screenTrack.readyState),'live');
     assert.ok(await engine.evaluate(()=>colorOf(phone)[0]>210 && colorOf(slides)[1]>210));
     await win.keyboard.press('Escape');
@@ -2233,7 +2436,7 @@ test('Messenger incoming dialog waits for manual answer, handles cancel and neve
   } finally {await tab.close()}
 });
 
-test('Zalo renders independent screen, camera and remote streams in compact and large windows',async()=>{
+test('Zalo hides the local camera during sharing and restores it when sharing stops',async()=>{
   const win=await browser.newPage();
   try {
     await win.route('**/api/action',r=>r.fulfill({json:{ok:true}}));
@@ -2248,31 +2451,31 @@ test('Zalo renders independent screen, camera and remote streams in compact and 
       }};
       renderUI();
     });
-    await win.waitForFunction(()=>['callScreenMjpeg','callLocalMjpeg','callRemoteMjpeg'].every(id=>!document.getElementById(id).hidden));
+    await win.waitForFunction(()=>['callScreenMjpeg','callRemoteMjpeg'].every(id=>!document.getElementById(id).hidden));
+    assert.equal(await win.locator('#callLocalMjpeg').isHidden(),true);
+    assert.equal(await win.locator('#callLocalMjpeg').getAttribute('src'),null);
+    assert.equal(await win.locator('#btnCallCam').isDisabled(),true);
     assert.equal(await win.locator('#btnCallOpenZaloPc').count(),0);
     for(const [width,height] of [[344,284],[660,460],[661,461],[960,540],[1100,640],[1280,760],[1917,991]]) {
       await win.setViewportSize({width,height});
-      for (const [selector,source] of [['#callLocalMjpeg','camera'],['#callRemoteMjpeg','phone'],['#callScreenMjpeg','display']]) {
+      for (const [selector,source] of [['#callRemoteMjpeg','phone'],['#callScreenMjpeg','display']]) {
         assert.equal(await win.locator(selector).getAttribute('src'),base+'/tile/'+source);
         const box=await win.locator(selector).boundingBox();
         assert.ok(box && box.width>0 && box.height>0 && box.x>=0 && box.y>=0 && box.x+box.width<=width && box.y+box.height<=height,selector+' clipped');
       }
       const screen=await win.locator('#callScreenMjpeg').boundingBox();
-      const cam=await win.locator('#callLocalMjpeg').boundingBox();
       const remote=await win.locator('#callRemoteMjpeg').boundingBox();
-      assert.ok(screen.y+screen.height<=Math.min(cam.y,remote.y));
-      assert.ok(remote.x+remote.width<=cam.x);
+      assert.ok(screen.y+screen.height<=remote.y);
       assert.equal(screen.width,width);
       assert.ok(screen.height>=height-(width>=1100 ? 82 : 102));
-      assert.ok(cam.width<=128 && cam.width>=64);
       assert.equal(await win.locator('#callScreenMjpeg').evaluate(el=>getComputedStyle(el).objectFit),'contain');
       assert.equal(await win.locator('#callStatusNote').isVisible(),false);
       for(const ctrl of ['screen-focus','screen-pick','hangup','hide','cam','mute','screen-share']) {
         const target=win.locator('[data-call-ctrl="'+ctrl+'"]');
         const button=await target.boundingBox();
         assert.ok(button && button.x>=0 && button.x+button.width<=width && button.y+button.height<=height,ctrl);
-        for(const tile of [cam,remote]) assert.ok(button.y+button.height<=tile.y || button.x>=tile.x+tile.width ||
-          button.x+button.width<=tile.x,ctrl+' overlaps camera at '+width);
+        assert.ok(button.y+button.height<=remote.y || button.x>=remote.x+remote.width ||
+          button.x+button.width<=remote.x,ctrl+' overlaps camera at '+width);
       }
     }
     await win.evaluate(()=>{window.originalCamera=document.getElementById('callLocalMjpeg')});
@@ -2295,7 +2498,8 @@ test('Zalo renders independent screen, camera and remote streams in compact and 
     await cameras.evaluate(tile=>Promise.all(tile.getAnimations().map(a=>a.finished)));
     const moved=await cameras.boundingBox();
     assert.ok(moved.x<20 && moved.y>600);
-    for(const id of ['#callLocalMjpeg','#callRemoteMjpeg']) assert.ok(await win.locator(id).isVisible());
+    assert.ok(await win.locator('#callRemoteMjpeg').isVisible());
+    assert.ok(await win.locator('#callLocalMjpeg').isHidden());
     await win.setViewportSize({width:344,height:284});
     const compact=await cameras.boundingBox();
     assert.ok(compact.x>=0 && compact.y>=36 && compact.y+compact.height<=284-50);

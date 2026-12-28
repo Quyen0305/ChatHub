@@ -130,39 +130,6 @@ pub struct VideoFrame {
     pub yuv420: Vec<u8>,
     pub rgb24: Vec<u8>,
 }
-// Zalo negotiates one H.264 stream. Reserve a strip beside the desktop
-// for the camera so it never covers a control or the pointer.
-impl VideoFrame {
-    pub fn append_camera(&mut self, camera: &Self, strip: u32) {
-        let (w, h) = (self.width, self.height);
-        let (tw, th) = target_size(camera.width, camera.height, strip, h);
-        let mut combined = Vec::with_capacity(((w + strip) * h * 3 / 2) as usize);
-        let (mut screen_base, mut cam_base) = (0, 0);
-        for div in [1, 2, 2] {
-            let (sw, sh) = (camera.width / div, camera.height / div);
-            let (dw, dh) = (w / div, h / div);
-            let (width, height) = (tw / div, th / div);
-            let x = ((strip - tw) / 2 & !1) / div;
-            let y = ((h - th) / 2 & !1) / div;
-            for row in 0..dh {
-                let start = (screen_base + row * dw) as usize;
-                combined.extend_from_slice(&self.yuv420[start..start + dw as usize]);
-                let offset = combined.len() + x as usize;
-                combined.resize(combined.len() + (strip / div) as usize, if div == 1 { 16 } else { 128 });
-                if row < y || row >= y + height { continue; }
-                let src = cam_base + (row - y) * sh / height * sw;
-                for col in 0..width {
-                    combined[offset + col as usize] = camera.yuv420[(src + col * sw / width) as usize];
-                }
-            }
-            screen_base += dw * dh;
-            cam_base += sw * sh;
-        }
-        self.width += strip;
-        self.yuv420 = combined;
-    }
-}
-
 fn target_size(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
     let scale = (max_w as f64 / w as f64)
         .min(max_h as f64 / h as f64)
@@ -331,7 +298,7 @@ impl ScreenCapturer {
         }
     }
 
-    pub fn capture(&mut self, with_camera: bool) -> Result<VideoFrame, String> {
+    pub fn capture(&mut self) -> Result<VideoFrame, String> {
         unsafe {
             if let ScreenSource::Window(raw_hwnd) = self.kind {
                 let (ox, oy, w, h) = self.resolve_bounds()?;
@@ -364,8 +331,7 @@ impl ScreenCapturer {
                 self.bits,
                 self.width as usize * self.height as usize * 4,
             );
-            let max_width = if with_camera { self.max_width * 5 / 6 } else { self.max_width };
-            let (width, height) = target_size(self.width, self.height, max_width, self.max_height);
+            let (width, height) = target_size(self.width, self.height, self.max_width, self.max_height);
             let (yuv420, rgb24) =
                 bgra_to_yuv420_and_rgb24_bilinear(src, self.width, self.height, width, height)?;
             Ok(VideoFrame {
@@ -720,27 +686,6 @@ mod tests {
             cap.draw_pointer();
             let _ = GdiFlush();
             assert!(std::slice::from_raw_parts(cap.bits, len).iter().any(|&v| v != 127));
-        }
-    }
-    #[test]
-    fn camera_strip_preserves_every_screen_pixel() {
-        let frame = |w, h, color| VideoFrame {
-            width: w, height: h, yuv420: vec![color; (w*h*3/2) as usize],
-            rgb24: vec![color; (w*h*3) as usize],
-        };
-        for (w,h) in [(640,360),(360,640),(34,34),(2,2)] {
-            let mut screen = frame(w,h,20);
-            let cam = frame(320, 240, 180);
-            screen.append_camera(&cam, 64);
-            assert_eq!(screen.yuv420[0], 20);
-            assert_eq!(screen.width, w + 64);
-            assert_eq!(screen.yuv420.len(), ((w+64)*h*3/2) as usize);
-            assert!(screen.yuv420.contains(&180));
-            for row in screen.yuv420[..((w+64)*h) as usize].chunks_exact((w+64) as usize) {
-                assert!(row[..w as usize].iter().all(|&pixel| pixel == 20));
-            }
-            assert!(screen.rgb24.iter().all(|&v| v == 20));
-            assert!(cam.yuv420.iter().all(|&v| v == 180));
         }
     }
     #[test]

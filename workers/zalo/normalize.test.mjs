@@ -245,11 +245,17 @@ test('message-store uses WAL+NORMAL, batches writes, accepts system uidFrom, pre
   assert.equal(normalizeMessage(store.recalledCopy(replay)).recalled_text, 'm4');
   assert.equal(store.markRecalled('50', 1, '4'), true);
   assert.equal(normalizeMessage(store.recalledCopy(replay)).recalled_text, 'm4');
+  const late = { type: 0, threadId: '51', data: { msgId: '5', uidFrom: '7', ts: 4000, msgType: 'webchat', content: 'delayed original' } };
+  assert.equal(store.put({ ...late, data: { ...late.data, ts: 4900, msgType: 'chat.undo', content: '' } }), true);
+  store.close();
+  store = openMessageStore(root, '1001', { maxPerThread: 3 });
+  assert.equal(store.put(late, false), false);
+  assert.equal(normalizeMessage(store.recalledCopy(late)).recalled_text, 'delayed original');
+  assert.equal(store.recalledCopy(late).data.ts, 4000);
   const latest = store.latest();
-  assert.equal(latest.length, 1);
-  assert.equal(latest[0].data.msgId, '4');
-  assert.equal(latest[0].data.content, '[Tin nhắn đã được thu hồi]');
-  assert.deepEqual([...store.startup()].map(m => m.data.msgId), ['4', '3', '2']);
+  assert.equal(latest.length, 2);
+  assert.equal(latest.find(m=>m.threadId==='50').data.content, '[Tin nhắn đã được thu hồi]');
+  assert.deepEqual([...store.startup()].filter(m=>m.threadId==='50').map(m => m.data.msgId), ['4', '3', '2']);
 
   const page = store.page({ thread_id: '50', thread_type: 1, before: 5000, limit: 10 });
   const m2 = page.messages.find((m) => m.data.msgId === '2');
@@ -268,7 +274,7 @@ test('message-store uses WAL+NORMAL, batches writes, accepts system uidFrom, pre
     store.put({ type: 0, threadId: '50', data: { msgId, ts, uidFrom: '50', msgType: 'webchat', content: 'https://example.org/' } });
   }
   store.put({ type: 0, threadId: '51', data: { msgId:'11', ts:ts-1000, ttl:1, msgType:'webchat', content:'expired' } });
-  assert.deepEqual([...store.startup()].map(m => m.data.msgId), ['10','9','4','3','2']);
+  assert.deepEqual([...store.startup()].map(m => m.data.msgId), ['10','9','4','3','2','5']);
 });
 
 test('worker subprocess handles cancel_login, offline retry_phone_sync zalo_sync event, and graceful shutdown', async (t) => {

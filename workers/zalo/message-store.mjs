@@ -27,6 +27,7 @@ export function openMessageStore(root, account, { maxPerThread = 5_000, maxTotal
   const getOne = db.prepare('SELECT ts,body,expires FROM messages WHERE thread=? AND type=? AND id=?');
   const getUndo = db.prepare(`SELECT body,expires FROM messages WHERE thread=? AND type=? AND id=?
     AND json_extract(body, '$.data.msgType')='chat.undo'`);
+  const fillUndo = db.prepare('UPDATE messages SET ts=?, body=?, expires=? WHERE thread=? AND type=? AND id=?');
   const identity = (value) => /^\d{1,40}$/.test(String(value || ''));
   const senderIdentity = (value) => {
     if (value === undefined || value === null || value === '') return true;
@@ -135,7 +136,20 @@ export function openMessageStore(root, account, { maxPerThread = 5_000, maxTotal
     if (!record) return false;
     if (message.data.msgType === 'chat.undo' && markRecalled(record.threadId, record.type, record.msgId)) return false;
     const result = insert.run(record.threadId, record.type, record.msgId, record.ts, record.body, record.expires, replace ? 1 : 0);
-    return !replace || result.changes > 0;
+    if (result.changes > 0) return true;
+    const earlierUndo = recalledCopy(message);
+    if (earlierUndo) {
+      const { text, call } = extractZaloContent(message.data);
+      if (!earlierUndo.recalled_text && !message.isSelf && !call && text &&
+          (!record.expires || record.expires > Date.now())) {
+        const copy = JSON.parse(record.body);
+        copy.recalled_text = text;
+        copy.data = { ...copy.data, msgType: 'chat.undo', content: '[Tin nhắn đã được thu hồi]' };
+        fillUndo.run(record.ts, JSON.stringify(copy), record.expires, record.threadId, record.type, record.msgId);
+      }
+      return false;
+    }
+    return !replace;
   }
 
   function putMany(messages, replace = true) {

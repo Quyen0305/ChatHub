@@ -129,6 +129,12 @@ func (w *worker) updateViewingPresence() {
 			_ = client.SendPresence(retry, waTypes.PresenceAvailable)
 		}
 	}
+	if peer, _ := w.viewingPeer.Load().(string); peer != "" && w.viewingEncrypted.Load() &&
+		client == w.getE2EE() && client.IsConnected() {
+		subscribe, stop := context.WithTimeout(w.baseContext(), 3*time.Second)
+		defer stop()
+		_ = client.SubscribePresence(subscribe, waTypes.NewJID(peer, waTypes.MessengerServer))
+	}
 }
 
 func (w *worker) muteTask(c command) *socket.MuteThreadTask {

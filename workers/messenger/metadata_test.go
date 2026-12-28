@@ -252,14 +252,21 @@ func TestInitialAndHistoryMessagesAreMarkedWithoutMarkingLiveInserts(t *testing.
 		w.handleTableHistory(&table.LSTable{LSInsertMessage: []*table.LSInsertMessage{{ThreadKey: 42, SenderId: 42, MessageId: "initial", Text: "old"}}}, true)
 		w.handleTable(&table.LSTable{LSUpsertMessage: []*table.LSUpsertMessage{{ThreadKey: 42, SenderId: 42, MessageId: "upsert", Text: "old"}}})
 		w.handleTable(&table.LSTable{LSInsertNewMessageRange: []*table.LSInsertNewMessageRange{{ThreadKey: 42}}, LSInsertMessage: []*table.LSInsertMessage{{ThreadKey: 42, SenderId: 42, MessageId: "range", Text: "old"}, {ThreadKey: 99, SenderId: 42, MessageId: "live-other-thread", Text: "new"}}})
+		w.handleTable(&table.LSTable{
+			LSInsertNewMessageRange: []*table.LSInsertNewMessageRange{{ThreadKey: 42, MinTimestampMs: 1700000000000, MaxTimestampMs: 1700000002000}},
+			LSInsertMessage: []*table.LSInsertMessage{
+				{ThreadKey: 42, SenderId: 42, MessageId: "bounded-history", TimestampMs: 1700000001000, Text: "old"},
+				{ThreadKey: 42, SenderId: 42, MessageId: "live-with-history", TimestampMs: 1700000003000, Text: "new"},
+			},
+		})
 		w.handleTable(&table.LSTable{LSInsertMessage: []*table.LSInsertMessage{{ThreadKey: 42, SenderId: 42, MessageId: "live", Text: "new"}}})
 	})
-	for _, id := range []string{"initial", "upsert", "range"} {
+	for _, id := range []string{"initial", "upsert", "range", "bounded-history"} {
 		if msg := metadataEvent(t, events, "message", "id", id); msg["historical"] != true {
 			t.Fatalf("history can notify: %v", msg)
 		}
 	}
-	for _, id := range []string{"live", "live-other-thread"} {
+	for _, id := range []string{"live", "live-other-thread", "live-with-history"} {
 		if msg := metadataEvent(t, events, "message", "id", id); msg["historical"] == true {
 			t.Fatalf("suppressed live notification: %v", msg)
 		}

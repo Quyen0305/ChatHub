@@ -38,8 +38,12 @@ use windows_sys::Win32::{
     UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
+#[path = "ui_gallery.rs"]
+mod gallery_cache;
+
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 const APPEARANCE_PREF: &str = "appearance.pref";
+const LAST_CHAT_PREF: &str = "last-chat.pref";
 
 // The localhost WebView gets a new port (and localStorage origin) at each launch.
 fn appearance_query(prefs: &Value) -> Option<String> {
@@ -55,7 +59,7 @@ fn appearance_query(prefs: &Value) -> Option<String> {
     // Older builds saved just the five fields above.
     match prefs.as_object()?.len() {
         5 => {}
-        9 => {
+        count @ (9..=11) => {
             let clarity = prefs["clarity"].as_u64().filter(|n| *n <= 100)?;
             let volume = prefs["ambienceVolume"].as_u64().filter(|n| *n <= 100)?;
             let ambience = u8::from(prefs["ambienceOn"].as_bool()?);
@@ -64,6 +68,14 @@ fn appearance_query(prefs: &Value) -> Option<String> {
                 _ => return None,
             };
             query.push_str(&format!("&clarity={clarity}&volume={volume}&ambience={ambience}&track={track}"));
+            if count >= 10 {
+                let eco = u8::from(prefs["gpuSaver"].as_bool()?);
+                query.push_str(&format!("&eco={eco}"));
+            }
+            if count == 11 {
+                let resume = u8::from(prefs["resumeChat"].as_bool()?);
+                query.push_str(&format!("&resumeChat={resume}"));
+            }
         }
         _ => return None,
     }
@@ -98,6 +110,8 @@ const AUTH_CANCEL: usize = 202;
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
 const TRAY_ICON_ID: u32 = 1;
 const WM_TRAYICON: u32 = WM_APP + 1;
+const WM_SHOW_CHAT_HUB: u32 = WM_APP + 2;
+const WM_EXIT_CHAT_HUB: u32 = WM_APP + 3;
 const NIN_BALLOONUSERCLICK: usize = (WM_USER + 5) as usize;
 const NIM_ADD: u32 = 0x0000_0000;
 const NIM_MODIFY: u32 = 0x0000_0001;
@@ -691,7 +705,10 @@ struct WebViewHost {
     vtbl: *const ComHandlerVtbl,
     ref_count: AtomicU32,
     closed: AtomicBool,
-    stage: u8, // 0 = waiting env, 1 = waiting controller, 2 = active
+    stage: u8, // 0 = waiting env, 1 = waiting controller, 2 = active, 3 = failed
+    created: Instant,
+    page_ready: bool,
+    visible: bool,
     hwnd: HWND,
     controller: *mut c_void,
     webview: *mut c_void,
@@ -754,11 +771,15 @@ unsafe extern "system" fn wv_release(this: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn wv_invoke(this: *mut c_void, hr: i32, ptr: *mut c_void) -> i32 {
-    if this.is_null() || hr != 0 || ptr.is_null() {
+    if this.is_null() {
         return 0;
     }
     let host = &mut *(this as *mut WebViewHost);
     if host.closed.load(Ordering::Acquire) || IsWindow(host.hwnd) == 0 {
+        return 0;
+    }
+    if hr < 0 || ptr.is_null() {
+        host.stage = 3;
         return 0;
     }
     if host.stage == 0 {
@@ -766,7 +787,9 @@ unsafe extern "system" fn wv_invoke(this: *mut c_void, hr: i32, ptr: *mut c_void
         let vtbl = *(ptr as *const *const usize);
         let create_ctrl: unsafe extern "system" fn(*mut c_void, HWND, *mut c_void) -> i32 =
             mem::transmute(*vtbl.add(3));
-        create_ctrl(ptr, host.hwnd, this);
+        if create_ctrl(ptr, host.hwnd, this) < 0 {
+            host.stage = 3;
+        }
     } else if host.stage == 1 {
         host.stage = 2;
         let vtbl = *(ptr as *const *const usize);
@@ -792,7 +815,11 @@ unsafe extern "system" fn wv_invoke(this: *mut c_void, hr: i32, ptr: *mut c_void
             let wv_vtbl = *(wv as *const *const usize);
             let navigate: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
                 mem::transmute(*wv_vtbl.add(5));
-            navigate(wv, host.url.as_ptr());
+            if navigate(wv, host.url.as_ptr()) < 0 {
+                host.stage = 3;
+            }
+        } else {
+            host.stage = 3;
         }
     }
     0
@@ -839,6 +866,7 @@ unsafe fn init_webview2(
     user_data: &Path,
     url: &str,
     fallback_controls: Vec<HWND>,
+    gpu_saver: bool,
 ) -> *mut WebViewHost {
     let Some(dll_path) = find_webview2_dll() else {
         return null_mut();
@@ -864,6 +892,9 @@ unsafe fn init_webview2(
         ref_count: AtomicU32::new(1),
         closed: AtomicBool::new(false),
         stage: 0,
+        created: Instant::now(),
+        page_ready: false,
+        visible: true,
         hwnd,
         controller: null_mut(),
         webview: null_mut(),
@@ -871,12 +902,51 @@ unsafe fn init_webview2(
         fallback_controls,
     }));
     let ud_wide = wide(&user_data.to_string_lossy());
-    if create_env(1, 0, ud_wide.as_ptr(), null_mut(), host as *mut c_void) != 0 {
+    // The Windows loader reads the arguments during CreateEnvironment. Only the
+    // inbox starts here before worker launch. Leave video codecs and WebRTC alone.
+    const ARGS: &str = "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS";
+    let previous = std::env::var_os(ARGS);
+    if gpu_saver {
+        let mut args = previous.clone().unwrap_or_default();
+        if !args.is_empty() { args.push(" "); }
+        args.push("--disable-gpu-compositing --disable-gpu-rasterization --disable-smooth-scrolling");
+        std::env::set_var(ARGS, args);
+    }
+    let hr = create_env(1, 0, ud_wide.as_ptr(), null_mut(), host.cast());
+    if gpu_saver {
+        match previous {
+            Some(value) => std::env::set_var(ARGS, value),
+            None => std::env::remove_var(ARGS),
+        }
+    }
+    if hr != 0 {
         (*host).closed.store(true, Ordering::Release);
         wv_release(host.cast());
         return null_mut();
     }
     host
+}
+
+unsafe fn set_webview_visibility(host: *mut WebViewHost, visible: bool) {
+    let Some(host) = host.as_mut() else { return };
+    if host.closed.load(Ordering::Acquire) || host.stage != 2 || host.controller.is_null()
+        || host.visible == visible {
+        return;
+    }
+    host.visible = visible;
+    let (controller, webview) = (host.controller, host.webview);
+    let vtbl = *(controller as *const *const usize);
+    let put_visible: unsafe extern "system" fn(*mut c_void, i32) -> i32 =
+        mem::transmute(*vtbl.add(4));
+    put_visible(controller, i32::from(visible));
+    // Minimized WebViews can still report document.hidden=false. Mirror the HWND
+    // state explicitly (ICoreWebView2::PostWebMessageAsString, WebView2.h 1.0.4402.50).
+    if !webview.is_null() {
+        let vtbl = *(webview as *const *const usize);
+        let post: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 =
+            mem::transmute(*vtbl.add(33));
+        post(webview, wide(if visible { "window-shown" } else { "window-hidden" }).as_ptr());
+    }
 }
 
 unsafe fn resize_webview2(host: *mut WebViewHost, hwnd: HWND) {
@@ -990,7 +1060,8 @@ impl CallWindow {
         DwmSetWindowAttribute(hwnd, 36, (&WHITE as *const u32).cast(), 4);
         let prefs = load_appearance_query(data);
         let url = format!("http://127.0.0.1:{port}/?token={token}&callWindow=1{prefs}");
-        let view = init_webview2(hwnd, &data.join("webview2-ui"), &url, Vec::new());
+        // WebView2 shares a browser process (and renderer flags) within a profile.
+        let view = init_webview2(hwnd, &data.join("webview2-call"), &url, Vec::new(), false);
         if view.is_null() {
             DestroyWindow(hwnd);
             return None;
@@ -1808,6 +1879,12 @@ fn handle_http_client(
                 json_body.as_bytes(),
             );
         }
+    } else if method == "GET" && path == "/api/gallery-cache" {
+        let param = |name| parse_query_param(target, name).map(percent_decode_query).unwrap_or_default();
+        let items = gallery_cache::cache_path(data_dir, &param("platform"), &param("account"), &param("thread"))
+            .map(|path| gallery_cache::read(&path)).unwrap_or_default();
+        let payload = json!({"items":items}).to_string();
+        write_http_response(&mut stream, "200 OK", Some("application/json; charset=utf-8"), "", payload.as_bytes());
     } else if method == "GET" && path == "/api/screen_sources" {
         let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let payload = enumerate_screen_sources(hwnd_val).to_string();
@@ -2362,6 +2439,12 @@ unsafe fn copy_to_clipboard(hwnd: HWND, text_str: &str) -> bool {
 unsafe fn paint_main_window(hwnd: HWND) {
     let mut ps: PAINTSTRUCT = mem::zeroed();
     let screen_dc = BeginPaint(hwnd, &mut ps);
+    let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+    if !app.is_null() && !(*app).webview_host.is_null() {
+        fill_rect_color(screen_dc, ps.rcPaint, rgb(14, 36, 48));
+        EndPaint(hwnd, &ps);
+        return;
+    }
     let mut r: RECT = mem::zeroed();
     GetClientRect(hwnd, &mut r);
     let (width, height) = (r.right.max(1), r.bottom.max(1));
@@ -3181,6 +3264,7 @@ struct App {
     update: crate::update::Update,
     calls: CallManager,
     active_accounts: HashMap<String, String>,
+    last_chat: Option<String>,
     banner: String,
     banner_seq: u64,
     model: Model,
@@ -3207,7 +3291,7 @@ struct App {
     gdiplus: usize,
     notifications_enabled: bool,
     hide_read_receipts: bool,
-    messenger_viewing: Option<(u64, String, bool)>,
+    messenger_viewing: Option<(u64, String, bool, String)>,
     tray_added: bool,
     last_msg_notify: Option<Instant>,
     last_unread_title: u32,
@@ -3215,6 +3299,28 @@ struct App {
 }
 
 impl App {
+    unsafe fn awaiting_main_page(&self) -> bool {
+        !self.webview_host.is_null() && !(*self.webview_host).page_ready
+    }
+
+    unsafe fn recover_main_window(&mut self) {
+        if !self.awaiting_main_page() {
+            return;
+        }
+        let host = &*self.webview_host;
+        if host.stage != 3 && host.created.elapsed() < Duration::from_secs(12) {
+            return;
+        }
+        for &control in &host.fallback_controls {
+            ShowWindow(control, SW_SHOW);
+        }
+        let host = mem::replace(&mut self.webview_host, null_mut());
+        close_webview2(host);
+        self.layout();
+        self.render();
+        ShowWindow(self.hwnd, SW_SHOW);
+    }
+
     unsafe fn add_tray_icon(&mut self) {
         if self.tray_added || self.hwnd.is_null() || IsWindow(self.hwnd) == 0 {
             return;
@@ -3694,8 +3800,18 @@ impl App {
             .and_then(|i| self.model.threads.get(i))
             .map(|t| format!("{}:{}:{}", t.platform, t.account_id, t.id));
 
-        // Include the default conversation in the first response, before WebView sends "select".
-        let full_thread = self.selected.or_else(|| {
+        // Preload the last conversation without selecting or marking it read on Home.
+        let recent = self.last_chat.as_deref().and_then(|key| {
+            let mut parts = key.splitn(3, ':');
+            self.model.find_thread_index(parts.next()?, parts.next()?, parts.next()?)
+        });
+        let profile_name = ["messenger", "zalo"].into_iter().find_map(|platform| {
+            let account = self.active_accounts.get(platform)?;
+            let name = self.model.contacts.get(&(platform.to_owned(), account.clone(), account.clone()))?.name.trim();
+            (!name.is_empty() && name != account && name != "Bạn" && !name.chars().all(|c| c.is_ascii_digit()))
+                .then_some(name)
+        });
+        let full_thread = self.selected.or(recent).or_else(|| {
             self.model.threads.iter().enumerate()
                 .max_by_key(|(i, t)| (t.activity_ts(), std::cmp::Reverse(*i)))
                 .map(|(i, _)| i)
@@ -3732,6 +3848,9 @@ impl App {
         let snap = json!({
             "rev": rev,
             "selected_key": selected_key,
+            "profile_name": profile_name,
+            "recent_key": recent.and(self.last_chat.as_deref()),
+            "recent_pending": self.last_chat.is_some() && recent.is_none(),
             "update": self.update.snapshot(&self.root),
             "threads": threads_json,
             "media_page": self.media_page.as_ref().and_then(|p| p.result.as_ref()),
@@ -4065,15 +4184,18 @@ impl App {
         let Some(account) = self.active_accounts.get("messenger").cloned() else {
             return;
         };
+        let selected = self.selected.and_then(|idx| self.model.threads.get(idx)).filter(|t| {
+            t.platform == "messenger" && t.account_id == account && matches!(t.kind, 15 | 16)
+        });
         let viewing = !self.auth.open && GetForegroundWindow() == self.hwnd && IsIconic(self.hwnd) == 0
-            && self.selected.and_then(|idx| self.model.threads.get(idx)).is_some_and(|t| {
-                t.platform == "messenger" && t.account_id == account && matches!(t.kind, 15 | 16)
-            });
-        let state = (worker.generation, account, viewing);
+            && selected.is_some();
+        let peer = selected.filter(|t| viewing && t.kind == 15).map(|t| t.id.clone()).unwrap_or_default();
+        let state = (worker.generation, account, viewing, peer);
         if self.messenger_viewing.as_ref() == Some(&state) {
             return;
         }
-        if self.write("messenger", &json!({"cmd":"set_viewing_encrypted","account_id":state.1,"enabled":viewing})).is_ok() {
+        if self.write("messenger", &json!({"cmd":"set_viewing_encrypted","account_id":state.1,
+            "enabled":viewing,"thread_id":state.3})).is_ok() {
             self.messenger_viewing = Some(state);
         }
     }
@@ -4525,6 +4647,16 @@ impl App {
 
     unsafe fn handle_ui_action(&mut self, payload: &Value) -> Result<ActionOutcome, String> {
         match payload["action"].as_str().unwrap_or("") {
+            "main_page_ready" => {
+                if !self.webview_active() {
+                    return Err("WebView2 chưa sẵn sàng.".into());
+                }
+                if self.awaiting_main_page() {
+                    (*self.webview_host).page_ready = true;
+                    ShowWindow(self.hwnd, SW_SHOW);
+                }
+                Ok(ActionOutcome::default())
+            }
             "app_update" => {
                 let op = payload["op"].as_str().unwrap_or("");
                 if op == "releases" {
@@ -4539,7 +4671,7 @@ impl App {
                 }
                 self.update.start(&self.root, op)?;
                 self.dirty = true;
-                if op == "restart" { PostMessageW(self.hwnd, WM_CLOSE, 0, 0); }
+                if op == "restart" { PostMessageW(self.hwnd, WM_EXIT_CHAT_HUB, 0, 0); }
                 Ok(ActionOutcome::default())
             }
             "logout" => {
@@ -4585,10 +4717,21 @@ impl App {
                             errors.push(format!("Không thể xóa {file}: {error}"));
                         }
                     }
+                    if let Err(error) = gallery_cache::clear_platform(&self.data, target) {
+                        errors.push(format!("Không thể xóa thư viện đã lưu: {error}"));
+                    }
                     let selected = self.selected.and_then(|i| self.model.threads.get(i))
                         .filter(|t| t.platform != target)
                         .map(|t| (t.platform.clone(), t.account_id.clone(), t.id.clone()));
                     self.model.clear_platform(target);
+                    if self.last_chat.as_deref().and_then(|k| k.split_once(':')).is_some_and(|(p, _)| p == target) {
+                        self.last_chat = None;
+                        if let Err(error) = std::fs::remove_file(self.data.join(LAST_CHAT_PREF))
+                            && error.kind() != io::ErrorKind::NotFound
+                        {
+                            errors.push(format!("Không thể xóa hội thoại gần nhất: {error}"));
+                        }
+                    }
                     if self.media_page.as_ref().is_some_and(|p| p.platform == target) {
                         self.media_page = None;
                     }
@@ -4781,8 +4924,21 @@ impl App {
                 self.dirty = true;
                 Ok(ActionOutcome::default())
             }
+            "show_home" => {
+                self.selected = None;
+                self.dirty = true;
+                Ok(ActionOutcome::default())
+            }
             "select" => {
                 if let Some(idx) = self.action_thread_index(payload) {
+                    let t = &self.model.threads[idx];
+                    let key = format!("{}:{}:{}", t.platform, t.account_id, t.id);
+                    if self.last_chat.as_ref() != Some(&key) {
+                        if secure::save(&self.data.join(LAST_CHAT_PREF), key.as_bytes()).is_err() {
+                            self.set_banner("Không thể lưu cuộc trò chuyện gần nhất trên máy.");
+                        }
+                        self.last_chat = Some(key);
+                    }
                     self.selected = Some(idx);
                     self.model.mark_thread_read(idx);
                     self.dirty = true;
@@ -4836,6 +4992,16 @@ impl App {
                     .map_err(|_| "Không lưu được cài đặt ẩn đã xem.")?;
                 self.hide_read_receipts = hide;
                 self.dirty = true;
+                Ok(ActionOutcome::default())
+            }
+            "refresh_zalo_presence" => {
+                let Some(t) = self.action_thread_index(payload).filter(|idx| self.selected == Some(*idx))
+                    .and_then(|idx| self.model.threads.get(idx))
+                    .filter(|t| t.platform == "zalo" && t.kind == 0
+                        && self.active_accounts.get("zalo") == Some(&t.account_id))
+                else { return Ok(ActionOutcome::default()) };
+                let _ = self.write("zalo", &json!({"cmd":"refresh_presence","account_id":t.account_id,
+                    "thread_id":t.id,"thread_type":t.kind}));
                 Ok(ActionOutcome::default())
             }
             "viewed_messages" => {
@@ -5438,6 +5604,12 @@ impl App {
                 && page.platform == platform && page.request_id == req
             {
                 page.receive(&event);
+                if let Some(result) = &page.result
+                    && let Some(items) = result["items"].as_array()
+                    && let Some(path) = gallery_cache::cache_path(&self.data, &platform, &page.account, &page.thread)
+                {
+                    let _ = gallery_cache::merge(&path, items);
+                }
                 self.dirty |= page.result.is_some();
             }
             return;
@@ -5520,6 +5692,14 @@ impl App {
                     None
                 };
                 if self.model.apply_with_selected(&event, self.selected).is_ok() {
+                    if event_name == "message" && (event["recalled"] == true || event["text"] == "[Tin nhắn đã được thu hồi]")
+                        && let (Some(account), Some(thread), Some(id)) =
+                            (event["account_id"].as_str(), event["thread_id"].as_str(), event["id"].as_str())
+                        && let Some(path) = gallery_cache::cache_path(&self.data, &platform, account, thread)
+                        && path.is_file()
+                    {
+                        let _ = gallery_cache::merge(&path, &[json!({"id":id,"timestamp":event["timestamp"],"recalled":true})]);
+                    }
                     if let Some(n) = self.model.live_notifications.last().filter(|n| n.seq > previous_seq).cloned()
                         && let Some(idx) = self.model.find_thread_index(&platform, &n.account_id, &n.thread_id)
                     {
@@ -6304,7 +6484,39 @@ unsafe extern "system" fn auth_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_DPICHANGED { return apply_dpi_rect(hwnd, lp); }
+    if matches!(msg, WM_SHOWWINDOW | WM_SIZE) {
+        let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+        if !app.is_null() && !(*app).awaiting_main_page() {
+            let visible = if msg == WM_SHOWWINDOW {
+                wp != 0 && IsIconic(hwnd) == 0
+            } else {
+                wp != SIZE_MINIMIZED as usize && IsWindowVisible(hwnd) != 0
+            };
+            set_webview_visibility((*app).webview_host, visible);
+        }
+    }
     if msg == WM_CLOSE {
+        let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+        if !app.is_null() && (*app).tray_added {
+            ShowWindow(hwnd, SW_HIDE);
+        } else {
+            PostMessageW(hwnd, WM_EXIT_CHAT_HUB, 0, 0);
+        }
+        return 0;
+    }
+    if msg == WM_SHOW_CHAT_HUB {
+        let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const App;
+        if !app.is_null() && !(*app).awaiting_main_page() && !(*app).exit_after_hangup {
+            ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
+            SetForegroundWindow(hwnd);
+        }
+        return 0;
+    }
+    if msg == WM_ENDSESSION && wp != 0 {
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if msg == WM_EXIT_CHAT_HUB {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
         if let Some(app) = ptr.as_mut()
             && (app.messenger_call_host.is_some() || !app.closing_calls.is_empty())
@@ -6324,8 +6536,23 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             || tray_event == WM_LBUTTONDBLCLK as usize
             || tray_event == NIN_BALLOONUSERCLICK
         {
-            ShowWindow(hwnd, SW_RESTORE);
+            PostMessageW(hwnd, WM_SHOW_CHAT_HUB, 0, 0);
+        } else if tray_event == WM_RBUTTONUP as usize {
+            let menu = CreatePopupMenu();
+            if menu.is_null() { return 0; }
+            AppendMenuW(menu, MF_STRING, 1, wide("Mở ChatHub").as_ptr());
+            AppendMenuW(menu, MF_STRING, 2, wide("Thoát ChatHub").as_ptr());
+            let mut point: POINT = mem::zeroed();
+            GetCursorPos(&mut point);
             SetForegroundWindow(hwnd);
+            let item = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, hwnd, null());
+            DestroyMenu(menu);
+            match item {
+                1 => { PostMessageW(hwnd, WM_SHOW_CHAT_HUB, 0, 0); }
+                2 => { PostMessageW(hwnd, WM_EXIT_CHAT_HUB, 0, 0); }
+                _ => {}
+            }
+            PostMessageW(hwnd, WM_NULL, 0, 0);
         }
         return 0;
     }
@@ -6372,7 +6599,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     if !app_ptr.is_null() {
         let app = &mut *app_ptr;
         match msg {
-            WM_SIZE => { app.layout(); return 0 }
+            WM_SIZE => {
+                if wp != SIZE_MINIMIZED as usize { app.layout(); }
+                return 0
+            }
             WM_COMMAND => {
                 match command {
                     CONNECT_ZALO => { app.start("zalo", false); if app.dirty { app.dirty = false; app.render(); } }
@@ -6398,12 +6628,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 return 0
             }
             WM_TIMER if wp == TIMER => {
+                app.recover_main_window();
                 app.save_draft();
                 app.dirty |= app.update.poll();
                 let now = Instant::now();
                 app.closing_calls.retain(|(host, deadline)| now < *deadline && !host.hangup_complete());
                 if app.exit_after_hangup {
-                    if app.closing_calls.is_empty() { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
+                    if app.closing_calls.is_empty() { PostMessageW(hwnd, WM_EXIT_CHAT_HUB, 0, 0); }
                     return 0;
                 }
                 if app.call_window.as_ref().is_some_and(|w| !w.ready && w.created.elapsed() > Duration::from_secs(8)) {
@@ -6420,7 +6651,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 if app.calls.expire(now) {
                     app.dirty = true;
                 }
-                if app.model.expire_typing(now) {
+                if app.model.expire_activity(now) {
                     app.dirty = true;
                 }
                 if let Some(login) = app.messenger_login_host.as_mut() {
@@ -6500,10 +6731,10 @@ unsafe fn run_native() {
     configure_dpi();
     let instance_mutex = CreateMutexW(null(), 1, wide("Local\\ChatHubSingleInstance").as_ptr());
     if !instance_mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-        message(
-            null_mut(),
-            "ChatHub đang chạy. Vui lòng dùng cửa sổ đang mở hoặc đóng cửa sổ cũ trước khi mở lại.",
-        );
+        let existing = FindWindowW(wide("ChatHubNative").as_ptr(), null());
+        if !existing.is_null() {
+            PostMessageW(existing, WM_SHOW_CHAT_HUB, 0, 0);
+        }
         CloseHandle(instance_mutex);
         return;
     }
@@ -6683,10 +6914,11 @@ unsafe fn run_native() {
         ) {
             ui_port = port;
             let prefs = load_appearance_query(&data);
-            let url = format!("http://127.0.0.1:{port}/?token={token}{demo_flag}{prefs}");
+            let url = format!("http://127.0.0.1:{port}/?token={token}&home=1{demo_flag}{prefs}");
             let wv_data = data.join("webview2-ui");
             let _ = std::fs::create_dir_all(&wv_data);
-            init_webview2(hwnd, &wv_data, &url, fallback_controls)
+            let gpu_saver = !prefs.split('&').any(|item| item == "eco=0");
+            init_webview2(hwnd, &wv_data, &url, fallback_controls, gpu_saver)
         } else {
             null_mut()
         }
@@ -6708,6 +6940,9 @@ unsafe fn run_native() {
         update: Default::default(),
         calls: CallManager::new(),
         active_accounts: HashMap::new(),
+        last_chat: secure::load(&data.join(LAST_CHAT_PREF)).ok()
+            .and_then(|value| String::from_utf8(value).ok())
+            .filter(|key| key.starts_with("zalo:") || key.starts_with("messenger:")),
         banner: String::new(), banner_seq: 0,
         model: Model::default(), media_page: None, selected: None, workers: HashMap::new(), reaping: vec![], statuses: HashMap::new(), online: HashMap::new(),
         tx, rx, priority_tx, priority_rx, action_rx, root, data, job, instance_mutex, font,
@@ -6730,7 +6965,9 @@ unsafe fn run_native() {
     app.add_tray_icon();
     app.layout();
     app.render();
-    ShowWindow(hwnd, SW_SHOW);
+    if webview_host.is_null() {
+        ShowWindow(hwnd, SW_SHOW);
+    }
     SetTimer(hwnd, TIMER, 80, None);
     if !std::env::args().any(|a| a == "--no-resume") {
         for platform in ["messenger", "zalo"] {
@@ -7144,6 +7381,7 @@ mod lifecycle_tests {
             update: Default::default(),
             calls: CallManager::new(),
             active_accounts: HashMap::new(),
+            last_chat: None,
             banner: String::new(),
             banner_seq: 0,
             model: Model::default(),
@@ -8231,6 +8469,9 @@ mod lifecycle_tests {
                 ref_count: AtomicU32::new(1),
                 closed: AtomicBool::new(false),
                 stage: 0,
+                created: Instant::now(),
+                page_ready: false,
+                visible: true,
                 hwnd: null_mut(),
                 controller: null_mut(),
                 webview: null_mut(),
@@ -8292,6 +8533,45 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn home_uses_only_the_signed_in_name_and_leaves_new_messages_unread() {
+        let data = std::env::temp_dir().join(format!("chathub-home-{}", secure::random_token_hex(8).unwrap()));
+        std::fs::create_dir(&data).unwrap();
+        let (mut app, shared) = make_headless_app(data.clone());
+        app.active_accounts.insert("zalo".into(), "501".into());
+        app.model.apply(&json!({"event":"thread","platform":"zalo","account_id":"501",
+            "thread_id":"42","title":"Peer","unread_count":3})).unwrap();
+        app.model.apply(&json!({"event":"contact","platform":"zalo","account_id":"501",
+            "id":"42","name":"Peer"})).unwrap();
+        let snapshot = |app: &mut App| -> Value {
+            unsafe { app.sync_web_snapshot(); }
+            serde_json::from_str(&shared.lock().unwrap().json).unwrap()
+        };
+        assert!(snapshot(&mut app)["profile_name"].is_null());
+        app.model.apply(&json!({"event":"contact","platform":"zalo","account_id":"501",
+            "id":"501","name":"Tài khoản thử"})).unwrap();
+        unsafe {
+            app.handle_ui_action(&json!({"action":"select","key":"zalo:501:42"})).unwrap();
+            app.handle_ui_action(&json!({"action":"show_home"})).unwrap();
+        }
+        assert_eq!(secure::load(&data.join(LAST_CHAT_PREF)).unwrap(),b"zalo:501:42");
+        app.model.apply_with_selected(&json!({"event":"message","platform":"zalo","account_id":"501",
+            "thread_id":"42","id":"unread","sender":"Peer","text":"hello","own":false,"timestamp":1730000000000i64}),
+            app.selected).unwrap();
+        let home = snapshot(&mut app);
+        assert_eq!(home["profile_name"],"Tài khoản thử");
+        assert!(home["selected_key"].is_null());
+        assert_eq!(home["recent_key"],"zalo:501:42");
+        assert_eq!(home["threads"][0]["unread_count"],1);
+        app.active_accounts.insert("zalo".into(), "502".into());
+        assert!(snapshot(&mut app)["profile_name"].is_null());
+        unsafe { app.handle_ui_action(&json!({"action":"logout","platform":"zalo"})).unwrap(); }
+        assert!(!data.join(LAST_CHAT_PREF).exists());
+        assert!(snapshot(&mut app)["recent_key"].is_null());
+        drop(app);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
     fn halong_preferences_validate_track_and_preserve_mute_and_transparency() {
         let valid = json!({
             "theme":"system","effects":false,"level":0,"reduce":false,"alerts":true,
@@ -8299,9 +8579,19 @@ mod lifecycle_tests {
         });
         assert_eq!(appearance_query(&valid).unwrap(),
             "&theme=system&level=0&effects=0&reduce=0&alerts=1&clarity=100&volume=0&ambience=0&track=lights");
+        for value in [false, true] {
+            let mut prefs = valid.clone();
+            prefs["gpuSaver"] = json!(value);
+            assert_eq!(appearance_query(&prefs).unwrap(),
+                format!("{}&eco={}", appearance_query(&valid).unwrap(), u8::from(value)));
+            prefs["resumeChat"] = json!(value);
+            assert!(appearance_query(&prefs).unwrap().ends_with(&format!("&resumeChat={}",u8::from(value))));
+            prefs["resumeChat"] = json!("true");
+            assert!(appearance_query(&prefs).is_none());
+        }
         for (key, bad) in [("musicChoice", json!("sea&demo=1")), ("musicChoice", json!("")),
                           ("clarity", json!(-1)), ("ambienceVolume", json!(101)), ("ambienceOn", json!(1)),
-                          ("unexpected", json!(false))] {
+                          ("gpuSaver", json!(1)), ("unexpected", json!(false))] {
             let mut prefs = valid.clone();
             prefs[key] = bad;
             assert!(appearance_query(&prefs).is_none());
