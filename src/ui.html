@@ -753,8 +753,8 @@
     position: absolute;
     right: -1px;
     bottom: -1px;
-    width: 18px;
-    height: 18px;
+    width: 22px;
+    height: 22px;
     border-radius: 50%;
     border: 2px solid var(--bg-shell);
     color: #FFFFFF;
@@ -773,8 +773,9 @@
     border-color: var(--bg-card);
   }
 
-  .plat-badge.meta { background: var(--meta-grad); }
-  .plat-badge.zalo { background: var(--zalo-grad); }
+  .plat-badge.meta { background: #fff; color: #0866ff; }
+  .plat-badge.zalo { border-radius: 8px; background: #0068ff; }
+  .plat-badge svg { width: 100%; height: 100%; }
 
   .thread-body {
     flex: 1;
@@ -4523,8 +4524,7 @@
   #tabAll svg { width: 23px; height: 23px; }
   .rail-plat-circle.zalo { font-size: 12px; letter-spacing: -.06em; }
   .rail-plat-circle.meta { background:#6057ff var(--messenger-tint) center/cover; }
-  .rail-plat-circle.zalo, .plat-badge.zalo { background:#087cf3; }
-  .plat-badge.meta { background:#6751ee; }
+  .rail-plat-circle.zalo { background:#087cf3; }
   .rail-btn:hover .rail-plat-circle { transform: translateY(-2px); }
   #btnTheme:hover svg { transform: rotate(-18deg); }
   #btnSettings:is(:hover,[aria-expanded=true]) svg { transform: rotate(38deg); }
@@ -4564,7 +4564,6 @@
   .thread-filters button:active { transform: scale(.96); }
   .avatar-wrap .avatar-circle { transition: transform 220ms var(--ch-entry); }
   .thread-item:hover .avatar-circle { transform: scale(1.045); }
-  .thread-item .plat-badge svg { width: 11px; height: 11px; }
   .thread-item.selected .thread-time { color: var(--text-muted); }
   .thread-item.unread .thread-preview { font-weight: 600; }
   .thread-muted { display: inline-flex; margin-left: auto; color: var(--text-subtle); }
@@ -6576,7 +6575,11 @@ const P2P_ICE_SERVERS = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.
 
 const SVG_MOON = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
 const SVG_SUN = '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>';
-const SVG_META_BOLT = '<svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2L4.5 13.5h6L9.5 22l9.5-11.5h-6L13 2z"/></svg>';
+const zaloGlyph = '<svg viewBox="0 0 32 32" aria-hidden="true"><path fill="#fff" d="M9 1H23Q31 1 31 9V22Q24 30 11 27L4 29L6 24Q1 19 2 12Q3 5 9 1Z"/><text x="16.5" y="19.5" text-anchor="middle" fill="#0068ff" font-family="Arial,sans-serif" font-size="13" font-weight="700" letter-spacing="-.8">Zalo</text></svg>';
+function platformBadge(platform) {
+  const zalo=platform==='zalo';
+  return `<div class="plat-badge ${zalo?'zalo':'meta'}" aria-hidden="true">${zalo?zaloGlyph:messengerGlyph}</div>`;
+}
 const SVG_COPY = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
 const SVG_QUOTE = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>';
 const SVG_CHECK2 = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L7 17l-5-5"/><path d="M22 10l-7.5 7.5L13 16"/></svg>';
@@ -10226,7 +10229,7 @@ function renderIncomingCallBanner() {
     <div class="incoming-call-top">
       <div class="incoming-call-avatar">
         ${renderAvatarCircle(caller, incoming.caller_avatar || '', '', platform)}
-        <div class="plat-badge ${platform === 'zalo' ? 'zalo' : 'meta'}" aria-hidden="true">${platform === 'zalo' ? 'Z' : SVG_META_BOLT}</div>
+        ${platformBadge(platform)}
       </div>
       <div class="incoming-call-info">
         <div class="incoming-call-name">${escapeHtml(caller)}</div>
@@ -11190,7 +11193,7 @@ function updateTrial(){
   stage.dataset.state=c.state;
   stage.dataset.mode=c.video?'video':'audio';
   atCall('.stage-info').textContent=(c.platform==='zalo'?'Zalo':'Messenger')+'  ·  '+(c.video?'Gọi video':'Gọi thoại');
-  atCall('.stage-platform').innerHTML=c.platform==='zalo'?'Z':messengerGlyph;
+  atCall('.stage-platform').innerHTML=c.platform==='zalo'?zaloGlyph:messengerGlyph;
   atCall('.stage-status').textContent=live?'Đã kết nối':inbound?'Cuộc gọi đến':done?(c.start?'Thời lượng '+clockText():'Cuộc gọi mẫu'):'Đang kết nối';
   atCall('.stage-live').hidden=!live;
   atCall('.stage-avatar').hidden=live && c.video;
@@ -11645,7 +11648,7 @@ function renderThreadRowHtml(entry, dayHelpers) {
     <div data-render-key="thread:${escapeHtml(key)}" data-thread-key="${escapeHtml(key)}" role="option" aria-label="${escapeHtml(title)}" title="${escapeHtml(title)}" aria-selected="${isSel ? 'true' : 'false'}" tabindex="0" class="thread-item ${isZalo ? 'zalo' : 'meta'} ${isSel ? 'selected' : ''} ${unread > 0 ? 'unread' : ''}">
       <div class="avatar-wrap">
         ${renderAvatarCircle(title, t.avatar_url, '', t.platform)}
-        <div class="plat-badge ${isZalo ? 'zalo' : 'meta'}" aria-hidden="true">${isZalo ? 'Z' : SVG_META_BOLT}</div>
+        ${platformBadge(isZalo?'zalo':'messenger')}
       </div>
       <div class="thread-body">
         <div class="thread-top">
@@ -12478,7 +12481,7 @@ function renderUI(forceScrollBottom = false) {
       <div class="header-left" data-render-key="hdr:${escapeHtml(selectedKey)}">
         <div class="avatar-wrap sm">
           ${renderAvatarCircle(selTitle, selectedThread.avatar_url, '', selectedThread.platform)}
-          <div class="plat-badge ${isZalo ? 'zalo' : 'meta'}" aria-hidden="true">${isZalo ? 'Z' : SVG_META_BOLT}</div>
+          ${platformBadge(isZalo?'zalo':'messenger')}
         </div>
         <div class="header-meta">
           <h2>${escapeHtml(selTitle)}</h2>

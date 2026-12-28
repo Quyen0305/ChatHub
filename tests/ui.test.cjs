@@ -257,6 +257,16 @@ test('the pointer light follows motion in chat and the reduced-rate scenery stop
   } finally { await tab.close(); }
 });
 
+test('thread and header badges show the Zalo wordmark and Messenger bubble',async()=>{
+  await page.reload();await loadFixture();
+  assert.equal(await page.locator('.thread-item .plat-badge.zalo svg text').textContent(),'Zalo');
+  for(const selector of ['.thread-item','.chat-header']){
+    const badge=page.locator(selector+' .plat-badge.meta');
+    assert.ok(await badge.isVisible());
+    assert.equal(await badge.locator('svg path').getAttribute('d'),await page.locator('#tabMeta svg path').first().getAttribute('d'));
+  }
+});
+
 test('welcome speaker and music button mute both tracks even during loading',async()=>{
   const tab=await browser.newPage();
   let release;
