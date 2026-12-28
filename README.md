@@ -8,7 +8,7 @@
 
 ChatHub is an open-source, Windows-first desktop application for reading and replying to messages from multiple personal messaging accounts in one interface. It combines a Rust desktop UI with separate Messenger and Zalo connectors and local data handling.
 
-**Latest release:** v1.0.0 · **Platform:** Windows 10/11 x64 · **License:** AGPL-3.0-or-later · **Development:** Active, experimental connectors
+**Latest release:** v1.1.0 · Hạ Long · **Platform:** Windows 10/11 x64 · **License:** AGPL-3.0-or-later · **Development:** Active, experimental connectors
 
 [Download](#download) · [Tiếng Việt](#tiếng-việt) · [Build from source](#build-from-source) · [Contributing](#contributing) · [Privacy and security](#privacy-and-security)
 
@@ -30,39 +30,37 @@ The project provides a practical environment for improving desktop UI performanc
 | Messaging | Read and send text messages with user-triggered actions |
 | History | Load recent and older messages on demand when supported |
 | Media | Display selected incoming images, stickers, and reactions when available |
-| Desktop interface | Local WebView2 UI with a native fallback |
-| Voice/video and screen sharing | Native calling and screen sharing are included in v1.0.0; real two-device calls have not yet been verified |
+| Desktop interface | Hạ Long day and night views, adjustable transparency, welcome music and reduced motion in WebView2, with a native fallback |
+| Voice/video and screen sharing | Draggable call controls and a compact view during screen sharing. Two-device calls are still unverified |
 | Experimental history import | Zalo phone-history import and Messenger encrypted-history recovery, subject to account and protocol support |
 
-Features vary by platform, account, and service availability. Outgoing attachments and complete history restoration are not guaranteed. Calling and screen sharing are still experimental; release notes report layout tests with simulated video sources, not real two-device calling.
+Features vary by platform, account, and service availability. Outgoing attachments and complete history restoration are not guaranteed. Calling and screen sharing are still experimental.
 
 ## Download
 
-**ChatHub v1.0.0** is available as a portable Windows x64 release. No installer is required.
+**ChatHub v1.1.0 · Hạ Long** is a portable Windows x64 release. On v1.0.0, open **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**. For earlier date-based builds, download the ZIP below.
 
 - [Latest release and release notes](https://github.com/Quyen0305/ChatHub/releases/latest)
-- [Download v1.0.0 Portable (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v2026.12.26-5-portable/ChatHub-Portable-Windows-x64-2026.12.26-5.zip)
-- [Matching v1.0.0 source archive (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v2026.12.26-5-portable/ChatHub-Source-v1.0.0.zip)
+- [Download v1.1.0 Portable (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.1.0/ChatHub-Portable-Windows-x64-v1.1.0.zip)
+- [Matching v1.1.0 source archive (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.1.0/ChatHub-Source-v1.1.0.zip)
 
 Extract the **entire** portable ZIP into a writable folder, keep the `bin/` and `workers/` directories intact, and run `ChatHub.exe`.
 
-Requirements: Windows 10/11 x64 with WebView2 Runtime. Windows N editions need the Media Feature Pack for calling. The portable package includes Node.js, FFmpeg, and the VNG reader; installing Zalo PC is not required for the v1.0.0 package. The release notes provide SHA-256 checksums for both archives. Its tag retains the earlier date-based version number for updater compatibility.
+ChatHub requires Windows 10/11 x64 with WebView2 Runtime. Windows N editions need the Media Feature Pack for calling. The portable package includes Node.js, FFmpeg and the VNG reader, so you can use it without installing Zalo PC. The release notes provide SHA-256 checksums for both archives.
 
 ## Build from source
 
-The custom source archive linked above corresponds to v1.0.0. The automatically generated GitHub source archives and the current `main` branch may differ from that release. Use the matching source archive to reproduce v1.0.0, rather than assuming that the two GitHub-generated source code links contain the same snapshot.
-
-The instructions below describe the existing repository checkout; consult the release archive's build documentation for any differences.
+Use the [v1.1.0 tag](https://github.com/Quyen0305/ChatHub/tree/v1.1.0) or the matching source archive above. The custom archive also includes the third-party Zalo backup reader and dependency notices.
 
 ### Requirements
 
 - Windows with Microsoft Edge WebView2 Runtime, and Edge or Chrome for the Messenger sign-in flow
 - Rust with the MSVC toolchain and Windows SDK / C++ build tools
 - Go, using the version specified in [`workers/messenger/go.mod`](workers/messenger/go.mod)
-- GCC for building the SQLite dependency
+- GCC for building the SQLite dependency and `windres` for the Windows icon
 - Node.js 24+ and npm
 
-For the older main-branch development setup, a compatible Zalo PC installation may be needed for native Zalo and experimental history-import tests. The portable v1.0.0 release has different dependencies, as described above.
+When building from a Git checkout, a compatible Zalo PC installation may be needed for native Zalo and experimental history-import tests.
 
 ### Build and run
 
@@ -136,7 +134,7 @@ See [Zalo phone history notes](docs/zalo-phone-sync.md) and [Messenger history a
 
 ## Testing
 
-The repository includes fixture-based tests for the application and connectors, along with UI tests. These commands refer to the main-branch development checkout; use the matching v1.0.0 source package for release-specific verification. The build script is the reference for development environment configuration.
+The repository includes fixture-based tests for the application and connectors, along with UI tests. Use the v1.1.0 tag or matching source package for release-specific verification. The build script is the reference for development environment configuration.
 
 ```powershell
 # From the repository root
@@ -190,15 +188,17 @@ The names Messenger and Zalo belong to their respective owners. This project mak
 - Danh sách hội thoại chung, tìm kiếm, bộ lọc, ảnh đại diện và phân nhóm theo ngày.
 - Đọc và gửi tin nhắn văn bản do người dùng chủ động thực hiện.
 - Tải lịch sử khi cuộn và hiển thị một số hình ảnh, nhãn dán, biểu cảm nhận được.
-- Giao diện WebView2 với giao diện native dự phòng.
-- Bản v1.0.0 có gọi thoại/video và chia sẻ màn hình ở mức thử nghiệm; chưa xác minh cuộc gọi thật giữa hai thiết bị.
+- Giao diện Hạ Long có cảnh ngày và đêm, nhạc nền khi mở ứng dụng, tùy chỉnh độ trong và giảm chuyển động.
+- Có thể kéo và thu nhỏ cửa sổ gọi khi chia sẻ màn hình. Gọi thoại và video còn thử nghiệm, chưa xác minh cuộc gọi thật giữa hai thiết bị.
 - Khôi phục lịch sử Messenger mã hóa và nhập lịch sử từ điện thoại Zalo ở mức thử nghiệm, tùy khả năng tương thích.
 
 ### Tải xuống và cài đặt
 
-[Tải bản ChatHub v1.0.0 Portable](https://github.com/Quyen0305/ChatHub/releases/latest), giải nén toàn bộ vào thư mục có quyền ghi, giữ nguyên `bin/` và `workers/`, rồi chạy `ChatHub.exe`. Yêu cầu Windows 10/11 x64 và WebView2 Runtime; Windows N cần Media Feature Pack để gọi. Gói portable đã kèm Node.js, FFmpeg và bộ đọc VNG, không cần cài Zalo PC.
+Nếu đang dùng v1.0.0, chọn **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**.
 
-Nếu muốn tự build đúng v1.0.0, sử dụng [gói mã nguồn riêng của bản phát hành](https://github.com/Quyen0305/ChatHub/releases/download/v2026.12.26-5-portable/ChatHub-Source-v1.0.0.zip). Nhánh main có thể khác gói này. Với mã nguồn trên main, cần Rust MSVC và Windows SDK / C++ Build Tools, Go theo `workers/messenger/go.mod`, GCC, Node.js 24+ và npm, và làm theo hướng dẫn của build script:
+Nếu cài mới hoặc đang dùng bản đánh số theo ngày, [tải ChatHub v1.1.0 Portable](https://github.com/Quyen0305/ChatHub/releases/download/v1.1.0/ChatHub-Portable-Windows-x64-v1.1.0.zip), giải nén toàn bộ vào thư mục mới có quyền ghi, giữ nguyên `bin/` và `workers/`, rồi chạy `ChatHub.exe`. Ứng dụng cần Windows 10/11 x64 và WebView2 Runtime. Windows N cần Media Feature Pack để gọi. Gói Portable đã kèm Node.js, FFmpeg và bộ đọc VNG, không cần cài Zalo PC.
+
+Để tự build v1.1.0, dùng [gói mã nguồn của bản phát hành](https://github.com/Quyen0305/ChatHub/releases/download/v1.1.0/ChatHub-Source-v1.1.0.zip) hoặc thẻ `v1.1.0`. Cần Rust MSVC, Windows SDK / C++ Build Tools, Go theo `workers/messenger/go.mod`, GCC, `windres`, Node.js 24+ và npm. Để build từ nhánh main, chạy các lệnh sau trong PowerShell.
 
 ```powershell
 git clone https://github.com/Quyen0305/ChatHub.git
