@@ -4522,7 +4522,9 @@
   }
   #tabAll svg { width: 23px; height: 23px; }
   .rail-plat-circle.zalo { font-size: 12px; letter-spacing: -.06em; }
-  .rail-plat-circle.meta { background: linear-gradient(28deg,#147CFC 10%,#6057FF 46%,#CC41DD 75%,#FF598A); }
+  .rail-plat-circle.meta { background:#6057ff var(--messenger-tint) center/cover; }
+  .rail-plat-circle.zalo, .plat-badge.zalo { background:#087cf3; }
+  .plat-badge.meta { background:#6751ee; }
   .rail-btn:hover .rail-plat-circle { transform: translateY(-2px); }
   #btnTheme:hover svg { transform: rotate(-18deg); }
   #btnSettings:is(:hover,[aria-expanded=true]) svg { transform: rotate(38deg); }
@@ -5052,6 +5054,14 @@
   .date-divider { margin-top:12px;margin-bottom:6px;}
   .date-divider span {background:var(--lens);box-shadow:0 1px 3px #151A440D;}
   .msg-row {margin-top:12px;max-width:min(86%,600px);}
+  /* Keep the live tail laid out. Older rows retain their measured height when
+     offscreen, with room for the copy and quote buttons outside the bubble. */
+  .msg-row:nth-last-child(n+25) {
+    content-visibility:auto;
+    contain-intrinsic-size:auto 360px auto 64px;
+    flex-shrink:0;
+    overflow-clip-margin:160px;
+  }
   .msg-row.incoming .bubble { background:var(--bg-bubble-in); box-shadow:0 2px 4px #12163A05, 0 6px 16px #1C20530A; }
   .msg-row.outgoing:not(.err) .bubble {box-shadow:inset 0 1px 1px #FFFFFF59, 0 4px 10px #432DBF19;}
   .bubble { border-radius:20px; padding:9px 15px; }
@@ -5423,8 +5433,10 @@ body:not(.welcome) .panorama {visibility:hidden;transition:visibility 0s .6s;}
  transition:color .29s,background-color .38s,border-color .34s,box-shadow .28s;}
 .app-shell:not(.welcome) :is(.nav-rail,.conv-pane,.info-drawer,.chat-header,.composer-card,.settings-popover),
 .settings-popover {
- background-image:radial-gradient(ellipse 320px 240px at var(--lx,8%) var(--ly,0%),#fff9df1a,transparent),
-   linear-gradient(148deg,#ffffff17,transparent 40%,#9ee6ed0a);
+ background-image:var(--reflection);
+ background-size:640px 480px;
+ background-position:calc(var(--lx,22px) - 320px) calc(var(--ly,0px) - 240px);
+ background-repeat:no-repeat;
 }
 .nav-rail,.conv-pane,.info-drawer,.chat-header,.composer-card,.settings-popover {border-right-color:color-mix(in srgb,var(--rim) 65%,transparent);border-bottom-color:color-mix(in srgb,var(--rim) 56%,transparent);}
 .settings-popover,[data-theme=dark] .settings-popover {background-color:rgb(var(--glass-color) / .86);box-shadow:var(--prism),0 18px 62px #001d3342;}
@@ -5669,7 +5681,7 @@ body:not(.welcome) .panorama * {animation-play-state:paused;}
 .composer-bar .composer-hints {text-shadow:0 1px 3px #082030,0 0 7px #091f2b;}
 img.msg-image:focus-visible {outline:3px solid var(--lit);outline-offset:-5px;}
 .bubble-actions:focus-within {opacity:1;visibility:visible;pointer-events:auto;}
-body .drawer-ghost {background:var(--paper);}
+body .drawer-ghost {background:rgb(var(--glass-color) / .78);backdrop-filter:none;}
 .ink-wash {transition:opacity .54s var(--ease-glass);}
 body.welcome .ink-wash {transition:opacity .42s var(--ease-glass);}
 .app-shell:not(.welcome) .nav-rail {transition:color .29s,background-color .32s,box-shadow .33s,border-color .33s;}
@@ -5801,7 +5813,7 @@ body.welcome .ink-wash {transition:opacity .42s var(--ease-glass);}
 .call-window .bay {display:none;}
 .call-overlay {background:#021c2ba1;}
 .call-modal,.incoming-call-banner,.call-screen-picker {
-  background:linear-gradient(#052938a8,#05253691 38%,#041f2de8 96%),var(--night) center 58%/cover #062532;
+  background:var(--call-shade) center/100% 100%,var(--night) center 58%/cover #062532;
   border-color:#dcfff660;box-shadow:0 28px 75px #0019255e,inset 0 1px 1px #fffffe66;
 }
 .call-modal:not(.screen-share-mode) {border-radius:32px;}
@@ -5828,7 +5840,7 @@ body.welcome .ink-wash {transition:opacity .42s var(--ease-glass);}
 .call-window-actions svg {width:16px;height:16px;}
 .call-modal:not(.screen-share-mode) .call-controls {
   align-self:center;margin:6px auto clamp(8px,2.5vh,21px);padding:8px;border-radius:38px;
-  background:linear-gradient(130deg,#ffffff26,#9fffe610),#0928339e;
+  background:#173847ad;
   border:1px solid #ffffff59;box-shadow:inset 0 1px 1px #fff5,0 8px 22px #0019254a;
 }
 .call-modal .call-ctrl-btn.hangup {background:linear-gradient(145deg,#ff755c,#df3443);border-color:#ff968885;box-shadow:0 5px 18px #9a102f47;}
@@ -5866,13 +5878,13 @@ html[data-motion=on] #bayCall[open]::backdrop {animation:callShade .31s both;}
 .stage-scenery,.stage-scenery::before,.stage-scenery::after {position:absolute;inset:0;z-index:-1;pointer-events:none;}
 .stage-scenery {isolation:isolate;background:var(--night) center 58%/cover;}
 .stage-scenery::before {content:"";background:var(--video-still) center/cover;transition:opacity .65s;opacity:0;}
-.stage-scenery::after {content:"";background:radial-gradient(ellipse 56% 58% at 50% 45%,#08253873,transparent),linear-gradient(#061f2e7a 5%,#06253355 34%,#001e2e9e 61%,#031927d9 93%);transition:opacity .45s;}
+.stage-scenery::after {content:"";background:var(--call-shade) center/100% 100%;transition:opacity .45s;}
 #bayCall[data-mode=video][data-state=live]:not(.sharing) .stage-scenery::before {opacity:1;}
-#bayCall[data-mode=video][data-state=live]:not(.sharing) .stage-scenery::after {background:linear-gradient(#011724a6,transparent 35%,transparent 49%,#051827d6 98%);}
+#bayCall[data-mode=video][data-state=live]:not(.sharing) .stage-scenery::after {background-image:var(--video-shade);}
 .stage-top {align-self:start;display:flex;align-items:center;justify-content:space-between;width:100%;padding:24px 26px;gap:8px;}
 .stage-brand,.stage-options {display:flex;gap:9px;align-items:center;}
 .stage-brand {letter-spacing:-.02em;font-size:13px;font-weight:500;}
-.stage-platform {display:grid;place-items:center;font-weight:600;font-size:15px;width:26px;height:26px;border-radius:50%;background:linear-gradient(135deg,#ffffff38,#ffffff10);border:1px solid #ffffff65;box-shadow:inset 0 1px 1px #fff4;}
+.stage-platform {display:grid;place-items:center;font-weight:600;font-size:15px;width:26px;height:26px;border-radius:50%;background:#ffffff25;border:1px solid #ffffff65;box-shadow:inset 0 1px 1px #fff4;}
 .stage-platform svg {width:18px;height:18px;}
 .stage-live {width:7px;height:7px;border-radius:50%;background:#8af5ce;box-shadow:0 0 12px #42e4b366;}
 .stage-scenery .sparkles {top:61%;height:28%;width:53%;left:35%;opacity:.55;--gleam:#ffe6b3;}
@@ -5908,7 +5920,7 @@ html[data-motion=on] #bayCall[open]::backdrop {animation:callShade .31s both;}
 .voice-meter.quiet i {height:3px;animation:none;opacity:.65;}
 @keyframes meterPulse {0%,100%{transform:scaleY(.25)}32%{transform:scaleY(.99)}64%{transform:scaleY(.56)}79%{transform:scaleY(.8)}}
 .stage-footer {display:flex;flex-direction:column;align-items:center;gap:15px;padding-bottom:25px;max-width:100%;}
-.stage-actions {display:flex;align-items:center;gap:10px;padding:10px;border:1px solid #ffffff54;border-radius:32px;background:linear-gradient(150deg,#fffff520,#a7dcff0c),#05233457;backdrop-filter:blur(22px) saturate(1.15);box-shadow:inset 0 1px 1px #ffffff52,0 12px 45px #00162738;}
+.stage-actions {display:flex;align-items:center;gap:10px;padding:10px;border:1px solid #ffffff54;border-radius:32px;background:#17384772;backdrop-filter:blur(22px) saturate(1.15);box-shadow:inset 0 1px 1px #ffffff52,0 12px 45px #00162738;}
 #bayCall .stage-actions button {height:69px;width:82px;gap:7px;flex-direction:column;border-radius:22px;font-size:11px;font-weight:500;}
 #bayCall .stage-actions button:hover {background-color:#fff2;transform:translateY(-2px);}
 #bayCall .stage-actions button[aria-pressed=false]{background:#ffffffeb;color:#173843;}
@@ -5919,7 +5931,7 @@ html[data-motion=on] #bayCall[open]::backdrop {animation:callShade .31s both;}
 #bayCall[data-state=live][data-mode=video] .stage-center {justify-self:start;align-self:end;text-align:left;padding:0 0 26px 31px;max-width:62%;}
 #bayCall[data-state=live][data-mode=video] .stage-stats {justify-content:flex-start;}
 #bayCall[data-state=live][data-mode=video] .caller-name {font-size:25px;}
-.stage-pip {position:absolute;right:27px;top:92px;width:clamp(110px,22%,194px);aspect-ratio:1.44;border:2px solid #ffffffac;border-radius:20px;background:linear-gradient(transparent 46%,#062234b8),var(--inbox-day) center/cover;box-shadow:0 6px 25px #00132342;}
+.stage-pip {position:absolute;right:27px;top:92px;width:clamp(110px,22%,194px);aspect-ratio:1.44;border:2px solid #ffffffac;border-radius:20px;background:var(--inbox-day) center/cover;box-shadow:0 6px 25px #00132342,inset 0 -32px 26px -12px #062234cf;}
 .stage-pip.at-left {right:auto;left:27px;}
 .stage-pip.at-bottom {top:auto;bottom:164px;}
 #bayCall:has(.stage-pip.at-bottom.at-left)[data-mode=video][data-state=live] .stage-center {justify-self:end;padding-right:31px;padding-left:0;text-align:right;}
@@ -6066,7 +6078,7 @@ html[data-motion=off] .fireflies {opacity:.45;}
 #shareSource::before {content:"";width:7px;height:7px;flex:none;background:#88facb;border-radius:50%;box-shadow:0 0 10px #83e7baab;}
 #bayCall #changeShare {padding:6px 13px;border-radius:15px;background:#ffffff1f;border:1px solid #fff3;}
 #bayCall #changeShare:hover {background:#fff3;}
-#sourcePicker {color:#f9fffd;font:400 14px "Be Vietnam Pro",sans-serif;margin:auto;width:min(534px,100vw - 24px);max-width:100vw;max-height:calc(100dvh - 24px);padding:26px;border-radius:28px;background:linear-gradient(145deg,#264a56db,#081f30fa);backdrop-filter:blur(22px);border:1px solid #e0fffc70;box-shadow:0 30px 80px #04192566,inset 0 1px 2px #fff3;}
+#sourcePicker {color:#f9fffd;font:400 14px "Be Vietnam Pro",sans-serif;margin:auto;width:min(534px,100vw - 24px);max-width:100vw;max-height:calc(100dvh - 24px);padding:26px;border-radius:28px;background:#113348df;backdrop-filter:blur(22px);border:1px solid #e0fffc70;box-shadow:0 30px 80px #04192566,inset 0 1px 2px #fff3;}
 #sourcePicker::backdrop {background:#00162383;backdrop-filter:blur(12px);}
 #sourcePicker button {background:#ffffff18;color:#fff;border:none;cursor:pointer;font:500 13px "Be Vietnam Pro",sans-serif;padding:11px 18px;border-radius:24px;}
 #sourcePicker button:hover {background-color:#ffffff2c;}
@@ -6083,7 +6095,7 @@ html[data-motion=off] .fireflies {opacity:.45;}
 .source-card>span {aspect-ratio:1.85;border-radius:12px;margin-bottom:7px;position:relative;overflow:hidden;}
 .source-example {background:var(--day) center/cover;}
 .source-example i {left:51%;width:43%;bottom:8%;}
-.source-desktop {display:grid;place-items:center;background:linear-gradient(125deg,#194055,#258a8a);color:#dcf9ec;}
+.source-desktop {display:grid;place-items:center;background:#1a626d;color:#dcf9ec;}
 .source-grid input {position:absolute;right:16px;top:16px;accent-color:#0e745b;width:17px;height:17px;cursor:pointer;z-index:1;}
 .source-grid input:checked + .source-card {border-color:#96f3d1;box-shadow:inset 0 0 0 1px #96f3d1;background:#8bffc119;}
 .source-grid input:disabled + .source-card {opacity:.52;cursor:default;}
@@ -6464,15 +6476,6 @@ let callWindowReady = false;
 let messengerDisplay = null;
 const brandImage = name => '/brand/' + name + '.webp?token=' + encodeURIComponent(TOKEN);
 document.getElementById('brandMark').src = brandImage('bubble');
-const AVATAR_GRADS = [
-  'linear-gradient(135deg, #6366F1 0%, #8B5CF6 100%)',
-  'linear-gradient(135deg, #0EA5E9 0%, #2563EB 100%)',
-  'linear-gradient(135deg, #F59E0B 0%, #EA580C 100%)',
-  'linear-gradient(135deg, #10B981 0%, #059669 100%)',
-  'linear-gradient(135deg, #EC4899 0%, #E11D48 100%)',
-  'linear-gradient(135deg, #3B82F6 0%, #4F46E5 100%)',
-  'linear-gradient(135deg, #8B5CF6 0%, #7C3AED 100%)'
-];
 const AVATAR_INK = ['#4F46E5', '#0284C7', '#D97706', '#059669', '#E11D48', '#2563EB', '#7C3AED'];
 const TIME_FMT = new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit', hour12: false });
 const DATE_FMT = new Intl.DateTimeFormat('vi-VN', { day: '2-digit', month: '2-digit', year: 'numeric' });
@@ -6615,6 +6618,9 @@ bayStyle.textContent = `
 .bay,#bayCall{--inbox-day:url("${bayAsset('inbox-day.webp')}");}
 .bay{--inbox-night:url("${bayAsset('inbox-night.webp')}");}
 .drawer-cover{--cover-night:url("${bayAsset('cover-night.webp')}");}
+:root{--reflection:url("${bayAsset('reflection.webp')}");--messenger-tint:url("${bayAsset('messenger-tint.webp')}");}
+#bayCall,.call-modal{--call-shade:url("${bayAsset('call-shade.webp')}");}
+#bayCall{--video-shade:url("${bayAsset('video-shade.webp')}");}
 
 `;
 document.head.append(bayStyle);
@@ -7826,10 +7832,6 @@ function hashName(name) {
   return h;
 }
 
-function avatarBg(name) {
-  return AVATAR_GRADS[hashName(name) % AVATAR_GRADS.length];
-}
-
 function avatarColor(name) {
   return AVATAR_INK[hashName(name) % AVATAR_INK.length];
 }
@@ -7904,7 +7906,7 @@ function handleQrImageError(img) {
 }
 
 function renderAvatarCircle(title, avatarUrl, extraStyle = '', platform = '') {
-  const bg = avatarBg(title);
+  const bg = avatarColor(title);
   const init = escapeHtml(getInitial(title));
   const src = resolveMediaSrc(avatarUrl);
   const img = src
@@ -7914,7 +7916,7 @@ function renderAvatarCircle(title, avatarUrl, extraStyle = '', platform = '') {
 }
 
 function renderMsgAvatar(senderName, avatarUrl, platform = '') {
-  const bg = avatarBg(senderName);
+  const bg = avatarColor(senderName);
   const init = escapeHtml(getInitial(senderName));
   const src = resolveMediaSrc(avatarUrl);
   const img = src
@@ -10393,11 +10395,11 @@ function loadOlderHistory(newer = false) {
   }
 
   const h = t.history;
-  const visible = orderedMessages({ messages: h?.active ? h.messages : t.messages });
   if (!newer && h?.loaded && !h.has_more && !h.error) return;
   if (newer && !h?.active) return;
 
   const recent = orderedMessages(t);
+  const visible = h?.active ? orderedMessages(h) : recent;
   const firstVisibleDated = visible.find(m => normalizeTsMs(m.timestamp) > 0);
   const lastVisibleDated = [...visible].reverse().find(m => normalizeTsMs(m.timestamp) > 0);
   const firstRecentDated = recent.find(m => normalizeTsMs(m.timestamp) > 0);
@@ -12200,13 +12202,13 @@ function renderUI(forceScrollBottom = false) {
 
     const tailId = msgs.length ? String(msgs[msgs.length - 1].id || '') : '';
     const threadSwitched = selectedKey !== lastRenderedThreadKey;
-    if (threadSwitched) {
+    if (threadSwitched && !enteringChat) {
       animateControl(viewportEl, [{opacity: .2, transform: 'translateY(9px)'}, {opacity: 1, transform: 'none'}], 270);
       animateControl(headerEl.querySelector('.avatar-wrap'), [{transform: 'scale(.89)'}, {transform: 'none'}], 240);
     }
     const tailChanged = tailId !== lastTailMsgId || msgs.length !== lastMsgCount;
-    const nearBottom = viewportEl.scrollHeight - viewportEl.scrollTop - viewportEl.clientHeight < 80;
-    const shouldScroll = forceScrollBottom || threadSwitched || (!browsing && nearBottom && tailChanged);
+    const shouldScroll = forceScrollBottom || threadSwitched || (!browsing && tailChanged &&
+      viewportEl.scrollHeight - viewportEl.scrollTop - viewportEl.clientHeight < 80);
     lastMsgCount = msgs.length;
     lastTailMsgId = tailId;
     lastRenderedThreadKey = selectedKey;
@@ -12350,6 +12352,8 @@ function renderUI(forceScrollBottom = false) {
       nextViewport = rows;
     }
 
+    // The drawer changes the width of the message column. Set it before measuring the scroll height.
+    renderInfoDrawer(selectedThread, msgs, dayHelpers);
     if (!sameContent(nextViewport, lastViewportHtml)) {
       let anchor, anchorOffset;
       if (!shouldScroll) {
@@ -12385,7 +12389,6 @@ function renderUI(forceScrollBottom = false) {
     }
 
     updateJumpPillUI(selectedThread, browsing);
-    renderInfoDrawer(selectedThread, msgs, dayHelpers);
     scheduleReadVisibility();
 
     const platformPending = all.some(x => x.platform === selectedThread.platform && (x.messages || []).some(m => m.status === 'Đang gửi'));
@@ -12545,7 +12548,7 @@ function toggleDemo() {
 function autoResizeCompose() {
   const el = document.getElementById('composeInput');
   el.style.height = 'auto';
-  el.style.height = Math.min(el.scrollHeight, 114) + 'px';
+  if (el.value) el.style.height = Math.min(el.scrollHeight, 114) + 'px';
 }
 
 // ================= EVENT LISTENERS =================
@@ -13035,9 +13038,6 @@ document.getElementById('jumpLatestBtn').addEventListener('click', () => showLat
 
 // Viewport delegation (copy, quote, retry, image lightbox, welcome actions)
 const chatViewportEl = document.getElementById('chatViewport');
-chatViewportEl.addEventListener('load', e=>{
-  if(demoMode && e.target.matches('.msg-image') && pinnedToBottom)chatViewportEl.scrollTop=chatViewportEl.scrollHeight;
-},true);
 chatViewportEl.addEventListener('keydown',e=>{
   if(e.target.matches('.msg-image')&&(e.key==='Enter'||e.key===' ')){
     e.preventDefault();

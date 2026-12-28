@@ -69,6 +69,41 @@ test('welcome, demo filters, unread clearing, and exit stay local',async()=>{
   } finally { await tab.close(); }
 });
 
+test('demo call keeps a single minimize control and releases a capture returned after cancellation',async()=>{
+  const tab=await browser.newPage({viewport:{width:1160,height:760},reducedMotion:'reduce'});
+  try {
+    await tab.goto(base+'/?demo=1');
+    await tab.evaluate(()=>{
+      Object.defineProperty(navigator.mediaDevices,'getDisplayMedia',{value:()=>new Promise(resolve=>{
+        window.finishCapture=()=>resolve({getTracks:()=>[{stop(){window.captureStopped=true}}]});
+      })});
+      beginTrial('video',true);
+    });
+    await tab.locator('[data-bay=accept]').click();
+    assert.equal(await tab.getByRole('button',{name:/Thu nhỏ/}).count(),1);
+    const pip=tab.locator('.stage-pip');
+    await pip.press('ArrowLeft');
+    assert.ok(await pip.evaluate(el=>el.classList.contains('at-left')));
+    await tab.locator('[data-bay=share]').click();
+    await tab.locator('#sourcePicker [value=screen]').check();
+    await tab.locator('#shareStart').click();
+    await tab.locator('#cancelShare').click();
+    await tab.evaluate(()=>finishCapture());
+    assert.deepEqual(await tab.evaluate(()=>[captureStopped, screenView.srcObject, !!trialCall.share]),[true,null,false]);
+    await tab.locator('[data-bay=share]').click();
+    await tab.locator('#shareStart').click();
+    assert.ok(await tab.locator('#sampleScreen').isVisible());
+    assert.ok(await pip.isHidden());
+    await tab.locator('[data-bay=compact]').click();
+    await tab.locator('[data-mini=stop]').click();
+    await tab.locator('[data-mini=return]').click();
+    assert.ok(await pip.isVisible());
+    await tab.locator('[data-bay=end]').click();
+    await tab.locator('[data-bay=dismiss]').click();
+    assert.equal(await tab.evaluate(()=>trialCall),null);
+  } finally {await tab.close()}
+});
+
 test('system and manual motion reduction stop decorative animations, including after reload',async()=>{
   const tab=await browser.newPage({reducedMotion:'reduce'});
   try {
@@ -410,6 +445,38 @@ test('300-message ring buffer keeps auto-scrolling via tail message ID',async()=
   });
   assert.equal(result.lastText, 'Msg 300');
   assert.ok(result.dist <= 4, `expected bottom scroll, got dist=${result.dist}`);
+});
+
+test('long chats preserve the reading position and expose actions on older messages',async()=>{
+  const tab=await browser.newPage({viewport:{width:1280,height:780},reducedMotion:'reduce'});
+  try {
+    await tab.goto(base);
+    await tab.evaluate(f=>{
+      state=f;
+      const thread=state.threads[0];
+      selectedKey=threadKey(thread);
+      thread.messages=Array.from({length:300},(_,i)=>({
+        id:'m'+i,sender:'An',timestamp:1700000000000+i*1000,
+        text:i%7?'Tin '+i:'Thử tin nhắn nhiều dòng. '.repeat(16)
+      }));
+      renderUI(true);
+    },fixture);
+    const row=tab.locator('.msg-row[data-msg-id=m108]');
+    await row.evaluate(el=>el.scrollIntoView({block:'center'}));
+    await row.hover();
+    const before=await row.boundingBox();
+    await tab.evaluate(()=>{
+      state.threads[0].messages.push({id:'new',text:'Tin mới',sender:'An',timestamp:1700000300000});
+      renderUI();
+    });
+    await tab.waitForFunction(()=>!suppressHistoryScroll);
+    assert.ok(Math.abs((await row.boundingBox()).y-before.y)<=2);
+    await row.locator('[data-action=quote-msg]').click();
+    assert.equal(await tab.locator('#composeInput').inputValue(),'> Tin 108\n');
+    await tab.locator('#jumpLatestBtn').click();
+    await tab.waitForFunction(()=>chatViewportEl.scrollHeight-chatViewportEl.clientHeight-chatViewportEl.scrollTop<3);
+    assert.equal(await tab.locator('.bubble-text').last().textContent(),'Tin mới');
+  } finally {await tab.close()}
 });
 
 test('scrolling to bottom exits history.active even before new live messages arrive',async()=>{
