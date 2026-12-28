@@ -35,7 +35,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     Security::{Authorization::*, *},
     System::{JobObjects::*, LibraryLoader::*, Memory::*, Threading::*},
-    UI::{Controls::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Controls::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
@@ -951,9 +951,10 @@ struct CallWindow {
 
 unsafe extern "system" fn call_window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_DPICHANGED => apply_dpi_rect(hwnd, lp),
         WM_GETMINMAXINFO => {
             let limits = &mut *(lp as *mut MINMAXINFO);
-            limits.ptMinTrackSize = POINT { x: scale(360), y: scale(330) };
+            limits.ptMinTrackSize = window_size(hwnd, 360, 330);
             0
         }
         WM_CLOSE => {
@@ -1808,7 +1809,6 @@ fn handle_http_client(
             );
         }
     } else if method == "GET" && path == "/api/screen_sources" {
-        use windows_sys::Win32::UI::HiDpi::*;
         let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let payload = enumerate_screen_sources(hwnd_val).to_string();
         if !previous.is_null() { unsafe { SetThreadDpiAwarenessContext(previous); } }
@@ -2268,16 +2268,28 @@ unsafe fn draw_avatar_with_badge(dc: HDC, r: RECT, name: &str, platform: &str, f
     SelectObject(dc, old);
 }
 
-unsafe fn dpi() -> i32 {
-    static CACHED_DPI: OnceLock<i32> = OnceLock::new();
-    *CACHED_DPI.get_or_init(|| {
-        let dc = GetDC(null_mut());
-        let value = GetDeviceCaps(dc, LOGPIXELSX as i32).max(96);
-        ReleaseDC(null_mut(), dc);
-        value
-    })
+unsafe fn configure_dpi() {
+    // System DPI awareness can make WebView2 reject the controller on mixed-DPI displays.
+    if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+        SetProcessDPIAware();
+    }
 }
-unsafe fn scale(value: i32) -> i32 { value * dpi() / 96 }
+
+pub(crate) unsafe fn window_size(hwnd: HWND, width: i32, height: i32) -> POINT {
+    let dpi = GetDpiForWindow(hwnd).max(96) as i32;
+    POINT { x: width * dpi / 96, y: height * dpi / 96 }
+}
+
+pub(crate) unsafe fn apply_dpi_rect(hwnd: HWND, lp: LPARAM) -> LRESULT {
+    let Some(r) = (lp as *const RECT).as_ref() else { return 0 };
+    SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top,
+        SWP_NOACTIVATE | SWP_NOZORDER);
+    0
+}
+unsafe fn scale(value: i32) -> i32 {
+    static SYSTEM_DPI: OnceLock<i32> = OnceLock::new();
+    value * SYSTEM_DPI.get_or_init(|| GetDpiForSystem().max(96) as i32) / 96
+}
 unsafe fn ui_font(size: i32, weight: i32) -> HFONT {
     CreateFontW(-scale(size), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, wide("Segoe UI").as_ptr())
 }
@@ -6291,6 +6303,7 @@ unsafe extern "system" fn auth_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_DPICHANGED { return apply_dpi_rect(hwnd, lp); }
     if msg == WM_CLOSE {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
         if let Some(app) = ptr.as_mut()
@@ -6329,7 +6342,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     if msg == WM_ERASEBKGND { return 1 }
     if msg == WM_GETMINMAXINFO {
         let limits = &mut *(lp as *mut MINMAXINFO);
-        limits.ptMinTrackSize = POINT { x: scale(920), y: scale(640) }; return 0
+        limits.ptMinTrackSize = window_size(hwnd, 920, 640); return 0
     }
     if msg == WM_MEASUREITEM {
         let item = &mut *(lp as *mut MEASUREITEMSTRUCT);
@@ -6484,7 +6497,7 @@ pub fn run() {
 }
 
 unsafe fn run_native() {
-    SetProcessDPIAware();
+    configure_dpi();
     let instance_mutex = CreateMutexW(null(), 1, wide("Local\\ChatHubSingleInstance").as_ptr());
     if !instance_mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
         message(
@@ -7732,6 +7745,7 @@ mod lifecycle_tests {
     #[ignore = "requires the Windows desktop and installed WebView2"]
     fn standalone_call_webview_renders_and_handles_window_commands() {
         unsafe {
+            configure_dpi();
             let dir = std::env::temp_dir().join(format!("chathub-window-{}", secure::random_token_hex(8).unwrap()));
             std::fs::create_dir_all(&dir).unwrap();
             let (mut app, shared) = make_headless_app(dir.clone());

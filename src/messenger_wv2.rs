@@ -871,6 +871,7 @@ unsafe extern "system" fn login_window_proc(
     wp: WPARAM,
     lp: LPARAM,
 ) -> LRESULT {
+    if msg == WM_DPICHANGED { return crate::ui::apply_dpi_rect(hwnd, lp); }
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Mutex<LoginState>;
     if !ptr.is_null() {
         match msg {
@@ -948,8 +949,7 @@ impl MessengerLoginHost {
         // Center owned login window over ChatHub main window.
         let mut owner_rect: RECT = mem::zeroed();
         let (x, y, w, h) = if !owner_hwnd.is_null() && GetWindowRect(owner_hwnd, &mut owner_rect) != 0 {
-            let w = 520;
-            let h = 680;
+            let POINT { x: w, y: h } = crate::ui::window_size(owner_hwnd, 520, 680);
             let cx = owner_rect.left + ((owner_rect.right - owner_rect.left) - w) / 2;
             let cy = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - h) / 2;
             (cx.max(40), cy.max(40), w, h)
