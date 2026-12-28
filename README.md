@@ -1,71 +1,216 @@
-# Chat Hub — bản thử Windows
+<p align="center">
+  <img src="chathub-banner.png" alt="ChatHub colorful conversation logo and wordmark" width="100%">
+</p>
 
-## Mã nguồn và build từ GitHub
+# ChatHub
 
-Repository chứa mã nguồn ChatHub, kiểm thử và tài liệu; không chứa phiên đăng nhập, cookie, lịch sử tin nhắn, thư viện Zalo PC hoặc tệp chạy đã biên dịch.
+**One Windows inbox for your personal Messenger and Zalo conversations.**
+
+ChatHub is an open-source, Windows-first desktop application for reading and replying to messages from multiple personal messaging accounts in one interface. It combines a Rust desktop UI with separate Messenger and Zalo connectors and local data handling.
+
+**Latest release:** v1.0.0 · **Platform:** Windows 10/11 x64 · **License:** AGPL-3.0-or-later · **Development:** Active, experimental connectors
+
+[Download](#download) · [Tiếng Việt](#tiếng-việt) · [Build from source](#build-from-source) · [Contributing](#contributing) · [Privacy and security](#privacy-and-security)
+
+> [!WARNING]
+> ChatHub is an independent, unofficial project. It is not affiliated with, endorsed by, or officially supported by Meta or Zalo. Connectors depend on third-party protocols and may stop working or cause account restrictions when those services change. Use only accounts and data you are authorized to access. This prototype is not a replacement for the official clients or a production-ready messaging or backup tool.
+
+## Why ChatHub?
+
+Switching between messaging apps makes it harder to follow conversations spread across different services. ChatHub explores a unified desktop inbox that keeps the interface responsive, works with a local application rather than embedding the full web clients, and makes the handling of personal message data explicit.
+
+The project provides a practical environment for improving desktop UI performance, connector reliability, message normalization, and privacy-conscious local data handling.
+
+## Features
+
+| Feature | Current status |
+| --- | --- |
+| Unified inbox | Messenger and Zalo conversations in one Windows interface |
+| Conversation management | Recent-first list, search, filters, avatars when available, and date separators |
+| Messaging | Read and send text messages with user-triggered actions |
+| History | Load recent and older messages on demand when supported |
+| Media | Display selected incoming images, stickers, and reactions when available |
+| Desktop interface | Local WebView2 UI with a native fallback |
+| Voice/video and screen sharing | Native calling and screen sharing are included in v1.0.0; real two-device calls have not yet been verified |
+| Experimental history import | Zalo phone-history import and Messenger encrypted-history recovery, subject to account and protocol support |
+
+Features vary by platform, account, and service availability. Outgoing attachments and complete history restoration are not guaranteed. Calling and screen sharing are still experimental; release notes report layout tests with simulated video sources, not real two-device calling.
+
+## Download
+
+**ChatHub v1.0.0** is available as a portable Windows x64 release. No installer is required.
+
+- [Latest release and release notes](https://github.com/Quyen0305/ChatHub/releases/latest)
+- [Download v1.0.0 Portable (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v2026.12.26-5-portable/ChatHub-Portable-Windows-x64-2026.12.26-5.zip)
+- [Matching v1.0.0 source archive (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v2026.12.26-5-portable/ChatHub-Source-v1.0.0.zip)
+
+Extract the **entire** portable ZIP into a writable folder, keep the `bin/` and `workers/` directories intact, and run `ChatHub.exe`.
+
+Requirements: Windows 10/11 x64 with WebView2 Runtime. Windows N editions need the Media Feature Pack for calling. The portable package includes Node.js, FFmpeg, and the VNG reader; installing Zalo PC is not required for the v1.0.0 package. The release notes provide SHA-256 checksums for both archives. Its tag retains the earlier date-based version number for updater compatibility.
+
+## Build from source
+
+The custom source archive linked above corresponds to v1.0.0. The automatically generated GitHub source archives and the current `main` branch may differ from that release. Use the matching source archive to reproduce v1.0.0, rather than assuming that the two GitHub-generated source code links contain the same snapshot.
+
+The instructions below describe the existing repository checkout; consult the release archive's build documentation for any differences.
+
+### Requirements
+
+- Windows with Microsoft Edge WebView2 Runtime, and Edge or Chrome for the Messenger sign-in flow
+- Rust with the MSVC toolchain and Windows SDK / C++ build tools
+- Go, using the version specified in [`workers/messenger/go.mod`](workers/messenger/go.mod)
+- GCC for building the SQLite dependency
+- Node.js 24+ and npm
+
+For the older main-branch development setup, a compatible Zalo PC installation may be needed for native Zalo and experimental history-import tests. The portable v1.0.0 release has different dependencies, as described above.
+
+### Build and run
+
+Open PowerShell and run:
 
 ```powershell
 git clone https://github.com/Quyen0305/ChatHub.git
 cd ChatHub
-./build.ps1
-./ChatHub.exe
+.\build.ps1
+.\ChatHub.exe
 ```
 
-Build trên Windows cần Rust MSVC/Windows SDK, Go theo `workers/messenger/go.mod`, GCC để build SQLite và Node.js 24+/npm. Dependency Messenger được ghim đúng commit công khai, không cần thư mục `research` của máy phát triển. Kiểm thử native Zalo và nhập lịch sử điện thoại cần bản Zalo PC tương thích được cài trên máy. Tài liệu cũ trong `docs` giữ lại diễn tiến phát triển; phạm vi hiện tại nằm trong README và `docs/zalo-phone-sync.md`.
+Do not ignore build or test errors. The build script uses the publicly pinned Messenger dependency; the original developer's local research folder is not required.
 
-Ứng dụng Windows Rust, dùng chung giao diện cho Messenger cá nhân và Zalo cá nhân. Bản hiện tại hiển thị HTML/CSS bằng WebView2 cục bộ, có giao diện native dự phòng. Hai connector kết nối trực tiếp; không chạy Messenger Web hoặc Zalo Web để đồng bộ. Trình duyệt Edge/Chrome riêng chỉ mở lúc đăng nhập Messenger.
+## Getting started
 
-## Mở ứng dụng
+1. Launch ChatHub and choose the messaging account you want to connect.
+2. Follow the platform's normal sign-in or verification prompts. Complete any required identity verification using the provided sign-in flow. For Zalo, confirm the connection on your own phone when prompted.
+3. Select a conversation in the unified list. Read recent messages, scroll upward for older messages when supported, or compose a text reply.
+4. Click **Send** to send a message. ChatHub does not send test messages, auto-reply, or access other browser profiles automatically.
+5. Close the app when you are done. Avoid running multiple ChatHub instances or an additional client that conflicts with the same connector session.
 
-Mở duy nhất `D:\ChatHub\ChatHub.exe`. Bản này đã gồm giao diện mới và luồng đăng nhập Messenger bằng trình duyệt. Các tệp exe thử nghiệm cũ đã chuyển vào `backups` để tránh mở nhầm. Cần Edge hoặc Chrome để đăng nhập Messenger, Node.js 24+ trong PATH để chạy kết nối Zalo; máy đã có các thành phần này. Nhập bản sao điện thoại cần Zalo PC tương thích cài trên máy (đã thử bộ giải mã của 26.10.20). Không cần Rust/Go để chạy các tệp đã biên dịch.
+If a platform rejects authentication, a history request, or a message, stop and check the official client rather than repeatedly retrying. After an uncertain send, check the conversation before sending again.
 
-- Bấm **Kết nối Zalo**, dùng điện thoại quét QR trong cửa sổ ứng dụng và xác nhận.
-- Sau khi Zalo kết nối, ChatHub tự thử yêu cầu một bản sao lịch sử từ điện thoại đúng một lần theo tài khoản, có ghi nhớ qua các lần mở ứng dụng. Khi đã nhập thành công, dùng lại lịch sử lưu trên máy. Xác nhận trên điện thoại nếu có yêu cầu. Từ chối/lỗi/hết thời gian chờ không tạo vòng lặp yêu cầu; kết nối socket lại cũng không lặp. Bộ giải mã Zalo chạy ẩn ở chế độ Node trong lúc nhập, không mở giao diện hoặc phiên Zalo đang dùng.
-- Bấm **Kết nối Messenger**: ChatHub mở Edge/Chrome trong cửa sổ riêng, dùng profile tạm mới ở chế độ riêng tư. Đăng nhập Facebook và hoàn tất mã xác minh ngay trên trang chính thức. Sau khi vào được Facebook, quay về ChatHub và bấm **Tôi đã đăng nhập**. ChatHub nhận phiên của đúng cửa sổ đó, đóng trình duyệt riêng rồi kết nối Messenger trực tiếp. Không mở website khác trong cửa sổ đăng nhập này. Không dùng/copy profile trình duyệt hằng ngày. Đây là chuyển phiên cục bộ qua CDP, không phải OAuth chính thức.
-- Chọn hội thoại trong danh sách chung, nhập văn bản và bấm **Gửi** hoặc Alt+G. Enter xuống dòng; Tab chuyển trường.
-- Phiên đã lưu được khôi phục ở lần mở sau. Nút kết nối bắt đầu luồng đăng nhập mới. Không chạy song song hai bản ChatHub.
-- Khi Messenger kết nối, ChatHub tự mở phần khôi phục mã hóa nếu chưa có khóa bộ nhớ an toàn. Nhập **PIN bộ nhớ an toàn 6 chữ số** đã tạo trong Messenger vào hộp xác thực; lần sau dùng lại khóa đã lưu. Có thể đóng hộp thoại để tiếp tục nhận tin mới; muốn mở lại bước PIN sau khi đóng, kết nối lại Messenger. Không gửi PIN qua chat.
-- ChatHub không lưu PIN. Khóa truy cập lịch sử được lưu cùng phiên trong tệp DPAPI của Windows, theo đúng tài khoản. Lượt thử PIN chỉ được thực hiện khi bấm nút; lỗi không tự thử lại. Nếu Messenger báo hết lượt, dùng ứng dụng chính thức để xử lý. Nếu đăng ký thiết bị chưa được máy chủ xác nhận, ChatHub giữ trạng thái chờ và dừng đăng ký lặp.
-- Tên và ảnh đại diện Messenger được bổ sung khi có metadata, ảnh mới thay ảnh cũ trong danh sách, tiêu đề và người gửi. Nếu CDN lỗi, ứng dụng thử yêu cầu metadata mới một lần mỗi phiên. Đã bỏ nút tải ảnh thủ công. Giao diện giữ nguyên các phần tử ảnh/video/âm thanh đã tải khi cập nhật tin hoặc đổi thứ tự hội thoại, tránh nhấp nháy và tải lại ảnh không đổi.
-- Mở hội thoại để tự lấy phần gần đây. **Cuộn lên** để tự lấy tin cũ hơn, áp dụng cho chat riêng và nhóm trên Messenger/Zalo. Không có nút tải, chọn ngày hay nút về tin mới. Tin cũ ghép liền với phần đang xem và giữ vị trí đọc; cuộn xuống để xem phần mới hơn. Messenger mã hóa cần mở bộ nhớ an toàn trước. Mỗi trang tối đa 100 tin, cửa sổ đang đọc giữ tối đa 300 tin để hạn chế RAM; tin mới vẫn nhận vào bộ đệm riêng.
-- Danh sách hội thoại xếp theo thời điểm tin gửi hoặc nhận mới nhất. Tin trong hội thoại xếp từ cũ đến mới và có vạch phân ngày. Tải lịch sử cũ không đổi định danh hội thoại hoặc chuyển nhầm bản nháp.
-- Bản này không tự gửi tin thử, tự trả lời hoặc đọc phiên từ profile trình duyệt có sẵn. Chỉ nhận phiên Facebook trong cửa sổ riêng của ChatHub sau khi bạn bấm **Tôi đã đăng nhập**.
+## Architecture
 
-Nút **Đóng** trong hộp đăng nhập hủy luồng và đóng cửa sổ trình duyệt riêng. Đóng/kết nối lại ứng dụng yêu cầu connector thoát, sau đó dùng Job Object riêng để dừng cả cây tiến trình nếu cần. Profile tạm chỉ được xóa trong thư mục do lượt đăng nhập đó tạo. Nếu Windows còn giữ khóa tệp hoặc ứng dụng bị dừng đột ngột, thư mục tạm có thể còn lại trong thư mục dữ liệu riêng; việc dọn dẹp là có giới hạn, không cam kết xóa an toàn dữ liệu trên ổ đĩa.
+```mermaid
+flowchart LR
+    UI["Windows desktop UI"] <--> Core["Rust application core"]
+    Core <--> M["Messenger worker · Go"]
+    Core <--> Z["Zalo worker · Node.js"]
+    M <--> MS["Messenger"]
+    Z <--> ZS["Zalo"]
+    Core <--> Local["Local account data"]
+```
 
-Nếu từng gặp `browser_start`: bản mới chờ cầu nối sẵn sàng trong tối đa 25 giây, thử lại khi endpoint/WebSocket chưa sẵn sàng và chấp nhận Edge chuyển sang tiến trình con. Mã lỗi mới phân biệt `browser_missing` (thiếu trình duyệt), `browser_profile` (thư mục riêng), `browser_spawn` (khởi chạy), `browser_endpoint` (chưa có endpoint), `browser_bridge` (chưa kết nối được cầu nối), `browser_exit` (launcher đã kết thúc nhưng chưa có endpoint), `browser_handoff` (chuyển phiên) và `browser_shutdown` (chưa xác nhận đóng trình duyệt). Khi lỗi nghiêm trọng hoặc hủy đăng nhập, worker thoát để ứng dụng dừng cả cây trình duyệt riêng. Không suy ra lỗi mật khẩu từ mã `browser_start` cũ.
+The application core coordinates separate connector workers and presents a common conversation model. The local UI uses bounded message buffers and on-demand history pagination to reduce unnecessary memory and rendering overhead. The connectors are not official provider APIs.
 
-## Phạm vi và giới hạn
+| Directory | Purpose |
+| --- | --- |
+| `src/` | Rust desktop application and core state |
+| `workers/messenger/` | Messenger connector |
+| `workers/zalo/` | Zalo connector |
+| `tests/` | Fixture-based application and UI tests |
+| `docs/` | Technical notes, design history, and testing documentation |
 
-Đây là bản kiểm chứng kỹ thuật. Các sửa đổi mới được kiểm thử bằng fixture, chưa xác nhận khôi phục PIN hoặc ảnh bằng tài khoản thật trong lượt sửa này. Giao diện hiện có tìm kiếm, bộ lọc, ảnh đại diện khi nền tảng cung cấp và hỗ trợ hiển thị một số loại ảnh/nhãn dán/biểu cảm đã nhận; chưa có gọi thoại/video hoặc gửi đính kèm. Ảnh không tải được dùng ký tự đại diện. Ảnh mã hóa nhúng có giới hạn 512 KiB; tổng khung sự kiện quá lớn chuyển sang thông báo thay thế để không ngắt kết nối.
+## Privacy and security
 
-Lịch sử Messenger mã hóa chỉ lấy được dữ liệu có trong bản sao bộ nhớ an toàn, chỉ dùng định danh mã hóa đã xác nhận. Mỗi hội thoại chỉ thử khởi tạo một lần trong mỗi phiên đăng nhập; kết nối lại không khôi phục lặp. Lượt khởi tạo lấy tối đa 3 trang × 100 tin/hội thoại, có giới hạn 5 phút mỗi đợt. Khi cuộn, ứng dụng tiếp tục theo con trỏ trước/sau của máy chủ, tối đa 100 tin mỗi trang và 2 phút mỗi yêu cầu; không dừng cố định ở trang thứ ba. Nhóm/chat thường dùng task lịch sử của kênh hội thoại với giới hạn 30 giây. Giao diện giữ tối đa 300 tin gần đây/hội thoại và một cửa sổ lịch sử 300 tin đang xem, cộng một trang chờ 100 tin. Trang tải lỗi giữ nguyên phần đang xem; cuộn tiếp để thử lại sau khoảng nghỉ khi gặp lỗi tạm thời. Các tin chưa giải mã được hoặc chưa hỗ trợ được tổng hợp trong trạng thái; không cam kết khôi phục toàn bộ lịch sử. Nội dung lịch sử Messenger không lưu ra đĩa.
+ChatHub handles sensitive account and message data locally, but **local storage does not automatically mean secure storage**. The repository documents important limitations of its current development implementation. The exact behavior of the packaged release may differ:
 
-Zalo chỉ cho một listener giao thức web mỗi tài khoản: mở thêm Zalo Web có thể ngắt kết nối ChatHub, dù ChatHub không chạy trình duyệt. Danh sách ban đầu gồm tối đa 1.000 bạn và các nhóm máy chủ liệt kê, tải metadata theo lô 50. Lịch sử máy chủ và mỗi nhóm mở lần đầu vẫn khởi tạo một lần, nhận tin mới liên tục. Lượt đồng bộ điện thoại riêng sử dụng luồng chuyển bản sao v1 còn có trong Zalo PC, đọc định dạng SQLite 0/1, kiểm tra cấu trúc/số lượng/tài khoản và ánh xạ ID trước khi ghép chat riêng/nhóm. Khi cuộn, ghép các tin đọc được trong bản sao với trang máy chủ, tối đa 100 tin/lượt. Chưa hỗ trợ luồng sync-v2; chưa xác nhận máy chủ/tài khoản thực tế còn chấp nhận v1 hay giải mã được bản sao thật. Một số loại tin/ảnh/tệp chưa hiển thị đầy đủ; không khẳng định phục hồi toàn bộ lịch sử. Bản sao đã kiểm tra và ánh xạ ID được lưu trong thư mục dữ liệu riêng để mở lại mà không yêu cầu điện thoại đồng bộ lại. Nếu lượt trước lỗi/dở dang, ứng dụng báo chưa hoàn tất và không tự gửi lại. Xem `docs/zalo-phone-sync.md`.
+- Runtime data is stored separately from the repository, in `%LOCALAPPDATA%\ChatHub`.
+- Session files are protected with Windows DPAPI for the current user. ChatHub does not store the Messenger secure-storage PIN.
+- The Messenger device-key database is protected by Windows file permissions, **not encrypted at the database level**.
+- Experimental Zalo phone-history processing may temporarily leave decrypted files in the local data directory. A forced shutdown can leave residual files; deletion is not guaranteed to be a secure wipe.
+- Messenger message history is not persisted to disk by the current implementation. Local deletion does not necessarily revoke a session on the provider's servers.
+- Use only your own authorized account and data. Do not share session files, authentication material, private message histories, or unredacted logs. Revoke sessions using the official platform controls when necessary.
 
-Hai connector là không chính thức; có thể hỏng khi nền tảng đổi giao thức, bị thu hồi phiên hoặc hạn chế tài khoản. Messenger hỗ trợ phụ thuộc thư viện upstream và luồng xác minh của từng tài khoản. Nếu lỗi gửi hoặc mất mạng, bản nháp được giữ; ChatHub không tạo một lần gửi mới tự động. Thư viện Messenger có thể truyền lại cùng khung và cùng ID tin một lần khi ngắt mạng; chưa kiểm chứng cơ chế chống trùng của máy chủ bằng tài khoản thật. Tin có thể đã tới máy chủ trước khi mất xác nhận; kiểm tra hội thoại trước khi gửi lại. Mỗi nền tảng chỉ có một tin đang chờ xác nhận; Messenger và Zalo vẫn có thể xử lý đồng thời.
+No login sessions, cookies, private messages, phone backups, proprietary Zalo PC libraries, or compiled binaries belong in the public repository. Use synthetic fixtures when developing or reporting an issue. For additional filesystem protection, use Windows device or disk encryption.
 
-## Dữ liệu riêng
+## Current limitations
 
-Dữ liệu runtime ở `%LOCALAPPDATA%\ChatHub`, tách khỏi mã nguồn trên D:. Thư mục chỉ cấp quyền cho tài khoản Windows hiện tại và SYSTEM. Các tệp `.session` được Windows DPAPI mã hóa theo người dùng. Mã QR tạm xóa khi kết nối thành công hoặc thoát.
+- This is actively developed software with experimental integrations, not a stability or compatibility guarantee.
+- Encrypted Messenger history depends on the user's authorized secure-storage backup and account compatibility. Recent fixture tests do not establish full recovery with real accounts.
+- The experimental Zalo phone-history importer supports only the documented legacy transfer format, not the newer sync-v2 flow. Compatibility with actual accounts and backups is not guaranteed.
+- Messages that cannot be decoded or rendered may be omitted or shown as placeholders. Some media formats are not supported.
+- Services can change protocols, expire sessions, restrict accounts, or disconnect a connector. For missing messages or account issues, check the official service.
+- The app does not guarantee delivery after a network interruption. A send may have reached the server before an acknowledgement was lost.
+- Memory limits are bounded for normal rendering, but the prototype cannot guarantee avoidance of all out-of-memory errors.
 
-Bản sao lịch sử điện thoại Zalo đã giải mã nằm tạm trong thư mục riêng `zalo-phone-*` bên trong thư mục dữ liệu này để đọc tiếp khi cuộn; không được mã hóa lại bằng DPAPI. Đóng bình thường sẽ xóa bản sao tạm, nhưng tắt cưỡng bức có thể để lại dữ liệu. Không chia sẻ thư mục dữ liệu. Mở lại ứng dụng tạo phiên worker mới và một lượt khởi tạo mới; đây không phải nhập vĩnh viễn một lần cho mọi lần mở ứng dụng.
+See [Zalo phone history notes](docs/zalo-phone-sync.md) and [Messenger history and media notes](docs/messenger-photos-history.md) for more implementation context.
 
-**`messenger-keys.db` chứa khóa thiết bị mã hóa Messenger và được bảo vệ bằng quyền truy cập Windows, không được mã hóa ở cấp cơ sở dữ liệu.** Không chia sẻ hoặc đưa thư mục dữ liệu vào Git/bản sao công khai. Bảo vệ ổ đĩa bằng cơ chế mã hóa của Windows nếu cần bảo vệ trước truy cập ngoại tuyến.
+## Testing
 
-Đóng ứng dụng dừng các connector, không có tiến trình tự khởi động hoặc dịch vụ nền. Cửa sổ trình duyệt đăng nhập chỉ dùng lúc đăng nhập Messenger; WebView2 chỉ hiển thị giao diện ChatHub cục bộ. Phiên đã lưu có thể vẫn còn hiệu lực ở nền tảng; xóa dữ liệu cục bộ không đồng nghĩa thu hồi phiên từ phía Meta/Zalo. Có thể xem và thu hồi thiết bị trong ứng dụng chính thức.
+The repository includes fixture-based tests for the application and connectors, along with UI tests. These commands refer to the main-branch development checkout; use the matching v1.0.0 source package for release-specific verification. The build script is the reference for development environment configuration.
 
-## Biên dịch và kiểm thử
+```powershell
+# From the repository root
+cargo test --locked
+node --test workers/zalo/normalize.test.mjs
 
-Yêu cầu Rust MSVC + Windows build tools, Go (toolchain theo go.mod), GCC và Node.js/npm. Trong PowerShell chạy `./build.ps1`. Cache Go đặt trong `.cache` trên ổ D. Không bỏ qua lỗi kiểm thử. Các dependency được khóa phiên bản trong Cargo.lock, package-lock.json và go.sum; mã upstream tham khảo ở `research`.
+# Messenger worker
+Push-Location workers/messenger
+go test ./...
+Pop-Location
 
-Lệnh riêng: `cargo test --locked`; `node --test workers/zalo/normalize.test.mjs`; trong `workers/messenger`: `go test ./...` với môi trường cache như build.ps1.
+# UI tests (requires Playwright and Edge)
+node --test --test-isolation=none tests/ui.test.cjs
+```
 
-Kiểm thử giao diện: `node --test --test-isolation=none tests/ui.test.cjs` (cần Playwright và Edge; có thể đặt `CHATHUB_PLAYWRIGHT` trỏ tới module Playwright). Chỉ dùng dữ liệu giả, không đăng nhập hoặc gửi tin thật. Một bài trình duyệt thật Messenger là opt-in; fixture lifecycle Rust có một entry không chạy trực tiếp vì được hai bài vòng đời gọi riêng. Kết quả lượt sửa mới ghi trong `docs/messenger-photos-history.md`.
+If Playwright is installed in a separate location, set the optional `CHATHUB_PLAYWRIGHT` environment variable to its module path. When running Go tests, use the cache settings documented by the build script.
 
-## Giấy phép
+Default tests should use synthetic data and must not log in to or send messages from real accounts. Any explicitly opt-in integration tests require appropriate authorization and controlled test accounts. Tests have not been independently rerun as part of this documentation update.
 
-Mã prototype: AGPL-3.0-or-later, vì liên kết với mã Messenger AGPL. Xem LICENSE và THIRD_PARTY_NOTICES.md. Dữ liệu tài khoản và các bản sao tin nhắn không nằm trong repository.
+## Contributing
 
+ChatHub is still evolving. Contributions that improve usability, connector reliability, accessibility, performance, documentation, and safe local data handling are welcome for review.
 
-Giao diện chỉ nhận toàn bộ bộ đệm tin của hội thoại đang chọn; hội thoại khác gửi một tin xem trước. Tối đa một lượt đọc trạng thái giao diện chạy cùng lúc, có giới hạn chờ 10 giây. Điều này giảm dữ liệu cấp phát trong WebView2; không cam kết loại bỏ mọi lỗi thiếu bộ nhớ khi Windows đã gần giới hạn bộ nhớ cam kết.
+1. Check [existing issues](https://github.com/Quyen0305/ChatHub/issues) before opening a new one.
+2. Describe the problem, your Windows version, expected versus actual behavior, and steps to reproduce using synthetic data.
+3. For a code change, keep the scope focused, add or update relevant fixture tests, and explain any changes to data handling or connector behavior.
+4. Open a pull request with the test results and any known limitations.
+
+Never include real conversation content, login tokens, account keys, contact information, or unredacted screenshots in issues or pull requests. If you find a security issue involving personal data or credentials, avoid sharing exploit details publicly; first check the repository's [security page](https://github.com/Quyen0305/ChatHub/security).
+
+## Project branding
+
+<p align="center">
+  <img src="chathub-icon.png" alt="ChatHub project icon" width="144">
+</p>
+
+## License
+
+ChatHub's prototype code is distributed under the **GNU Affero General Public License, version 3 or later**. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the applicable license and third-party attribution.
+
+The names Messenger and Zalo belong to their respective owners. This project makes no claim of affiliation or endorsement.
+
+---
+
+## Tiếng Việt
+
+**ChatHub** là ứng dụng mã nguồn mở đang được phát triển cho Windows, giúp người dùng quản lý hội thoại Messenger và Zalo cá nhân trong một giao diện. Ứng dụng sử dụng Rust, các worker kết nối riêng biệt và lưu trữ dữ liệu theo thiết kế cục bộ.
+
+### Chức năng hiện tại
+
+- Danh sách hội thoại chung, tìm kiếm, bộ lọc, ảnh đại diện và phân nhóm theo ngày.
+- Đọc và gửi tin nhắn văn bản do người dùng chủ động thực hiện.
+- Tải lịch sử khi cuộn và hiển thị một số hình ảnh, nhãn dán, biểu cảm nhận được.
+- Giao diện WebView2 với giao diện native dự phòng.
+- Bản v1.0.0 có gọi thoại/video và chia sẻ màn hình ở mức thử nghiệm; chưa xác minh cuộc gọi thật giữa hai thiết bị.
+- Khôi phục lịch sử Messenger mã hóa và nhập lịch sử từ điện thoại Zalo ở mức thử nghiệm, tùy khả năng tương thích.
+
+### Tải xuống và cài đặt
+
+[Tải bản ChatHub v1.0.0 Portable](https://github.com/Quyen0305/ChatHub/releases/latest), giải nén toàn bộ vào thư mục có quyền ghi, giữ nguyên `bin/` và `workers/`, rồi chạy `ChatHub.exe`. Yêu cầu Windows 10/11 x64 và WebView2 Runtime; Windows N cần Media Feature Pack để gọi. Gói portable đã kèm Node.js, FFmpeg và bộ đọc VNG, không cần cài Zalo PC.
+
+Nếu muốn tự build đúng v1.0.0, sử dụng [gói mã nguồn riêng của bản phát hành](https://github.com/Quyen0305/ChatHub/releases/download/v2026.12.26-5-portable/ChatHub-Source-v1.0.0.zip). Nhánh main có thể khác gói này. Với mã nguồn trên main, cần Rust MSVC và Windows SDK / C++ Build Tools, Go theo `workers/messenger/go.mod`, GCC, Node.js 24+ và npm, và làm theo hướng dẫn của build script:
+
+```powershell
+git clone https://github.com/Quyen0305/ChatHub.git
+cd ChatHub
+.\build.ps1
+.\ChatHub.exe
+```
+
+### Lưu ý
+
+Đây là bản thử nghiệm sử dụng connector không chính thức, không phải sản phẩm của Meta hoặc Zalo. Chỉ kết nối tài khoản và dữ liệu bạn có quyền truy cập. Không dùng ứng dụng để vượt kiểm soát truy cập, gửi tin tự động hoặc thu thập dữ liệu của người khác. Gọi thoại/video và chia sẻ màn hình còn thử nghiệm; không bảo đảm gửi tệp đính kèm hoặc khôi phục toàn bộ lịch sử.
+
+Dữ liệu chạy được đặt tại `%LOCALAPPDATA%\ChatHub`, tách khỏi mã nguồn. Một số dữ liệu khóa và bản sao tạm không được mã hóa đầy đủ ở cấp tệp; không chia sẻ thư mục này, thông tin đăng nhập hoặc log chứa tin nhắn. Xem mục [Privacy and security](#privacy-and-security) để hiểu các giới hạn hiện tại.
+
+Để đóng góp, hãy tạo [issue](https://github.com/Quyen0305/ChatHub/issues) hoặc pull request kèm mô tả, dữ liệu giả lập và kết quả kiểm thử. Xem [giấy phép](LICENSE) và [ghi nhận thư viện bên thứ ba](THIRD_PARTY_NOTICES.md).
