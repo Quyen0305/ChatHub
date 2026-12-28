@@ -7109,11 +7109,16 @@ function saveAppearance() {
   });
 }
 
-function syncEffectsControls() {
-  const audible = effectsEnabled && effectLevel > 0;
+function syncSpeaker() {
+  const audible = onWelcome ? ambientEnabled() : effectsEnabled && effectLevel > 0;
   const rail = document.getElementById('btnFeedback');
   rail.setAttribute('aria-pressed', String(audible));
-  rail.title = (audible ? 'Tắt' : 'Bật') + ' âm thanh thao tác';
+  rail.title = (audible ? 'Tắt' : 'Bật') + (onWelcome ? ' nhạc nền và tiếng vịnh' : ' âm thanh thao tác');
+  rail.setAttribute('aria-label', rail.title);
+}
+function syncEffectsControls() {
+  const audible = effectsEnabled && effectLevel > 0;
+  syncSpeaker();
   document.getElementById('toggleEffects').setAttribute('aria-checked', String(audible));
   document.getElementById('effectsLevel').value = String(effectLevel);
   document.getElementById('effectsLevelText').value = effectLevel + '%';
@@ -7377,8 +7382,9 @@ let audioEngine=null;
 const decoded=new Map();
 const loading=new Set(),failed=new Set();
 let onWelcome = false;
+function ambientEnabled(){return ambienceOn && ambienceVolume > 0;}
 function shouldHearBay(){
-  return onWelcome && ambienceOn && ambienceVolume > 0 && !pageHidden()
+  return onWelcome && ambientEnabled() && !pageHidden()
     && !getCallsState().incoming && !getEffectiveActiveCall();
 }
 function paintSound(){
@@ -7386,12 +7392,14 @@ function paintSound(){
   songSelector.value=musicChoice;
   const title=songSelector.selectedOptions[0].textContent;
   const unavailable=failed.has(musicChoice);
+  const enabled=ambientEnabled();
+  syncSpeaker();
   ambientButton.dataset.playing=String(playing);
-  ambientButton.querySelector('.audio-caption').textContent=playing?(musicChoice==='sea'||unavailable?'Tiếng vịnh':title):unavailable?'Thiếu âm thanh':'Phát nhạc';
-  ambientButton.setAttribute('aria-pressed',String(playing));
-  ambientButton.title=(playing?'Tắt âm thanh · ':'Phát · ')+title;
+  ambientButton.querySelector('.audio-caption').textContent=!enabled?'Phát nhạc':playing?(musicChoice==='sea'||unavailable?'Tiếng vịnh':title):unavailable?'Thiếu âm thanh':title;
+  ambientButton.setAttribute('aria-pressed',String(enabled));
+  ambientButton.title=(enabled?'Tắt âm thanh · ':'Phát · ')+title;
   ambientButton.setAttribute('aria-label',ambientButton.title);
-  ambientToggle.setAttribute('aria-checked',String(ambienceOn&&ambienceVolume>0));
+  ambientToggle.setAttribute('aria-checked',String(enabled));
   ambientLevel.value=String(ambienceVolume);
   ambientOutput.value=ambienceVolume+'%';
 }
@@ -7466,24 +7474,26 @@ function syncBay(){
   }
   paintSound();
 }
-function setAmbient(on) {
-  ambienceOn=on;
-  if(on&&!ambienceVolume)ambienceVolume=38;
+function toggleAmbient() {
+  // Playback may still be loading or suspended when the user clicks.
+  ambienceOn=!ambientEnabled();
+  if(ambienceOn&&!ambienceVolume)ambienceVolume=38;
+  if(ambienceOn)failed.clear();
   syncBay();saveAppearance();
 }
 function selectSong(id){
   if(musicChoice !== 'sea' && musicChoice !== id) decoded.delete(musicChoice);
   failed.delete(id);
   musicChoice=id;
-  setAmbient(true);
+  syncBay();saveAppearance();
 }
 nextSong.addEventListener('click',()=>{
   const options=songSelector.options;
   selectSong(options[(songSelector.selectedIndex+1)%options.length].value);
 });
 songSelector.addEventListener('change',()=>selectSong(songSelector.value));
-ambientButton.addEventListener('click',()=>setAmbient(ambientButton.dataset.playing!=='true'));
-ambientToggle.addEventListener('click',()=>setAmbient(!ambienceOn));
+ambientButton.addEventListener('click',toggleAmbient);
+ambientToggle.addEventListener('click',toggleAmbient);
 ambientLevel.addEventListener('input',()=>{
   ambienceVolume=ambientLevel.valueAsNumber;
   ambienceOn=ambienceVolume>0;
@@ -12856,7 +12866,7 @@ document.getElementById('brandMark').addEventListener('keydown', e=>{
 installSelector(document.querySelector('.rail-nav'),true);
 installSelector(document.getElementById('threadFilters'),false);
 installSwitchDrag(document.getElementById('settingsPopover'));
-document.getElementById('btnFeedback').addEventListener('click', toggleEffects);
+document.getElementById('btnFeedback').addEventListener('click', () => onWelcome ? toggleAmbient() : toggleEffects());
 document.getElementById('toggleEffects').addEventListener('click', toggleEffects);
 document.getElementById('toggleMotion').addEventListener('click', () => {
   reduceMotion = !reduceMotion;

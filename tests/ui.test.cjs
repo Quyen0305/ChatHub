@@ -257,13 +257,44 @@ test('the pointer light follows motion in chat and the reduced-rate scenery stop
   } finally { await tab.close(); }
 });
 
+test('welcome speaker and music button mute both tracks even during loading',async()=>{
+  const tab=await browser.newPage();
+  let release;
+  const loading=new Promise(resolve=>{release=resolve;});
+  await tab.route(/\.mp3(\?|$)/,async route=>{await loading;await route.continue();});
+  try {
+    await tab.goto(base);
+    await tab.waitForFunction(()=>loading.size===2);
+    await tab.locator('#bayAudio').click();
+    release();
+    await tab.waitForFunction(()=>!loading.size);
+    assert.deepEqual(await tab.evaluate(()=>[ambienceOn,!!musicNode,!!bayNode]),[false,false,false]);
+    assert.equal(await tab.locator('#btnFeedback').getAttribute('aria-pressed'),'false');
+    await tab.locator('#btnFeedback').click();
+    await tab.waitForFunction(()=>musicNode && bayNode && audioEngine.state==='running');
+    await tab.evaluate(()=>{
+      window.endedTracks=0;
+      for(const node of [musicNode,bayNode])node.addEventListener('ended',()=>window.endedTracks++);
+    });
+    await tab.locator('#btnFeedback').click();
+    await tab.waitForFunction(()=>window.endedTracks===2);
+    await tab.locator('#nextSong').click();
+    assert.equal(await tab.locator('#bayAudio').getAttribute('aria-pressed'),'false');
+    assert.equal(await tab.locator('#bayToggle').getAttribute('aria-checked'),'false');
+    await tab.reload();
+    assert.deepEqual(await tab.evaluate(()=>[ambienceOn,!!musicNode,!!bayNode,effectsEnabled,soundEnabled]),[false,false,false,true,true]);
+    await tab.locator('.arrival-demo').click();
+    assert.equal(await tab.locator('#btnFeedback').getAttribute('aria-pressed'),'true');
+  } finally {release();await tab.close();}
+});
+
 test('interaction volume and mute persist separately from notification audio',async()=>{
   const tab=await browser.newPage();
   try {
     await tab.goto(base);
     await tab.locator('#btnSettings').click();
     await tab.locator('#effectsLevel').press('Home');
-    assert.equal(await tab.locator('#btnFeedback').getAttribute('aria-pressed'),'false');
+    assert.equal(await tab.locator('#toggleEffects').getAttribute('aria-checked'),'false');
     await tab.locator('#effectsLevel').press('ArrowRight');
     assert.equal(await tab.locator('#effectsLevelText').textContent(),'5%');
     await tab.locator('#toggleEffects').click();
