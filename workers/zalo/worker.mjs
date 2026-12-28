@@ -5,6 +5,7 @@ import { join, resolve, sep } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
   normalizeMessage,
+  quoteForSend,
   normalizeMuteList,
   normalizeReactions,
   normalizeUndo,
@@ -290,6 +291,13 @@ const names = new Map();
 const avatars = new Map();
 const covers = new Map();
 const recentSeenParams = new Map();
+const recentReplySources = new Map();
+function resolveQuote(command) {
+  if (!command.quote) return undefined;
+  const { thread_id: thread, thread_type: type, quote: { id } } = command;
+  const source = messageStore?.getMessage(thread, type, id) || recentReplySources.get(`${type}:${thread}:${id}`);
+  return quoteForSend(command, source);
+}
 const lastActiveTimes = new Map();
 const latestThreadTs = new Map();
 const pendingUsers = new Set();
@@ -340,6 +348,7 @@ function resetCaches() {
   avatars.clear();
   covers.clear();
   recentSeenParams.clear();
+  recentReplySources.clear();
   lastActiveTimes.clear();
   latestThreadTs.clear();
   pendingUsers.clear();
@@ -507,6 +516,7 @@ function handleMessageEvent(message, historical = false, page = {}, { skipCacheW
       };
       photos?.forget(undo);
       recentSeenParams.delete(`${undo.thread_type}:${undo.thread_id}:${undo.id}`);
+      recentReplySources.delete(`${undo.thread_type}:${undo.thread_id}:${undo.id}`);
     }
     if (page.request_id?.startsWith('media-')) {
       const normalized = normalizeMessage(messageStore?.recalledCopy(message) || message);
@@ -527,6 +537,10 @@ function handleMessageEvent(message, historical = false, page = {}, { skipCacheW
           normalized = normalizeMessage(recalled);
         }
       });
+    }
+    // Phone archive rows may be visible without being written to the live store.
+    if ((!messageStore || skipCacheWrite) && message.data.msgType !== 'chat.undo') {
+      boundedSet(recentReplySources, `${normalized.thread_type}:${normalized.thread_id}:${normalized.id}`, message, 300);
     }
     Object.assign(normalized, page);
     if (historical) normalized.historical = true;
@@ -1364,8 +1378,10 @@ async function handle(command) {
       validateAccount(command, account);
       const threadType = Number(command.thread_type) || 0;
       const caption = typeof command.text === 'string' ? command.text : '';
+      const quote = resolveQuote(command);
+      if (quote && !caption.trim()) throw new Error('Zalo replies require text');
       const result = await withDeadline(
-        () => api.sendMessage({ msg: caption, attachments: [filePath] }, command.thread_id, threadType),
+        () => api.sendMessage({ msg: caption, attachments: [filePath], quote }, command.thread_id, threadType),
         90_000
       );
       const id = result?.message?.msgId || result?.attachment?.[0]?.msgId;
@@ -1399,7 +1415,9 @@ async function handle(command) {
       validateSend(command);
       if (!api) throw new Error('Offline');
       validateAccount(command, account);
-      const result = await withDeadline(() => api.sendMessage(command.text, command.thread_id, command.thread_type), 60_000);
+      const quote = resolveQuote(command);
+      const body = quote ? { msg: command.text, quote } : command.text;
+      const result = await withDeadline(() => api.sendMessage(body, command.thread_id, command.thread_type), 60_000);
       const id = result?.message?.msgId;
       if (!id || String(id) === '0') throw new Error('No confirmation');
       saveCache(() =>
@@ -1414,6 +1432,10 @@ async function handle(command) {
               ts: Date.now(),
               msgType: 'webchat',
               content: command.text,
+              quote: quote && {
+                globalMsgId: quote.msgId, cliMsgId: quote.cliMsgId, ownerId: quote.uidFrom,
+                fromD: command.quote.sender, msg: command.quote.text,
+              },
               dName: '',
             },
           },

@@ -690,6 +690,69 @@ test('older saved gallery media appears while the network scan is still pending'
   } finally {await tab.close();}
 });
 
+test('replies preserve drafts, stay in their own thread, and send only text plus the original ID',async()=>{
+  const tab=await browser.newPage({reducedMotion:'reduce'});
+  const sent=[];
+  await tab.route('**/api/action',route=>{
+    const body=route.request().postDataJSON();
+    if(body.action==='send')sent.push(body);
+    return route.fulfill({json:{ok:body.action!=='send'||sent.length!==1}});
+  });
+  try {
+    await tab.goto(base);
+    await tab.evaluate(f=>{state=f;selectedKey=threadKey(f.threads[0]);renderUI(true);},fixture);
+    const input=tab.locator('#composeInput');
+    const preview=tab.locator('#replyPreview');
+    const row=tab.locator('[data-msg-id=middle].msg-row');
+    const reply=async()=>{await row.hover();await row.locator('[data-action=quote-msg]').click();};
+    await input.fill('hehehe');
+    await reply();
+    assert.equal(await input.inputValue(),'hehehe');
+    assert.equal(await preview.locator('span').textContent(),'Tin sáng nay');
+    await input.press('Escape');
+    assert.ok(await preview.isHidden());
+    await reply();
+    await tab.locator('#cancelReply').click();
+    assert.ok(await preview.isHidden());
+    await reply();
+    await tab.evaluate(()=>selectThread('zalo:fixture:43'));
+    assert.ok(await preview.isHidden());
+    await tab.evaluate(()=>selectThread('messenger:fixture:42'));
+    assert.ok(await preview.isVisible());
+    await tab.locator('#sendBtn').click();
+    await tab.waitForFunction(()=>document.getElementById('composeInput').value==='hehehe');
+    assert.ok(await preview.isVisible());
+    await tab.locator('#sendBtn').click();
+    await preview.waitFor({state:'hidden'});
+    assert.deepEqual(sent.map(s=>[s.text,s.reply_to]),[['hehehe','middle'],['hehehe','middle']]);
+    assert.equal(await input.inputValue(),'');
+  } finally {await tab.close();}
+});
+
+test('native and older replies render a separate safe quote without changing ordinary text',async()=>{
+  await page.reload();await loadFixture();
+  await page.evaluate(()=>{
+    state.threads[0].messages=[
+      {id:'src',sender:'An',text:'hehehe',timestamp:100},
+      {id:'legacy',own:true,text:'> hehehe\nhehehe',timestamp:200},
+      {id:'normal',own:true,text:'> x\nnguyên văn',timestamp:300},
+      {id:'native',own:true,text:'answer',quote:{id:'src'},timestamp:400},
+      {id:'remote',sender:'An',text:'ok',quote:{id:'missing',sender:'<b>Test</b>',text:'<img src=x>'},timestamp:500}
+    ];
+    renderUI(true);
+  });
+  const row=id=>page.locator('.msg-row[data-msg-id='+id+']');
+  for(const id of ['legacy','native']){
+    assert.equal(await row(id).locator('.reply-card strong').textContent(),'An');
+    assert.equal(await row(id).locator('.reply-card span').textContent(),'hehehe');
+    assert.equal(await row(id).locator('.bubble-text').textContent(),id==='legacy'?'hehehe':'answer');
+  }
+  assert.equal(await row('normal').locator('.reply-card').count(),0);
+  assert.equal(await row('normal').locator('.bubble-text').textContent(),'> x\nnguyên văn');
+  assert.equal(await row('remote').locator('.reply-card img,.reply-card b').count(),0);
+  assert.equal(await row('remote').locator('.reply-card span').textContent(),'<img src=x>');
+});
+
 test('long chats preserve the reading position and expose actions on older messages',async()=>{
   const tab=await browser.newPage({viewport:{width:1280,height:780},reducedMotion:'reduce'});
   try {
@@ -715,7 +778,8 @@ test('long chats preserve the reading position and expose actions on older messa
     await tab.waitForFunction(()=>!suppressHistoryScroll);
     assert.ok(Math.abs((await row.boundingBox()).y-before.y)<=2);
     await row.locator('[data-action=quote-msg]').click();
-    assert.equal(await tab.locator('#composeInput').inputValue(),'> Tin 108\n');
+    assert.equal(await tab.locator('#composeInput').inputValue(),'');
+    assert.equal(await tab.locator('#replyPreview span').textContent(),'Tin 108');
     await tab.locator('#jumpLatestBtn').click();
     await tab.waitForFunction(()=>chatViewportEl.scrollHeight-chatViewportEl.clientHeight-chatViewportEl.scrollTop<3);
     assert.equal(await tab.locator('.bubble-text').last().textContent(),'Tin mới');

@@ -5459,6 +5459,20 @@ body:not(.welcome) .panorama {visibility:hidden;transition:visibility 0s .6s;}
 .msg-row:not(.err) .bubble {box-shadow:0 3px 12px #041f2b0e,inset 0 1px 1px #fff8;}
 .msg-row.outgoing:not(.err) .bubble {box-shadow:inset 0 1px 1px #FFFFFF59,0 4px 12px #0629311c;}
 .bubble-text {font-size:14px;line-height:1.5;letter-spacing:-.016em;}
+.reply-card {min-width:0;padding:6px 10px;border-inline-start:3px solid #168479;border-radius:5px 10px 10px 5px;
+  background:var(--selection);font-size:12px;line-height:1.45;text-align:left;}
+.reply-card strong,.reply-card span {display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.reply-card strong {font-weight:600;}
+.reply-card span {opacity:.88;}
+.bubble .reply-card {max-width:min(285px,40vw);margin:1px 0 6px;}
+.bubble:is(.has-photo,.has-link-card) .reply-card {margin:8px 10px;}
+.outgoing:not(.err) .reply-card {background:#00212d40;border-color:#acfaed;color:white;}
+#replyPreview {display:flex;align-items:center;gap:6px;margin:0 0 5px;padding:6px;border-radius:14px;
+  background:var(--bg-composer);color:var(--ch-ink);box-shadow:var(--prism);}
+#replyPreview[hidden] {display:none;}
+#replyPreview .reply-card {flex:1;}
+#cancelReply {height:30px;width:30px;flex:none;border:0;border-radius:50%;font-size:21px;color:inherit;background:transparent;cursor:pointer;}
+#cancelReply:hover {background:var(--control);}
 .bubble-meta {font-size:10.5px;}
 .msg-row.outgoing .bubble-meta {color:#ffffffeb;}
 .msg-row.msg-enter {animation:sendIn 340ms var(--ease-out);}
@@ -6400,6 +6414,10 @@ body.welcome .arrival-copy.home-card {width:clamp(390px,35vw,500px);padding:clam
 
     <div class="chat-typing" id="chatTyping" role="status" hidden><span class="typing-dots" aria-hidden="true"><i></i><i></i><i></i></span><span id="chatTypingText"></span></div>
     <footer class="composer-bar" id="composerBar">
+      <div id="replyPreview" hidden>
+        <div class="reply-card" role="status"><strong></strong><span></span></div>
+        <button type="button" id="cancelReply" title="Hủy trả lời (Esc)" aria-label="Hủy trả lời">×</button>
+      </div>
       <div class="attachment-tray" id="attachmentTray" hidden></div>
       <div class="composer-card disabled" id="composerWrap">
         <input type="file" id="attachFileInput" multiple hidden>
@@ -7023,6 +7041,7 @@ const historyRequests = new Map();
 const openedHistory = new Set();
 let historyGapKey = '';
 const draftsByKey = new Map();
+const replyDrafts = new Map();
 const dirtyDraftKeys = new Set();
 let lastKnownSelectedTailId = '';
 let lastKnownSelectedTailTs = 0;
@@ -10794,15 +10813,59 @@ async function copyText(text) {
   showToast('✓ Đã sao chép tin nhắn vào bộ nhớ tạm');
 }
 
+function replySnippet(m) {
+  const text = String(m.text || '').replace(/\s+/g, ' ').trim();
+  const file = m.attachments?.[0];
+  return text.slice(0,200) || file?.name || (file ? '[Tệp đính kèm]' : 'Tin nhắn gốc chưa tải');
+}
+function canReply(m) {
+  return m.id && !m.call && m.text !== '[Tin nhắn đã được thu hồi]' &&
+    !['Đang gửi','Chưa xác nhận gửi'].includes(m.status);
+}
+function replyLabel(m,thread) {
+  if(m.own || (m.sender_id && m.sender_id===thread.account_id))return 'Bạn';
+  return m.sender || m.sender_id ? displaySenderName(m,thread) : 'Tin nhắn gốc';
+}
+function renderReplyPreview() {
+  const draft=replyDrafts.get(selectedKey);
+  const preview=document.getElementById('replyPreview');
+  preview.hidden=!draft;
+  const title=draft ? 'Đang trả lời '+draft.sender : '';
+  const body=draft?.text || '';
+  const label=preview.querySelector('strong'), snippet=preview.querySelector('span');
+  if(label.textContent!==title)label.textContent=title;
+  if(snippet.textContent!==body)snippet.textContent=body;
+}
+function cancelReply() {
+  replyDrafts.delete(selectedKey);
+  renderReplyPreview();
+  document.getElementById('composeInput').focus();
+}
+document.getElementById('cancelReply').addEventListener('click',cancelReply);
 function quoteMessageToComposer(m) {
-  const compose = document.getElementById('composeInput');
-  if (!compose || compose.disabled) return;
-  const snippet = String(m.text || '').replace(/\s+/g, ' ').trim().slice(0, 140);
-  if (!snippet) return;
-  compose.value = `> ${snippet}\n` + compose.value;
-  compose.dispatchEvent(new Event('input'));
+  const compose=document.getElementById('composeInput');
+  const thread=activeThreads().find(t=>threadKey(t)===selectedKey);
+  if (!thread || compose.disabled || !canReply(m)) return;
+  replyDrafts.set(selectedKey,{id:String(m.id),sender:replyLabel(m,thread),sender_id:m.sender_id,
+    own:m.own,text:replySnippet(m)});
+  renderReplyPreview();
   compose.focus();
-  compose.setSelectionRange(compose.value.length, compose.value.length);
+}
+
+function replyParts(m, messages, index) {
+  const text=String(m.text ?? '');
+  if (m.quote || !m.own || !text.startsWith('> ')) return {text, quote:m.quote};
+  // Only reinterpret the old composer prefix when an earlier message matches it.
+  const match=/^> ([^\r\n]{1,140})\r?\n([\s\S]+)$/.exec(text);
+  if (match) {
+    for (let i=index-1;i>=0;i--) {
+      const source=messages[i];
+      if (String(source.text || '').replace(/\s+/g,' ').trim().slice(0,140)===match[1]) {
+        return {text:match[2],quote:source};
+      }
+    }
+  }
+  return {text};
 }
 
 function formatFileSize(bytes) {
@@ -11432,7 +11495,7 @@ async function initiateCall(mode, extra = null) {
   }
 }
 
-async function sendMessage(overrideText = null) {
+async function sendMessage(overrideText = null, retryQuote = null) {
   flushDraftSync();
   const threads = activeThreads();
   const idx = threads.findIndex(x => threadKey(x) === selectedKey);
@@ -11449,7 +11512,21 @@ async function sendMessage(overrideText = null) {
   }
   if (uploadingAttachments) return;
 
-  if (t.history?.active) showLatestHistory();
+  const sendKey = selectedKey;
+  const quote = isRetry ? retryQuote : replyDrafts.get(sendKey);
+  if (quote && hasFiles && t.platform==='zalo' && !text.trim()) {
+    showToast('Thêm lời trả lời khi gửi kèm tệp trên Zalo.', 'error');
+    compose.focus();
+    return;
+  }
+  const inHistory = Boolean(t.history?.active);
+  function accepted() {
+    if (quote && !isRetry && replyDrafts.get(sendKey)===quote) {
+      replyDrafts.delete(sendKey);
+      renderReplyPreview();
+    }
+    if (inHistory && selectedKey===sendKey) showLatestHistory();
+  }
 
   if (demoMode && (!state.threads || state.threads.length === 0)) {
     for(const att of pendingAttachments)if(att.previewUrl)previewPhotos.add(att.previewUrl);
@@ -11464,6 +11541,7 @@ async function sendMessage(overrideText = null) {
     t.messages.push({
       id: 'demo-' + Date.now(),
       sender: 'Bạn',
+      quote,
       text: text || (hasFiles ? (pendingAttachments[0].isImage ? '[Hình ảnh]' : '[Tệp đính kèm]') : ''),
       own: true,
       timestamp: Date.now(),
@@ -11481,12 +11559,12 @@ async function sendMessage(overrideText = null) {
       autoResizeCompose();
       updateCharCount();
     }
+    accepted();
     renderUI(true);
     showSendFeedback(selectedKey);
     return;
   }
 
-  const sendKey = selectedKey;
   if (hasFiles) {
     const batch = [...pendingAttachments];
     const caption = text.trim();
@@ -11512,6 +11590,7 @@ async function sendMessage(overrideText = null) {
           mime: att.mime || 'application/octet-stream',
           caption: i === 0 ? caption : ''
         });
+        if (i===0 && quote) qs.set('reply_to',quote.id);
         const res = await fetch('/api/upload?' + qs.toString(), {
           method: 'POST',
           headers: {
@@ -11527,6 +11606,7 @@ async function sendMessage(overrideText = null) {
           lastError = (data && data.error) || `Không gửi được tệp "${att.name}".`;
           break;
         }
+        if (i===0) accepted();
         if (att.previewUrl) {
           try { URL.revokeObjectURL(att.previewUrl); } catch (_) {}
         }
@@ -11567,8 +11647,11 @@ async function sendMessage(overrideText = null) {
     autoResizeCompose();
     updateCharCount();
   }
-  const res = await apiPost({ action: 'send', index: idx, key: sendKey, text });
-  if (res.ok) showSendFeedback(sendKey);
+  const res = await apiPost({ action: 'send', index: idx, key: sendKey, text, reply_to:quote?.id });
+  if (res.ok) {
+    accepted();
+    showSendFeedback(sendKey);
+  }
   if (!res.ok && (!draftsByKey.get(sendKey) || draftsByKey.get(sendKey) === text)) {
     draftsByKey.set(sendKey, text);
     if (selectedKey === sendKey && !compose.value) {
@@ -12075,6 +12158,9 @@ function reconcileIncomingState(nextState) {
       const failed = ordered.find(m => m.own && m.status === 'Chưa xác nhận gửi' && !restoredFailedMsgIds.has(m.id));
       if (failed) {
         restoredFailedMsgIds.add(failed.id);
+        if (failed.quote && failed.text===t.draft && !replyDrafts.has(key)) {
+          replyDrafts.set(key,{...failed.quote,sender:replyLabel(failed.quote,t)});
+        }
         draftsByKey.set(key, t.draft);
         const comp = document.getElementById('composeInput');
         comp.value = t.draft;
@@ -12412,6 +12498,7 @@ function renderUI(forceScrollBottom = false) {
 
   headerEl.parentElement.classList.toggle('no-thread', onWelcome);
   document.getElementById('composerBar').hidden = !selectedThread;
+  renderReplyPreview();
   if (!selectedThread) {
     lastRenderedMessages = [];
     lastRenderedThreadKey = '';
@@ -12565,6 +12652,10 @@ function renderUI(forceScrollBottom = false) {
         }
         displayMsgs.push(m);
       }
+      const originals = new Map();
+      if (displayMsgs.some(m=>m.quote?.id)) {
+        for (const m of displayMsgs) if(m.id) originals.set(String(m.id),m);
+      }
       for (let i = 0; i < displayMsgs.length; i++) {
         const m = displayMsgs[i];
         const prev = i > 0 ? displayMsgs[i - 1] : null;
@@ -12608,7 +12699,9 @@ function renderUI(forceScrollBottom = false) {
         const hasLinkCard = !hasPhoto && atts.some(a => a.kind === 'link');
         const callHtml = renderCallLogCard(m);
         const hasCall = Boolean(callHtml);
-        const msgText = String(m.text ?? '');
+        const {text:msgText,quote} = replyParts(m,displayMsgs,i);
+        const source = quote && (originals.get(String(quote.id)) || quote);
+        const quoteHtml = source ? `<div class="reply-card" data-render-key="quote"><strong>${escapeHtml(replyLabel(source,selectedThread))}</strong><span>${escapeHtml(replySnippet(source))}</span></div>` : '';
         const linkAtt = hasLinkCard ? atts.find(a => a.kind === 'link') : null;
         const linkDuplicatesText = Boolean(
           linkAtt && (
@@ -12638,6 +12731,7 @@ function renderUI(forceScrollBottom = false) {
             <div class="bubble-shell" data-render-key="bshell">
               <div class="bubble ${hasPhoto ? 'has-photo' : hasLinkCard ? 'has-link-card' : ''}" data-render-key="bub">
                 ${(!m.own && !samePrev && groupChat) ? `<div class="bubble-sender" data-render-key="sender" style="color:${avatarColor(senderName)}">${escapeHtml(senderName)}</div>` : ''}
+                ${quoteHtml}
                 ${callHtml}
                 ${renderAttachments(m, hasPhoto ? timeStr : '')}
                 ${!hidePlaceholderText ? `<div class="bubble-text ${bigEmoji ? 'big-emoji' : ''}" data-render-key="text">${linkifyText(msgText)}</div>` : ''}
@@ -12645,9 +12739,9 @@ function renderUI(forceScrollBottom = false) {
                 ${isErr ? `<button type="button" class="retry-send-btn" data-render-key="retry" data-action="retry-send" data-msg-id="${msgIdAttr}">Gửi lại</button>` : ''}
                 ${showFooter ? `<div class="bubble-footer" data-render-key="footer">${reactsHtml}${showFooterMeta && (timeStr || statusHtml) ? `<div class="bubble-meta">${timeStr ? `<span>${escapeHtml(timeStr)}</span>` : ''}${statusHtml}</div>` : ''}</div>` : ''}
               </div>
-              ${msgText ? `<div class="bubble-actions" data-render-key="acts">
-                <button type="button" class="bubble-act-btn" data-action="copy-msg" data-msg-id="${msgIdAttr}" title="Sao chép nội dung tin nhắn">${SVG_COPY}<span>Sao chép</span></button>
-                <button type="button" class="bubble-act-btn" data-action="quote-msg" data-msg-id="${msgIdAttr}" aria-label="Trích dẫn vào khung soạn tin" title="Trích dẫn">${SVG_QUOTE}</button>
+              ${msgText || canReply(m) ? `<div class="bubble-actions" data-render-key="acts">
+                ${msgText ? `<button type="button" class="bubble-act-btn" data-action="copy-msg" data-msg-id="${msgIdAttr}" title="Sao chép nội dung tin nhắn">${SVG_COPY}<span>Sao chép</span></button>` : ''}
+                ${canReply(m) ? `<button type="button" class="bubble-act-btn" data-action="quote-msg" data-msg-id="${msgIdAttr}" aria-label="Trả lời tin nhắn" title="Trả lời">${SVG_QUOTE}</button>` : ''}
               </div>` : ''}
             </div>
           </div>
@@ -12838,6 +12932,7 @@ function toggleDemo() {
   updateSearchIndicators();
   playFeedback('panel');
   demoMode = !demoMode;
+  replyDrafts.clear();
   homeOpen = !demoMode && params.get('home') === '1';
   waitingForRecent = false;
   homeReturnKey = '';
@@ -13027,6 +13122,9 @@ settingsPop.addEventListener('click', async (e) => {
           callP2pCid = '';
           callP2pStatusText = '';
           callP2pConnectedAt = 0;
+        }
+        for (const key of replyDrafts.keys()) {
+          if (targets(key.split(':')[0])) replyDrafts.delete(key);
         }
         for (const key of draftsByKey.keys()) {
           if (targets(key.split(':')[0])) {
@@ -13407,9 +13505,9 @@ chatViewportEl.addEventListener('click', (e) => {
     const id = actEl.dataset.msgId;
     const msg = lastRenderedMessages.find((m, idx) => String(m.id || `idx-${idx}`) === id);
     if (!msg) return;
-    if (action === 'copy-msg') copyText(msg.text || '');
+    if (action === 'copy-msg') copyText(replyParts(msg,lastRenderedMessages,lastRenderedMessages.indexOf(msg)).text);
     else if (action === 'quote-msg') quoteMessageToComposer(msg);
-    else if (action === 'retry-send') sendMessage(msg.text || '');
+    else if (action === 'retry-send') sendMessage(msg.text || '',msg.quote);
   }
 });
 
@@ -13897,6 +13995,7 @@ window.addEventListener('keydown', (e) => {
       else hideActiveCall();
     } else if (!settingsPop.hidden) toggleSettingsPopover(false);
     else if (homeOpen) continueChat();
+    else if (replyDrafts.has(selectedKey)) cancelReply();
     else if (document.activeElement === document.getElementById('searchInput') && searchQuery) clearSearch();
     else if (galleryExpanded) { galleryExpanded = false; renderUI(); }
     else if (isDrawerOpen(Boolean(selectedKey))) { dockDrawer(false);document.getElementById('btnToggleDrawer')?.focus(); }

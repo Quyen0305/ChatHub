@@ -191,7 +191,7 @@ func buildE2EEAttachmentMessage(
 func validateSendAttachment(c command) (int64, string, error) {
 	id, err := strconv.ParseInt(c.ThreadID, 10, 64)
 	reqID := firstNonempty(c.ClientID, c.RequestID)
-	if err != nil || id <= 0 || reqID == "" || strings.TrimSpace(c.FilePath) == "" {
+	if err != nil || id <= 0 || reqID == "" || strings.TrimSpace(c.FilePath) == "" || !c.Quote.valid() {
 		return 0, reqID, errors.New("invalid attachment request")
 	}
 	return id, reqID, nil
@@ -308,7 +308,7 @@ func (w *worker) sendAttachment(c command) {
 		}
 		otid := methods.GenerateEpochID()
 		messageID := strconv.FormatInt(otid, 10)
-		waMeta := &waMsgApplication.MessageApplication_Metadata{}
+		waMeta := c.Quote.encryptedMetadata()
 		chatJID := waTypes.JID{User: c.ThreadID, Server: server}
 		resp, sendErr := e2ee.SendFBMessage(ctx, chatJID, waMsg, waMeta, whatsmeow.SendRequestExtra{ID: messageID})
 		if sendErr != nil {
@@ -352,6 +352,7 @@ func (w *worker) sendAttachment(c command) {
 			Otid:            otid,
 			SendType:        table.MEDIA,
 			AttachmentFBIds: []int64{fbID},
+			ReplyMetaData:   c.Quote.plainReply(),
 			Text:            caption,
 			Source:          65536,
 			SyncGroup:       1,

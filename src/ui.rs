@@ -1138,6 +1138,7 @@ struct UploadAttachmentRequest {
     filename: String,
     mime: String,
     caption: String,
+    reply_to: String,
 }
 
 enum UiRequestKind {
@@ -2060,6 +2061,7 @@ fn handle_http_client(
         let caption = parse_query_param(target, "caption")
             .map(percent_decode_query)
             .unwrap_or_default();
+        let reply_to = parse_query_param(target, "reply_to").map(percent_decode_query).unwrap_or_default();
 
         let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(15)));
         let uploads_dir = data_dir.join("uploads");
@@ -2117,6 +2119,7 @@ fn handle_http_client(
                     filename: safe_name,
                     mime,
                     caption,
+                    reply_to,
                 }),
                 reply: reply_tx,
             })
@@ -3698,7 +3701,7 @@ fn save_inbox(path: &Path, model: &Model, account: &str) -> io::Result<()> {
             if !append(json!({"event":"message","account_id":account,"thread_id":t.id,
                 "thread_type":t.kind,"id":m.id,"sender_id":m.sender_id,"sender":m.sender,
                 "sender_avatar":m.sender_avatar,"own":m.own,"timestamp":m.timestamp,
-                "text":m.text,"attachments":attachments,"recalled_text":m.recalled_text,
+                "text":m.text,"attachments":attachments,"recalled_text":m.recalled_text,"quote":m.quote,
                 "call":m.call.as_ref().map(|c| json!({"mode":c.mode,"state":c.state,
                     "duration_sec":c.duration_sec,"paired":c.paired}))}))? { break; }
         }
@@ -5076,7 +5079,8 @@ impl App {
                 };
                 self.selected = Some(idx);
                 let txt = payload["text"].as_str().unwrap_or("");
-                self.send_text(idx, txt).map(|()| ActionOutcome::default())
+                let reply_to = payload["reply_to"].as_str().unwrap_or_default();
+                self.send_text(idx, txt, reply_to).map(|()| ActionOutcome::default())
             }
             "auth_submit" => {
                 if !self.auth.open || payload["seq"].as_u64() != Some(self.auth.seq) {
@@ -5541,6 +5545,11 @@ impl App {
             return Err(msg.to_owned());
         }
         self.request += 1;
+        let quote = self.model.threads[idx].reply_quote(&req.reply_to).inspect_err(|_| cleanup_file(&req.file_path))?;
+        if platform == "zalo" && quote.is_some() && req.caption.trim().is_empty() {
+            cleanup_file(&req.file_path);
+            return Err("Thêm lời trả lời khi gửi kèm tệp trên Zalo.".to_owned());
+        }
         let client_id = format!("upload-{}-{}", std::process::id(), self.request);
         let kind = classify_attachment_kind(&req.mime, &req.filename);
         let attachment = Attachment {
@@ -5552,7 +5561,7 @@ impl App {
         };
         if let Err(err) = self
             .model
-            .queue_attachment(idx, &client_id, &req.caption, attachment)
+            .queue_attachment(idx, &client_id, &req.caption, attachment, quote.clone())
         {
             cleanup_file(&req.file_path);
             self.set_banner(err);
@@ -5568,6 +5577,7 @@ impl App {
             "filename": req.filename,
             "mime": req.mime,
             "text": req.caption,
+            "quote": quote,
             "client_id": client_id,
             "request_id": client_id,
         });
@@ -6328,7 +6338,7 @@ impl App {
         }
     }
 
-    unsafe fn send_text(&mut self, index: usize, value: &str) -> Result<(), String> {
+    unsafe fn send_text(&mut self, index: usize, value: &str, reply_to: &str) -> Result<(), String> {
         let Some(t) = self.model.threads.get(index) else {
             let msg = "Chọn một hội thoại bên trái trước khi gửi tin nhắn.";
             self.set_banner(msg);
@@ -6342,7 +6352,7 @@ impl App {
         }
         self.request += 1;
         let request_id = format!("send-{}-{}", std::process::id(), self.request);
-        match self.model.queue(index, &request_id, value) {
+        match self.model.queue_reply(index, &request_id, value, reply_to) {
             Ok(command) => {
                 let platform = command["platform"].as_str().unwrap_or("");
                 if self.write(platform, &command).is_err() {
@@ -6373,7 +6383,7 @@ impl App {
             return;
         };
         let value = input(self.compose);
-        let _ = self.send_text(index, &value);
+        let _ = self.send_text(index, &value, "");
     }
 }
 
@@ -8407,6 +8417,7 @@ mod lifecycle_tests {
                 filename: "offline.png".into(),
                 mime: "image/png".into(),
                 caption: String::new(),
+                reply_to: String::new(),
             });
             assert!(err.is_err());
             assert!(!offline_file.exists(), "failed upload must clean up staged file");
@@ -8428,6 +8439,7 @@ mod lifecycle_tests {
                     filename: "photo.png".into(),
                     mime: "image/png".into(),
                     caption: "Gửi ảnh".into(),
+                    reply_to: "h1".into(),
                 })
                 .unwrap();
             let cid = outcome.client_id.unwrap();
@@ -8438,6 +8450,8 @@ mod lifecycle_tests {
             assert_eq!(send_cmd["filename"], "photo.png");
             assert_eq!(send_cmd["mime"], "image/png");
             assert_eq!(send_cmd["text"], "Gửi ảnh");
+            assert_eq!(send_cmd["quote"]["id"], "h1");
+            assert_eq!(send_cmd["quote"]["text"], "Tin cũ");
             assert_eq!(send_cmd["client_id"], cid);
             assert_eq!(send_cmd["request_id"], cid);
 
@@ -8449,6 +8463,13 @@ mod lifecycle_tests {
             let last_msg = app.model.threads[0].messages.last().unwrap();
             assert_eq!(last_msg.id, "z-att-1");
             assert_eq!(last_msg.status, "Đã gửi");
+            assert_eq!(last_msg.quote.as_ref().unwrap()["id"], "h1");
+            app.handle_ui_action(&json!({
+                "action":"send", "key":"zalo:z-self:peer-9", "text":"Trả lời", "reply_to":"h1"
+            })).unwrap();
+            let reply_cmd = z_cmds.try_recv().unwrap();
+            assert_eq!(reply_cmd["text"], "Trả lời");
+            assert_eq!(reply_cmd["quote"]["id"], "h1");
 
             // sweep_stale_uploads removes stale files and preserves fresh ones
             sweep_stale_uploads(&uploads_dir, Duration::from_secs(3600));

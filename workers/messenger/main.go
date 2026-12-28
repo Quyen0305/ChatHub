@@ -38,7 +38,41 @@ import (
 	waLog "go.mau.fi/whatsmeow/util/log"
 )
 
+type messageQuote struct {
+	ID       string `json:"id"`
+	SenderID string `json:"sender_id"`
+	Text     string `json:"text,omitempty"`
+}
+
+func (q *messageQuote) valid() bool {
+	if q == nil {
+		return true
+	}
+	sender, err := strconv.ParseInt(q.SenderID, 10, 64)
+	return err == nil && sender > 0 && strings.TrimSpace(q.ID) != "" && len(q.ID) <= 512
+}
+
+func (q *messageQuote) plainReply() *socket.ReplyMetaData {
+	if q == nil {
+		return nil
+	}
+	sender, _ := strconv.ParseInt(q.SenderID, 10, 64)
+	return &socket.ReplyMetaData{ReplyMessageId: q.ID, ReplySourceType: 1, ReplySender: sender}
+}
+
+func (q *messageQuote) encryptedMetadata() *waMsgApplication.MessageApplication_Metadata {
+	meta := &waMsgApplication.MessageApplication_Metadata{}
+	if q != nil {
+		participant := waTypes.JID{User: q.SenderID, Server: waTypes.MessengerServer}.String()
+		meta.QuotedMessage = &waMsgApplication.MessageApplication_Metadata_QuotedMessage{
+			StanzaID: &q.ID, Participant: &participant,
+		}
+	}
+	return meta
+}
+
 type command struct {
+	Quote       *messageQuote     `json:"quote"`
 	Muted       *bool             `json:"muted"`
 	Enabled     *bool             `json:"enabled"`
 	Cmd         string            `json:"cmd"`
@@ -228,7 +262,7 @@ func loginFailure(err error) string {
 
 func validateSend(c command) error {
 	id, err := strconv.ParseInt(c.ThreadID, 10, 64)
-	if err != nil || id <= 0 || c.RequestID == "" || strings.TrimSpace(c.Text) == "" || utf8.RuneCountInString(c.Text) > 10000 {
+	if err != nil || id <= 0 || c.RequestID == "" || strings.TrimSpace(c.Text) == "" || utf8.RuneCountInString(c.Text) > 10000 || !c.Quote.valid() {
 		return errors.New("invalid send request")
 	}
 	return nil
@@ -1142,7 +1176,7 @@ func (w *worker) send(c command) {
 		otid := methods.GenerateEpochID()
 		messageID := strconv.FormatInt(otid, 10)
 		waMsg := makeTextMessage(c.Text)
-		waMeta := &waMsgApplication.MessageApplication_Metadata{}
+		waMeta := c.Quote.encryptedMetadata()
 		chatJID := waTypes.JID{User: c.ThreadID, Server: server}
 		resp, err := e2ee.SendFBMessage(ctx, chatJID, waMsg, waMeta, whatsmeow.SendRequestExtra{ID: messageID})
 		if err != nil {
@@ -1160,7 +1194,7 @@ func (w *worker) send(c command) {
 		}
 		thread, _ := strconv.ParseInt(c.ThreadID, 10, 64)
 		otid := methods.GenerateEpochID()
-		response, err := client.ExecuteTasks(ctx, &socket.SendMessageTask{ThreadId: thread, Otid: otid, Text: c.Text, SendType: 1, Source: 65536, SyncGroup: 1})
+		response, err := client.ExecuteTasks(ctx, &socket.SendMessageTask{ThreadId: thread, Otid: otid, Text: c.Text, SendType: 1, Source: 65536, SyncGroup: 1, ReplyMetaData: c.Quote.plainReply()})
 		if err != nil {
 			emit(errorEvent)
 			return

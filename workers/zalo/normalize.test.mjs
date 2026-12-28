@@ -1,6 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeMessage, normalizeReaction, normalizeMuteList, validateSend, validateAccount, withDeadline } from './normalize.mjs';
+import { normalizeMessage, normalizeReaction, normalizeMuteList, quoteForSend, validateSend, validateAccount, withDeadline } from './normalize.mjs';
+
+test('native replies require the original message from this chat and keep its full content',()=>{
+  const command={account_id:'7',thread_id:'50',thread_type:1,quote:{id:'100',sender_id:'42',text:'preview'}};
+  const source={type:1,threadId:'50',data:{msgId:'100',cliMsgId:'99',uidFrom:'42',ts:1700000000000,
+    msgType:'webchat',content:'original\nmessage',propertyExt:{color:0},ttl:0}};
+  const quote=quoteForSend(command,source);
+  assert.deepEqual(quote,source.data);
+  assert.equal(quoteForSend({},undefined),undefined);
+  assert.throws(()=>quoteForSend(command,undefined));
+  assert.throws(()=>quoteForSend(command,{...source,threadId:'51'}));
+  assert.throws(()=>quoteForSend(command,{...source,data:{...source.data,msgType:'chat.undo'}}));
+  assert.throws(()=>quoteForSend(command,{...source,data:{...source.data,ttl:1}}));
+  assert.throws(()=>quoteForSend(command,{...source,isSelf:true}));
+  const incoming=normalizeMessage({type:1,threadId:'50',data:{msgId:'101',uidFrom:'7',content:'answer',
+    quote:{globalMsgId:quote.msgId,ownerId:quote.uidFrom,msg:quote.content,fromD:'An'}}});
+  assert.equal(incoming.text,'answer');
+  assert.deepEqual(incoming.quote,{id:'100',sender_id:'42',sender:'An',text:'original\nmessage'});
+});
 
 test('photo preserves the separate params.hd copy and can use it without a thumbnail',()=>{
   const hd='https://photo-stal-6.zadn.vn/gr/photo.jxl';

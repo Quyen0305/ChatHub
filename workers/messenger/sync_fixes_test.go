@@ -40,6 +40,41 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+func TestNativeRepliesPlainAndEncrypted(t *testing.T) {
+	c := command{RequestID: "request", ThreadID: "42", Text: "answer", Quote: &messageQuote{ID: "original", SenderID: "77"}}
+	if validateSend(c) != nil || c.Quote.plainReply().ReplyMessageId != "original" || c.Quote.plainReply().ReplySender != 77 {
+		t.Fatal("missing native reply")
+	}
+	w := metadataWorker()
+	peer := waTypes.JID{User: "42", Server: waTypes.MessengerServer}
+	out := captureMetadataEvents(t, func() {
+		w.handleTable(&table.LSTable{LSInsertMessage: []*table.LSInsertMessage{
+			{ThreadKey: 99, SenderId: 42, MessageId: "plain", Text: c.Text, TimestampMs: 1000,
+				ReplySourceId: "original", ReplyToUserId: 77, ReplySnippet: "source"},
+		}})
+		w.emitE2EEMessage(&events.FBMessage{
+			Info:          waTypes.MessageInfo{MessageSource: waTypes.MessageSource{Chat: peer, Sender: peer}, ID: "encrypted", Timestamp: time.UnixMilli(2000)},
+			Message:       makeTextMessage(c.Text),
+			FBApplication: &waMsgApplication.MessageApplication{Metadata: c.Quote.encryptedMetadata()},
+		}, false)
+	})
+	for _, id := range []string{"plain", "encrypted"} {
+		ev := metadataEvent(t, out, "message", "id", id)
+		q, _ := ev["quote"].(map[string]any)
+		if ev["text"] != c.Text || q["id"] != "original" || q["sender_id"] != "77" || (id == "plain" && q["text"] != "source") {
+			t.Fatalf("missing reply metadata: %v", ev)
+		}
+	}
+	c.Quote.SenderID = ""
+	if validateSend(c) == nil {
+		t.Fatal("invalid reply sent without a participant")
+	}
+	c.Quote = nil
+	if c.Quote.plainReply() != nil || c.Quote.encryptedMetadata().GetQuotedMessage() != nil {
+		t.Fatal("ordinary message became a reply")
+	}
+}
+
 func TestBufferedHybridMappingActivatesLateDB95RouteAndPreservesSnippet(t *testing.T) {
 	w := metadataWorker()
 	eventsOut := captureMetadataEvents(t, func() {

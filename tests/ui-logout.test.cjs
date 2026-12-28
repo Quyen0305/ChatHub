@@ -23,6 +23,7 @@ function setup() {
     notificationsEnabled: true, soundEnabled: true, selectedKey: 'zalo:self:z1',
     localOptimisticCall: { platform: 'zalo' }, dismissedSyncBannerSig: 'old',
     draftsByKey: new Map([['messenger:self:m1', 'meta draft'], ['zalo:self:z1', 'zalo draft']]),
+    replyDrafts: new Map([['messenger:self:m1', {id:'original'}], ['zalo:self:z1', {id:'source'}]]),
     dirtyDraftKeys: new Set(['messenger:self:m1', 'zalo:self:z1']),
     pendingDraftSync: { key: 'zalo:self:z1', index: 1, text: 'zalo draft' }, draftSyncTimer: 1,
     getZaloSyncUiState: () => ({}), escapeHtml: s => s,
@@ -93,6 +94,7 @@ for (const platform of ['messenger', 'zalo', 'all']) {
       assert.equal(c.stopped, targeted(selected) ? 1 : 0);
       for (const [p, id] of [['messenger', 'm1'], ['zalo', 'z1']]) {
         assert.equal(c.draftsByKey.has(`${p}:self:${id}`), !targeted(p));
+        assert.equal(c.replyDrafts.has(`${p}:self:${id}`), !targeted(p));
         assert.equal(c.dirtyDraftKeys.has(`${p}:self:${id}`), !targeted(p));
       }
       assert.equal(c.pendingDraftSync === null, targeted('zalo'));

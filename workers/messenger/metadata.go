@@ -1258,19 +1258,22 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 				w.recordAndEmitIncomingCall(pub, m.MessageId, strconv.FormatInt(m.SenderId, 10), waTypes.JID{}, info.Mode, "", normalizeTimestampMs(m.TimestampMs), false)
 			}
 		}
-		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, fromHistory, m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId])
+		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, fromHistory, m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId],
+			plainQuote(m.ReplySourceId, m.ReplyToUserId, m.ReplyMessageText, m.ReplySnippet))
 	}
 	for _, m := range t.LSUpsertMessage {
 		if m.SenderId > 0 {
 			missingContacts = append(missingContacts, m.SenderId)
 		}
-		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, true, m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId])
+		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, true, m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId],
+			plainQuote(m.ReplySourceId, m.ReplyToUserId, m.ReplyMessageText, m.ReplySnippet))
 	}
 	for _, m := range t.LSDeleteThenInsertMessage {
 		if m.SenderId > 0 {
 			missingContacts = append(missingContacts, m.SenderId)
 		}
-		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, true, m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId])
+		w.emitPlainFull(m.ThreadKey, m.MessageId, m.SenderId, m.Text, m.StickerId, m.TimestampMs, true, m.IsUnsent, allowPlainHistory, attachmentsByMsg[m.MessageId], fallbackByMsg[m.MessageId], callByMsg[m.MessageId],
+			plainQuote(m.ReplySourceId, m.ReplyToUserId, m.ReplyMessageText, m.ReplySnippet))
 	}
 	for _, edit := range t.LSEditMessage {
 		if edit.MessageID == "" || edit.Text == "" {
@@ -1285,7 +1288,7 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		tid, err1 := strconv.ParseInt(origin.threadID, 10, 64)
 		sid, err2 := strconv.ParseInt(origin.senderID, 10, 64)
 		if err1 == nil && err2 == nil {
-			w.emitPlainFull(tid, edit.MessageID, sid, edit.Text, 0, origin.timestamp, true, false, false, nil, "", nil)
+			w.emitPlainFull(tid, edit.MessageID, sid, edit.Text, 0, origin.timestamp, true, false, false, nil, "", nil, nil)
 		}
 	}
 	for _, del := range t.LSDeleteMessage {
@@ -1307,7 +1310,7 @@ func (w *worker) handleTableInternal(t *table.LSTable, historical, allowPlainHis
 		}
 		sid, err := strconv.ParseInt(origin.senderID, 10, 64)
 		if err == nil {
-			w.emitPlainFull(del.ThreadKey, del.MessageId, sid, "", 0, origin.timestamp, true, true, false, nil, "", nil)
+			w.emitPlainFull(del.ThreadKey, del.MessageId, sid, "", 0, origin.timestamp, true, true, false, nil, "", nil, nil)
 		}
 	}
 	reactionThreadID := func(raw int64) string {
@@ -1740,10 +1743,21 @@ func (w *worker) refreshMetadata() {
 }
 
 func (w *worker) emitPlain(thread int64, id string, sender int64, text string, stickerID int64, timestamp int64, historical bool, attachments []map[string]any, fallbackText string) {
-	w.emitPlainFull(thread, id, sender, text, stickerID, timestamp, historical, false, true, attachments, fallbackText, nil)
+	w.emitPlainFull(thread, id, sender, text, stickerID, timestamp, historical, false, true, attachments, fallbackText, nil, nil)
 }
 
-func (w *worker) emitPlainFull(thread int64, id string, sender int64, text string, stickerID int64, timestamp int64, historical, isUnsent, allowPlainHistory bool, attachments []map[string]any, fallbackText string, call *callInfo) {
+func plainQuote(id string, sender int64, text, snippet string) *messageQuote {
+	if id == "" {
+		return nil
+	}
+	q := &messageQuote{ID: id, Text: firstNonempty(text, snippet)}
+	if sender > 0 {
+		q.SenderID = strconv.FormatInt(sender, 10)
+	}
+	return q
+}
+
+func (w *worker) emitPlainFull(thread int64, id string, sender int64, text string, stickerID int64, timestamp int64, historical, isUnsent, allowPlainHistory bool, attachments []map[string]any, fallbackText string, call *callInfo, quote *messageQuote) {
 	if id == "" {
 		return
 	}
@@ -1821,6 +1835,9 @@ func (w *worker) emitPlainFull(thread int64, id string, sender int64, text strin
 		"text":        text,
 		"own":         own,
 		"timestamp":   timestamp,
+	}
+	if !isUnsent && quote != nil {
+		event["quote"] = quote
 	}
 	if threadAvatar != "" {
 		event["avatar_url"] = threadAvatar
@@ -2409,6 +2426,10 @@ func (w *worker) emitE2EEMessageTo(ctx context.Context, e *events.FBMessage, his
 		"text":        res.text,
 		"own":         msgOwn,
 		"timestamp":   msgTS,
+	}
+	if q := e.FBApplication.GetMetadata().GetQuotedMessage(); q.GetStanzaID() != "" && !res.isEditOrRevoke {
+		participant, _ := waTypes.ParseJID(q.GetParticipant())
+		event["quote"] = messageQuote{ID: q.GetStanzaID(), SenderID: participant.User}
 	}
 	if avatar != "" {
 		event["avatar_url"] = avatar

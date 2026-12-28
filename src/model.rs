@@ -201,6 +201,7 @@ pub struct Message {
     pub sender_avatar: String,
     pub text: String,
     pub recalled_text: Option<String>,
+    pub quote: Option<Value>,
     pub own: bool,
     pub historical: bool,
     pub timestamp: i64,
@@ -237,6 +238,30 @@ fn recallable(text: &str) -> bool {
     !text.trim().is_empty() && !is_call_signal(text) && !matches!(text, RECALLED_TEXT
         | "[Hình ảnh]" | "[Nhãn dán]" | "[Video]" | "[Tin nhắn thoại]"
         | "[Tin nhắn không phải văn bản]" | "[Liên kết]" | "[Tệp]")
+}
+
+fn received_quote(value: &Value) -> Option<Value> {
+    let id = value.get("id")?.as_str()?;
+    let text = value["text"].as_str().unwrap_or_default();
+    if id.len() > 512 || (id.is_empty() && text.is_empty()) { return None; }
+    Some(json!({
+        "id":id, "sender_id":value["sender_id"].as_str().unwrap_or_default(),
+        "sender":value["sender"].as_str().unwrap_or_default().chars().take(120).collect::<String>(),
+        "text":text.chars().take(200).collect::<String>(),
+        "own":value["own"].as_bool().unwrap_or(false)
+    }))
+}
+
+// Some delivery echoes only carry a reference, or omit it altogether.
+fn merge_quote(quote: &mut Option<Value>, previous: Option<Value>) {
+    let Some(old) = previous else { return; };
+    let Some(new) = quote else { *quote = Some(old); return; };
+    if new["id"] == old["id"] {
+        for key in ["text", "sender", "sender_id"] {
+            if new[key].as_str().unwrap_or_default().is_empty() { new[key] = old[key].clone(); }
+        }
+        if old["own"] == true { new["own"] = json!(true); }
+    }
 }
 
 fn merge_message(existing: &mut Message, mut incoming: Message, recalled: bool) {
@@ -281,6 +306,7 @@ fn merge_message(existing: &mut Message, mut incoming: Message, recalled: bool) 
         incoming.attachments = std::mem::take(&mut existing.attachments);
     }
     if !is_recalled {
+        merge_quote(&mut incoming.quote, existing.quote.take());
         if let (Some(old), Some(new)) = (&existing.call, &mut incoming.call) {
             new.paired |= old.paired;
             if old.paired && (old.state == "rejected" || matches!(new.state.as_str(), "ongoing" | "started")) {
@@ -521,6 +547,9 @@ impl Thread {
                     if selected && let Some(original) = &m.recalled_text {
                         obj["recalled_text"] = json!(original);
                     }
+                    if selected && let Some(quote) = &m.quote {
+                        obj["quote"] = quote.clone();
+                    }
                     obj
                 })
                 .collect()
@@ -612,6 +641,19 @@ impl Thread {
             .iter()
             .map(|m| m.timestamp)
             .fold(self.timestamp, i64::max)
+    }
+
+    pub fn reply_quote(&self, id: &str) -> Result<Option<Value>, &'static str> {
+        if id.is_empty() { return Ok(None); }
+        let m = self.messages.iter().chain(&self.history.messages)
+            .find(|m| m.id == id)
+            .filter(|m| m.text != RECALLED_TEXT && m.call.is_none() && !is_call_signal(&m.text)
+                && !matches!(m.status.as_str(), "Đang gửi" | "Chưa xác nhận gửi"))
+            .ok_or("Tin nhắn gốc không còn khả dụng. Hãy chọn lại tin cần trả lời.")?;
+        let sender_id = if m.own { &self.account_id } else { &m.sender_id };
+        let text = if m.text.is_empty() { attachment_fallback_snippet(&m.attachments) } else { &m.text };
+        Ok(Some(json!({"id":m.id, "sender_id":sender_id, "sender":m.sender, "own":m.own,
+            "text":text.chars().take(200).collect::<String>()})))
     }
 
     pub fn send_command(&self, request_id: &str, text: &str) -> Result<Value, &'static str> {
@@ -831,11 +873,17 @@ impl Model {
         }
     }
 
-    pub fn queue(
+    #[cfg(test)]
+    pub fn queue(&mut self, index: usize, request_id: &str, text: &str) -> Result<Value, &'static str> {
+        self.queue_reply(index, request_id, text, "")
+    }
+
+    pub fn queue_reply(
         &mut self,
         index: usize,
         request_id: &str,
         text: &str,
+        reply_to: &str,
     ) -> Result<Value, &'static str> {
         let platform = &self
             .threads
@@ -850,7 +898,9 @@ impl Model {
             return Err("Đang chờ xác nhận tin trước từ kênh này.");
         }
         let thread = self.threads.get_mut(index).ok_or("Chọn hội thoại trước.")?;
-        let command = thread.send_command(request_id, text)?;
+        let mut command = thread.send_command(request_id, text)?;
+        let quote = thread.reply_quote(reply_to)?;
+        if let Some(q) = &quote { command["quote"] = q.clone(); }
         thread.draft = text.to_owned();
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -873,6 +923,7 @@ impl Model {
             sender_avatar: String::new(),
             text: text.into(),
             recalled_text: None,
+            quote,
             own: true,
             historical: false,
             timestamp,
@@ -900,6 +951,7 @@ impl Model {
         request_id: &str,
         caption: &str,
         attachment: Attachment,
+        quote: Option<Value>,
     ) -> Result<(), &'static str> {
         if request_id.is_empty() {
             return Err("Mã yêu cầu gửi tệp không hợp lệ.");
@@ -947,6 +999,7 @@ impl Model {
             sender_avatar: String::new(),
             text: caption.to_owned(),
             recalled_text: None,
+            quote,
             own: true,
             historical: false,
             timestamp,
@@ -994,6 +1047,10 @@ impl Model {
                         {
                             let atts = std::mem::take(&mut messages[index].attachments);
                             messages[echo_idx].attachments = atts;
+                        }
+                        if messages[echo_idx].text != RECALLED_TEXT {
+                            let previous = messages[index].quote.take();
+                            merge_quote(&mut messages[echo_idx].quote, previous);
                         }
                         messages.remove(index);
                     } else {
@@ -2103,6 +2160,7 @@ impl Model {
                     sender_avatar,
                     text,
                     recalled_text,
+                    quote: if is_recalled { None } else { received_quote(&event["quote"]) },
                     own,
                     historical,
                     timestamp: ev_ts,
@@ -2560,6 +2618,51 @@ mod tests {
         model.ack("same", Some("same"));
         assert_eq!(model.threads[0].messages.len(), 3);
         assert_eq!(model.threads[0].messages.last().unwrap().status, "Đã gửi");
+    }
+
+    #[test]
+    fn replies_keep_original_separate_across_echo_and_ack() {
+        let mut model = Model::default();
+        let mut original = msg("messenger", "first");
+        original["sender_id"] = json!("42");
+        model.apply(&original).unwrap();
+        model.apply(&msg("zalo", "other")).unwrap();
+        assert!(model.queue_reply(0, "req", "reply", "other").is_err());
+        let cmd = model.queue_reply(0, "req", "reply", "first").unwrap();
+        assert_eq!(cmd["text"], "reply");
+        assert_eq!(cmd["quote"]["sender_id"], "42");
+        assert_eq!(cmd["quote"]["id"], "first");
+        let mut echo = msg("messenger", "second");
+        echo["own"] = json!(true);
+        echo["text"] = json!("reply");
+        echo["quote"] = json!({"id":"first"});
+        model.apply(&echo).unwrap();
+        model.ack("req", Some("second"));
+        echo["quote"] = Value::Null;
+        model.apply(&echo).unwrap();
+        let thread = &model.threads[0];
+        let snapshot = thread.web_snapshot(true);
+        assert_eq!(snapshot["messages"][1]["quote"]["text"], original["text"]);
+        assert_eq!(snapshot["messages"][1]["text"], "reply");
+        assert!(thread.web_snapshot(false)["messages"][0]["quote"].is_null());
+    }
+
+    #[test]
+    fn reply_resolves_history_before_detaching_and_rejects_recalled_messages() {
+        let mut model = Model::default();
+        model.apply(&msg("zalo", "live")).unwrap();
+        let thread = &mut model.threads[0];
+        thread.history.active = true;
+        thread.history.detached_tail = true;
+        thread.history.messages.push(super::Message {
+            id:"old".into(), own:true, text:"old message".into(), ..Default::default()
+        });
+        thread.messages[0].text = super::RECALLED_TEXT.to_owned();
+        assert!(thread.reply_quote("live").is_err());
+        let cmd = model.queue_reply(0, "req", "answer", "old").unwrap();
+        assert_eq!(cmd["quote"]["sender_id"], "self-1");
+        assert_eq!(cmd["quote"]["text"], "old message");
+        assert!(!model.threads[0].history.active);
     }
 
     #[test]
@@ -3568,6 +3671,7 @@ mod tests {
                 name: "anh.png".into(),
                 ..Default::default()
             },
+            None,
         ).unwrap();
         assert_eq!(model.threads[0].unread_count, 0);
         assert_eq!(model.threads[0].snippet, "[Hình ảnh]");

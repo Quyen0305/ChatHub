@@ -243,7 +243,7 @@ func TestEncryptedThreadReceivesOnlyCompletedLSCallCard(t *testing.T) {
 	out := captureMetadataEvents(t, func() {
 		w.emitPlain(777, "placeholder", 42, "placeholder", 0, 1000, false, nil, "")
 		w.emitPlainFull(777, "rtc", 42, "placeholder", 0, 2000, false, false, true, nil,
-			"Cuộc gọi thoại nhỡ", &callInfo{Mode: "audio", State: "missed"})
+			"Cuộc gọi thoại nhỡ", &callInfo{Mode: "audio", State: "missed"}, nil)
 	})
 	if len(out) != 1 || out[0]["thread_id"] != "42" || out[0]["text"] != "Cuộc gọi thoại nhỡ" || out[0]["call"] == nil {
 		t.Fatalf("unexpected LS events: %v", out)
