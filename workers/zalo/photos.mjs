@@ -196,6 +196,10 @@ export async function startZaloPhotos(account, {
     try {
       const image=await getImage(req.url,row,match[2]==='thumb');
       if (entries.get(row.token)!==row) return res.writeHead(404).end();
+      if (/^http:\/\/127\.0\.0\.1:\d+$/.test(req.headers.origin || '')) {
+        res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+        res.setHeader('Vary','Origin');
+      }
       res.writeHead(200,{'Content-Type':image.type,'X-Content-Type-Options':'nosniff',
         'Cache-Control':'private, no-store','Content-Length':image.data.length});
       res.end(image.data);

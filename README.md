@@ -8,7 +8,7 @@
 
 ChatHub is an open-source, Windows-first desktop application for reading and replying to messages from multiple personal messaging accounts in one interface. It combines a Rust desktop UI with separate Messenger and Zalo connectors and local data handling.
 
-**Latest release:** v1.2.1 · Hạ Long · **Platform:** Windows 10/11 x64 · **License:** AGPL-3.0-or-later · **Development:** Active, experimental connectors
+**Latest release:** v1.2.2 · Hạ Long · **Platform:** Windows 10/11 x64 · **License:** AGPL-3.0-or-later · **Development:** Active, experimental connectors
 
 [Download](#download) · [Tiếng Việt](#tiếng-việt) · [Build from source](#build-from-source) · [Contributing](#contributing) · [Privacy and security](#privacy-and-security)
 
@@ -27,7 +27,7 @@ The project provides a practical environment for improving desktop UI performanc
 | --- | --- |
 | Unified inbox | Messenger and Zalo conversations in one Windows interface |
 | Conversation management | Recent-first list, search, filters, avatars when available, and date separators |
-| Messaging | Read and send text messages with user-triggered actions |
+| Messaging | Read, reply, copy, forward, download available attachments and request recall of your own messages through the **•••** menu |
 | History | Load recent and older messages on demand when supported |
 | Media | Display selected incoming images, stickers, and reactions when available |
 | Desktop interface | Hạ Long day and night views, adjustable transparency, welcome music and reduced motion in WebView2, with a native fallback |
@@ -38,11 +38,11 @@ Features vary by platform, account, and service availability. Outgoing attachmen
 
 ## Download
 
-**ChatHub v1.2.1 · Hạ Long** is a portable Windows x64 release. On v1.0.0, v1.1.0 or v1.2.0, open **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**. For earlier date-based builds, download the ZIP below.
+**ChatHub v1.2.2 · Hạ Long** is a portable Windows x64 release. On v1.0.0, v1.1.0, v1.2.0 or v1.2.1, open **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**. For earlier date-based builds, download the ZIP below.
 
 - [Latest release and release notes](https://github.com/Quyen0305/ChatHub/releases/latest)
-- [Download v1.2.1 Portable (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.1/ChatHub-Portable-Windows-x64-v1.2.1.zip)
-- [Matching v1.2.1 source archive (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.1/ChatHub-Source-v1.2.1.zip)
+- [Download v1.2.2 Portable (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.2/ChatHub-Portable-Windows-x64-v1.2.2.zip)
+- [Matching v1.2.2 source archive (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.2/ChatHub-Source-v1.2.2.zip)
 
 Extract the **entire** portable ZIP into a writable folder, keep the `bin/` and `workers/` directories intact, and run `ChatHub.exe`.
 
@@ -50,7 +50,7 @@ ChatHub requires Windows 10/11 x64 with WebView2 Runtime. Windows N editions nee
 
 ## Build from source
 
-Use the [v1.2.1 tag](https://github.com/Quyen0305/ChatHub/tree/v1.2.1) or the matching source archive above. The custom archive also includes the third-party Zalo backup reader and dependency notices.
+Use the [v1.2.2 tag](https://github.com/Quyen0305/ChatHub/tree/v1.2.2) or the matching source archive above. The custom archive also includes the third-party Zalo backup reader and dependency notices.
 
 ### Requirements
 
@@ -81,7 +81,8 @@ Do not ignore build or test errors. The build script uses the publicly pinned Me
 2. Follow the platform's normal sign-in or verification prompts. Complete any required identity verification using the provided sign-in flow. For Zalo, confirm the connection on your own phone when prompted.
 3. Select a conversation in the unified list. Read recent messages, scroll upward for older messages when supported, or compose a text reply.
 4. Click **Send** to send a message. ChatHub does not send test messages, auto-reply, or access other browser profiles automatically.
-5. Close the app when you are done. Avoid running multiple ChatHub instances or an additional client that conflicts with the same connector session.
+5. On a second computer, sign in to Messenger separately. Keep the session and device files local to each computer. In Settings, **Thử lại** retries a saved session and **Đăng nhập lại** starts a fresh sign-in.
+6. Hover over a message and select **•••**, or right-click it. Forwarding resends text or one available attachment (up to 16 MiB) to another conversation on the same account. Confirm the recipient before sending. Recall is subject to the service's time limits and requires the original message identifiers.
 
 If a platform rejects authentication, a history request, or a message, stop and check the official client rather than repeatedly retrying. After an uncertain send, check the conversation before sending again.
 
@@ -115,7 +116,7 @@ ChatHub handles sensitive account and message data locally, but **local storage 
 - Session files are protected with Windows DPAPI for the current user. ChatHub does not store the Messenger secure-storage PIN.
 - The Messenger device-key database is protected by Windows file permissions, **not encrypted at the database level**.
 - Experimental Zalo phone-history processing may temporarily leave decrypted files in the local data directory. A forced shutdown can leave residual files; deletion is not guaranteed to be a secure wipe.
-- Messenger message history is not persisted to disk by the current implementation. Local deletion does not necessarily revoke a session on the provider's servers.
+- ChatHub saves a protected local Messenger inbox cache. Seeing a cached conversation does not establish a live connection. Removing the local cache does not revoke the remote session.
 - Use only your own authorized account and data. Do not share session files, authentication material, private message histories, or unredacted logs. Revoke sessions using the official platform controls when necessary.
 
 No login sessions, cookies, private messages, phone backups, proprietary Zalo PC libraries, or compiled binaries belong in the public repository. Use synthetic fixtures when developing or reporting an issue. For additional filesystem protection, use Windows device or disk encryption.
@@ -136,7 +137,7 @@ See [Zalo phone history notes](docs/zalo-phone-sync.md) and [Messenger history a
 
 The [Windows test plan](docs/testing.md) includes [267 manual and simulated cases in Vietnamese](docs/test-cases.tsv). Download the [Excel test workbook](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.0/ChatHub-Test-Cases-v1.2.0.xlsx) to record each run and review automated results.
 
-The repository includes fixture-based tests for the application and connectors, along with UI tests. Use the v1.2.1 tag or matching source package for release-specific verification. The build script is the reference for development environment configuration.
+The repository includes fixture-based tests for the application and connectors, along with UI tests. Use the v1.2.2 tag or matching source package for release-specific verification. The build script is the reference for development environment configuration.
 
 ```powershell
 # From the repository root
@@ -188,21 +189,26 @@ The names Messenger and Zalo belong to their respective owners. This project mak
 ### Chức năng hiện tại
 
 - Danh sách hội thoại chung, tìm kiếm, bộ lọc, ảnh đại diện và phân nhóm theo ngày.
-- Đọc và gửi tin nhắn văn bản do người dùng chủ động thực hiện.
+- Di chuột lên tin nhắn rồi chọn **•••** hoặc nhấp chuột phải để trả lời, sao chép, tải tệp gốc còn khả dụng hoặc yêu cầu thu hồi tin của bạn. Zalo cần đồng bộ đủ mã tin gốc.
+- Chuyển tiếp bằng cách gửi lại nội dung hoặc từng tệp tối đa 16 MiB vào hội thoại khác trên cùng tài khoản. Kiểm tra người nhận trước khi xác nhận.
 - Tải lịch sử khi cuộn và hiển thị một số hình ảnh, nhãn dán, biểu cảm nhận được.
 - Giao diện Hạ Long có cảnh ngày và đêm, nhạc nền khi mở ứng dụng, tùy chỉnh độ trong và giảm chuyển động.
 - Có thể kéo và thu nhỏ cửa sổ gọi khi chia sẻ màn hình. Gọi thoại và video còn thử nghiệm, chưa xác minh cuộc gọi thật giữa hai thiết bị.
 - Khôi phục lịch sử Messenger mã hóa và nhập lịch sử từ điện thoại Zalo ở mức thử nghiệm, tùy khả năng tương thích.
 
+### Dùng Messenger trên hai máy
+
+Đăng nhập riêng trên mỗi máy và giữ dữ liệu phiên trên máy đó. Khi danh sách đã hiện nhưng chưa nhận được tin, mở **Cài đặt → Messenger** để xem kết nối tin thường và tin mã hóa. Chọn **Thử lại** để kết nối bằng phiên đã lưu. Nếu Facebook yêu cầu xác minh hoặc phiên đã hết hạn, chọn **Đăng nhập lại**. **Mở PIN** dùng để khôi phục lịch sử mã hóa khi tài khoản hỗ trợ.
+
 ### Tải xuống và cài đặt
 
 [Tải bộ kiểm thử Excel](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.0/ChatHub-Test-Cases-v1.2.0.xlsx) hoặc xem [hướng dẫn chạy 267 ca kiểm thử](docs/testing.md).
 
-Nếu đang dùng v1.0.0, v1.1.0 hoặc v1.2.0, chọn **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**.
+Nếu đang dùng v1.0.0, v1.1.0, v1.2.0 hoặc v1.2.1, chọn **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**.
 
-Nếu cài mới hoặc đang dùng bản đánh số theo ngày, [tải ChatHub v1.2.1 Portable](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.1/ChatHub-Portable-Windows-x64-v1.2.1.zip), giải nén toàn bộ vào thư mục mới có quyền ghi, giữ nguyên `bin/` và `workers/`, rồi chạy `ChatHub.exe`. Ứng dụng cần Windows 10/11 x64 và WebView2 Runtime. Windows N cần Media Feature Pack để gọi. Gói Portable đã kèm Node.js, FFmpeg và bộ đọc VNG, không cần cài Zalo PC.
+Nếu cài mới hoặc đang dùng bản đánh số theo ngày, [tải ChatHub v1.2.2 Portable](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.2/ChatHub-Portable-Windows-x64-v1.2.2.zip), giải nén toàn bộ vào thư mục mới có quyền ghi, giữ nguyên `bin/` và `workers/`, rồi chạy `ChatHub.exe`. Ứng dụng cần Windows 10/11 x64 và WebView2 Runtime. Windows N cần Media Feature Pack để gọi. Gói Portable đã kèm Node.js, FFmpeg và bộ đọc VNG, không cần cài Zalo PC.
 
-Để tự build v1.2.1, dùng [gói mã nguồn của bản phát hành](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.1/ChatHub-Source-v1.2.1.zip) hoặc thẻ `v1.2.1`. Cần Rust MSVC, Windows SDK / C++ Build Tools, Go theo `workers/messenger/go.mod`, GCC, `windres`, Node.js 24+ và npm. Để build từ nhánh main, chạy các lệnh sau trong PowerShell.
+Để tự build v1.2.2, dùng [gói mã nguồn của bản phát hành](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.2/ChatHub-Source-v1.2.2.zip) hoặc thẻ `v1.2.2`. Cần Rust MSVC, Windows SDK / C++ Build Tools, Go theo `workers/messenger/go.mod`, GCC, `windres`, Node.js 24+ và npm. Để build từ nhánh main, chạy các lệnh sau trong PowerShell.
 
 ```powershell
 git clone https://github.com/Quyen0305/ChatHub.git

@@ -2520,25 +2520,37 @@ func (w *worker) handleE2EEEvent(event any) {
 			go w.updateViewingPresence()
 		}
 		w.e2eeReconnectTries.Store(0)
-		w.fullReconnectTries.Store(0)
 		w.e2eeLogoutRetried.Store(false)
 		w.mu.Lock()
 		w.e2eeHistory = false
 		w.mu.Unlock()
-		emit(map[string]any{"event": "connected", "text": "Messenger đã kết nối, có kênh mã hóa."})
+		w.reportChannels("connected", "Messenger đã kết nối, có kênh mã hóa.")
 		go w.beginHistory(false)
+	case *events.StreamReplaced:
+		w.e2eeConnected.Store(false)
+		w.mu.Lock()
+		w.e2eeHistory = false
+		w.mu.Unlock()
+		// Do not take the same device back from another computer in a loop.
+		if !w.streamReplaced.Swap(true) {
+			w.needsLocalDevice.Store(true)
+			w.channelInterrupted("Messenger đang đăng ký thiết bị mã hóa riêng cho máy này…")
+			w.scheduleE2EEReconnect(false)
+		} else {
+			w.channelInterrupted("Thiết bị Messenger bị thay thế lần nữa. Hãy đăng nhập riêng trên từng máy.")
+		}
 	case *events.Disconnected:
 		w.e2eeConnected.Store(false)
 		w.mu.Lock()
 		w.e2eeHistory = false
 		w.mu.Unlock()
-		emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger đã ngắt; đang chờ kết nối lại."})
+		w.channelInterrupted("Kênh mã hóa Messenger đã ngắt; đang chờ kết nối lại.")
 	case *events.CATRefreshError:
 		w.e2eeConnected.Store(false)
 		w.mu.Lock()
 		w.e2eeHistory = false
 		w.mu.Unlock()
-		emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger cần làm mới phiên; đang kết nối lại…"})
+		w.channelInterrupted("Kênh mã hóa Messenger cần làm mới phiên; đang kết nối lại…")
 		if errors.Is(e.Error, metaTypes.ErrPleaseReloadPage) || w.getClient() != nil {
 			go w.fullReconnect()
 		} else {
@@ -2550,10 +2562,10 @@ func (w *worker) handleE2EEEvent(event any) {
 		w.e2eeHistory = false
 		w.mu.Unlock()
 		if !w.e2eeLogoutRetried.Swap(true) {
-			emit(map[string]any{"event": "offline", "text": "Thiết bị mã hóa Messenger hết hạn; đang đăng ký lại…"})
+			w.channelInterrupted("Thiết bị mã hóa Messenger hết hạn; đang đăng ký lại…")
 			w.scheduleE2EEReconnect(true)
 		} else {
-			emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger đã bị đăng xuất. Cần đăng nhập lại."})
+			w.channelInterrupted("Kênh mã hóa Messenger đã bị đăng xuất. Cần đăng nhập lại.")
 		}
 	case *events.ConnectFailure:
 		w.e2eeConnected.Store(false)
@@ -2563,23 +2575,23 @@ func (w *worker) handleE2EEEvent(event any) {
 		switch e.Reason {
 		case events.ConnectFailureNotFound:
 			if !w.e2eeLogoutRetried.Swap(true) {
-				emit(map[string]any{"event": "offline", "text": "Thiết bị mã hóa Messenger không còn trên máy chủ; đang tạo lại…"})
+				w.channelInterrupted("Thiết bị mã hóa Messenger không còn trên máy chủ; đang tạo lại…")
 				w.scheduleE2EEReconnect(true)
 			} else {
-				emit(map[string]any{"event": "offline", "text": "Không khôi phục được thiết bị mã hóa Messenger. Cần đăng nhập lại."})
+				w.channelInterrupted("Không khôi phục được thiết bị mã hóa Messenger. Cần đăng nhập lại.")
 			}
 		case events.ConnectFailureClientUnknown:
 			if !w.e2eeLogoutRetried.Swap(true) {
-				emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger cần làm mới thiết bị; đang kết nối lại…"})
+				w.channelInterrupted("Kênh mã hóa Messenger cần làm mới thiết bị; đang kết nối lại…")
 				w.scheduleE2EEReconnect(true)
 			} else {
-				emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger gặp lỗi thiết bị. Cần đăng nhập lại."})
+				w.channelInterrupted("Kênh mã hóa Messenger gặp lỗi thiết bị. Cần đăng nhập lại.")
 			}
 		case events.ConnectFailureGeneric:
-			emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger gặp lỗi phiên; đang kết nối lại…"})
+			w.channelInterrupted("Kênh mã hóa Messenger gặp lỗi phiên; đang kết nối lại…")
 			go w.fullReconnect()
 		default:
-			emit(map[string]any{"event": "offline", "text": "Kênh mã hóa Messenger tạm ngắt; đang thử kết nối lại…"})
+			w.channelInterrupted("Kênh mã hóa Messenger tạm ngắt; đang thử kết nối lại…")
 			w.scheduleE2EEReconnect(false)
 		}
 	case *events.OfflineSyncPreview:

@@ -916,6 +916,91 @@ test('replies preserve drafts, stay in their own thread, and send only text plus
   } finally {await tab.close();}
 });
 
+test('Messenger retries the saved session and enables only the available channel',async()=>{
+  const tab=await browser.newPage({viewport:{width:1060,height:700}});
+  const sent=[];
+  await tab.route('**/api/action',route=>{sent.push(route.request().postDataJSON());return route.fulfill({json:{ok:true}})});
+  try {
+    await tab.goto(base);
+    const checks=await tab.evaluate(f=>{
+      state={...f,meta_has_session:true,meta_web_ready:true,meta_encrypted_ready:false};
+      selectedKey=threadKey(f.threads[0]);demoMode=false;homeOpen=false;
+      renderUI(true);toggleSettingsPopover(true);
+      const retry=document.querySelector('[data-popover-action="retry-meta"]');
+      const result=[channelReady(f.threads[0]),channelReady({...f.threads[0],kind:1}),!!retry];
+      retry?.click();
+      state.meta_encrypted_ready=true;
+      state.meta_sync_rev=2;
+      renderUI(true);
+      return [...result,channelReady(f.threads[0])];
+    },fixture);
+    assert.deepEqual(checks,[false,true,true,true]);
+    await tab.waitForTimeout(120);
+    assert.equal(sent.filter(a=>a.action==='reconnect_messenger').length,1);
+    assert.ok(sent.some(a=>a.action==='fetch_history'&&a.key==='messenger:fixture:42'));
+    assert.ok(!sent.some(a=>a.action==='connect'));
+  }finally{await tab.close()}
+});
+
+for(const platform of ['zalo','messenger'])test('message menu protects ownership, forwards, downloads and recalls on '+platform,async()=>{
+  const tab=await browser.newPage({viewport:{width:1024,height:690}});
+  const sent=[],uploads=[];
+  tab.setDefaultTimeout(4500);
+  await tab.route('**/api/action',route=>{sent.push(route.request().postDataJSON());return route.fulfill({json:{ok:true}})});
+  await tab.route('**/api/upload?*',route=>{uploads.push(new URL(route.request().url()).searchParams);return route.fulfill({json:{ok:true}})});
+  try {
+    await tab.goto(base);
+    await tab.evaluate(({f,p})=>{
+      state=f;
+      const src=f.threads[0];
+      src.platform=p;
+      src.messages[1].attachments=[{kind:'image',name:'ảnh.png',url:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='}];
+      f.threads=[src,{...src,title:'Lan',id:'66',messages:[]},{...src,title:'Khác',id:'55',account_id:'other',messages:[]}];
+      selectedKey=threadKey(src);demoMode=false;homeOpen=false;renderUI(true);
+    },{f:fixture,p:platform});
+    const open=async id=>{
+      const row=tab.locator('.msg-row[data-msg-id="'+id+'"]');
+      await row.hover();
+      await row.locator('[data-action="more-msg"]').click();
+      await tab.waitForSelector('#messageMenu:not([hidden])');
+    };
+    const op=name=>tab.locator('#messageMenu [data-op="'+name+'"]');
+    await open('old');
+    assert.equal(await op('recall').count(),0);
+    const download=tab.waitForEvent('download');
+    await op('download').click();
+    assert.equal((await download).suggestedFilename(),'ảnh.png');
+    await open('old');
+    await op('forward').click();
+    assert.equal(await tab.locator('#msgTargets button').count(),1);
+    await tab.click('#msgTargets button');
+    await tab.click('#msgConfirm');
+    await tab.waitForTimeout(130);
+    assert.equal(uploads[0].get('thread_id'),'66');
+    assert.equal(uploads[0].get('forward'),'1');
+    await open('middle');
+    await op('forward').click();
+    await tab.fill('#msgSearch','lan');
+    await tab.click('#msgTargets button');
+    await tab.click('#msgConfirm');
+    await tab.waitForTimeout(70);
+    assert.equal(sent.find(a=>a.action==='forward')?.to,platform+':fixture:66');
+    assert.equal(await tab.evaluate(()=>selectedKey),platform+':fixture:42');
+    await open('new');
+    await op('recall').click();
+    await tab.click('#msgCancel');
+    assert.ok(!sent.some(a=>a.action==='recall_message'));
+    await open('new');
+    await op('recall').click();
+    await tab.click('#msgConfirm');
+    await tab.waitForTimeout(70);
+    assert.deepEqual(sent.filter(a=>a.action==='recall_message'),[{action:'recall_message',key:platform+':fixture:42',message_id:'new'}]);
+    await open('new');
+    await tab.evaluate(()=>{state.threads[0].messages[0].text='[Tin nhắn đã được thu hồi]';renderUI(true)});
+    assert.equal(await tab.isVisible('#messageMenu'),false);
+  } finally {await tab.close()}
+});
+
 test('native and older replies render a separate safe quote without changing ordinary text',async()=>{
   await page.reload();await loadFixture();
   await page.evaluate(()=>{

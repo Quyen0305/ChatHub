@@ -591,6 +591,53 @@ func TestE2EEEditRevokeMetadataSyncThumbFallbackAndArchiveReactions(t *testing.T
 	}
 }
 
+func TestOwnRevokeTargetsExactChat(t *testing.T) {
+	for _, server := range []string{waTypes.MessengerServer, waTypes.GroupServer} {
+		chat := waTypes.NewJID("200", server)
+		key := ownRevoke(chat, "101", "900000000000003").GetPayload().GetApplicationData().GetRevoke().GetKey()
+		if !key.GetFromMe() || key.GetID() != "900000000000003" || key.GetRemoteJID() != chat.String() || (key.GetParticipant() != "") != (server == waTypes.GroupServer) {
+			t.Fatal(key)
+		}
+	}
+}
+
+func TestStreamReplacementPreservesOtherChannelAndDoesNotLoop(t *testing.T) {
+	w := newWorker()
+	defer w.close()
+	w.dgwConnected.Store(true)
+	w.e2eeConnected.Store(true)
+	out := captureMetadataEvents(t, func() {
+		w.handleE2EEEvent(&events.StreamReplaced{})
+		w.handleE2EEEvent(&events.StreamReplaced{})
+		w.handleE2EEEvent(&events.Disconnected{})
+	})
+	if w.e2eeConnected.Load() || !w.needsLocalDevice.Load() || w.e2eeReconnectTries.Load() != 1 || len(out) != 3 {
+		t.Fatalf("bad collision handling: %v", out)
+	}
+	for _, ev := range out {
+		if ev["event"] != "status" {
+			t.Fatal(ev)
+		}
+	}
+	w.dgwConnected.Store(false)
+	w.e2eeConnected.Store(true)
+	out = captureMetadataEvents(t, func() { w.channelInterrupted("web") })
+	if len(out) != 1 || out[0]["event"] != "status" || out[0]["encrypted_ready"] != true || out[0]["web_ready"] != false {
+		t.Fatal(out)
+	}
+	peer := waTypes.NewJID("42", waTypes.MessengerServer)
+	out = captureMetadataEvents(t, func() {
+		w.handleE2EEEvent(&events.FBMessage{
+			Info:    waTypes.MessageInfo{MessageSource: waTypes.MessageSource{Chat: peer, Sender: peer}, ID: "live", Timestamp: time.Now()},
+			Message: makeTextMessage("Vừa đến"),
+		})
+	})
+	msg := metadataEvent(t, out, "message", "id", "live")
+	if msg["text"] != "Vừa đến" || msg["historical"] == true || msg["own"] == true {
+		t.Fatal(msg)
+	}
+}
+
 func TestE2EEDisconnectEventsNotifyOfflineAndSQLiteWALDSNWorksWithSpecialChars(t *testing.T) {
 	w := newWorker()
 	defer w.close()

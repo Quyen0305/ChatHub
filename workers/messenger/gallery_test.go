@@ -67,6 +67,27 @@ func TestGalleryPreviewWithoutOriginal(t *testing.T) {
 	}
 }
 
+func TestGalleryDownloadAllowsOnlyLocalUIOrigin(t *testing.T) {
+	var server galleryServer
+	defer server.close()
+	url := server.add(galleryFile{mime: "image/jpeg", load: func(context.Context) ([]byte, error) { return []byte("photo"), nil }})
+	for _, origin := range []string{"http://127.0.0.1:45678", "https://unrelated.invalid"} {
+		req, err := http.NewRequest("GET", url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", origin)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if (resp.Header.Get("Access-Control-Allow-Origin") == origin) != (origin == "http://127.0.0.1:45678") {
+			t.Fatal(origin)
+		}
+	}
+}
+
 func TestGalleryImageReopenUsesMemory(t *testing.T) {
 	var server galleryServer
 	defer server.close()

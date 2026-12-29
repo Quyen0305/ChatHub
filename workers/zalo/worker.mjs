@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import {
   normalizeMessage,
   quoteForSend,
+  undoForSend,
   normalizeMuteList,
   normalizeReactions,
   normalizeUndo,
@@ -1254,6 +1255,22 @@ async function handle(command) {
     }
     return;
   }
+  if (command.cmd === 'recall_message') {
+    const {thread_id: thread, thread_type: type, message_id: id} = command;
+    try {
+      validateAccount(command, account);
+      const source = messageStore?.getMessage(thread, type, id) || recentReplySources.get(`${type}:${thread}:${id}`);
+      const payload = undoForSend(command, source);
+      const active = api;
+      await withDeadline(() => active.undo(payload, thread, type), 30_000);
+      if (active !== api || command.account_id !== account) return;
+      handleMessageEvent({threadId: thread, type, isSelf: true,
+        data: {uidFrom: account, msgId: id, ts: source.data.ts, msgType: 'chat.undo', content: '[Tin nhắn đã được thu hồi]'}}, true);
+    } catch {
+      emit({event:'recall_error',text:'Zalo chưa xác nhận thu hồi. Kiểm tra thời hạn và chờ tin gốc đồng bộ rồi thử lại.'});
+    }
+    return;
+  }
   if (command.cmd === 'set_thread_mute') {
     const source = api;
     try {
@@ -1430,6 +1447,7 @@ async function handle(command) {
             isSelf: true,
             data: {
               msgId: String(id),
+              cliMsgId: result.message.cliMsgId ?? result.message.clientId,
               uidFrom: account,
               ts: Date.now(),
               msgType: 'webchat',

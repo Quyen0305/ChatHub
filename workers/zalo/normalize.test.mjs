@@ -1,6 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeMessage, normalizeReaction, normalizeMuteList, quoteForSend, validateSend, validateAccount, withDeadline } from './normalize.mjs';
+import { normalizeMessage, normalizeReaction, normalizeMuteList, quoteForSend, undoForSend, validateSend, validateAccount, withDeadline } from './normalize.mjs';
+
+test('recall requires an owned message and both exact Zalo IDs in the same chat',()=>{
+  const cmd={thread_id:'20',thread_type:1,message_id:'9000000000000000111'};
+  const src={type:1,threadId:'20',isSelf:true,data:{msgId:cmd.message_id,cliMsgId:'4444',msgType:'webchat'}};
+  assert.deepEqual(undoForSend(cmd,src),{msgId:cmd.message_id,cliMsgId:'4444'});
+  for(const bad of [{isSelf:false},{type:0},{threadId:'21'},{data:{...src.data,msgType:'chat.undo'}},
+      {data:{...src.data,cliMsgId:undefined}},{data:{...src.data,msgId:'91'}}]){
+    assert.throws(()=>undoForSend(cmd,{...src,...bad}));
+  }
+});
 
 test('native replies require the original message from this chat and keep its full content',()=>{
   const command={account_id:'7',thread_id:'50',thread_type:1,quote:{id:'100',sender_id:'42',text:'preview'}};

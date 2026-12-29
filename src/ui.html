@@ -6244,6 +6244,49 @@ body.welcome .arrival-copy.home-card {width:clamp(390px,35vw,500px);padding:clam
   body.welcome .arrival-copy.home-card {padding:16px 18px;}
   .home-channel {gap:7px;font-size:13px;}
 }
+  .bubble-actions .bubble-act-btn {width:26px;padding:0;justify-content:center}
+  .bubble-act-btn svg {width:15px;height:15px}
+  .bubble-actions:has([aria-expanded=true]) {opacity:1;pointer-events:auto}
+  @container (min-width:420px) {
+    .msg-row {max-width:min(600px,calc(100% - 104px))}
+    .msg-row .bubble-actions {top:50%;left:calc(100% + 6px);right:auto;transform:translateY(-50%)}
+    .msg-row.outgoing .bubble-actions {top:50%;left:auto;right:calc(100% + 6px);transform:translateY(-50%)}
+    .msg-row:hover .bubble-actions,.msg-row:focus-within .bubble-actions {transform:translateY(-50%)}
+  }
+  @container (max-width:419.99px) {
+    .msg-row .bubble-actions,.msg-row.outgoing .bubble-actions {top:-24px;left:auto;right:0;transform:none}
+    .msg-row.incoming .bubble-actions {left:0;right:auto}
+    .msg-row:hover .bubble-actions,.msg-row:focus-within .bubble-actions {transform:none}
+  }
+  #messageMenu,#messageDialog {
+    color:var(--text-primary);background:var(--bg-card);box-shadow:var(--shadow-float);
+    border:1px solid var(--hairline-soft);border-radius:16px;font:inherit
+  }
+  #messageMenu {position:fixed;z-index:2000;padding:5px;width:min(215px,95vw);max-height:calc(100vh - 16px);overflow:auto}
+  #messageMenu button,#messageDialog button {
+    display:flex;align-items:center;gap:10px;color:inherit;border:0;background:none;
+    line-height:1.4;font-family:inherit;font-size:13px;font-weight:600;
+    border-radius:10px;padding:10px 12px;cursor:pointer
+  }
+  #messageMenu button,#msgTargets button {width:100%;text-align:left}
+  #messageMenu span,#msgTargets span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #messageMenu svg {height:17px;width:17px;flex:none}
+  #messageMenu button:is(:hover,:focus-visible),#messageDialog button:is(:hover,:focus-visible),#msgTargets [aria-pressed=true] {background:var(--meta-tint);color:var(--meta-text)}
+  #messageMenu [data-op=recall] {color:#d74550}
+  [data-theme=dark] #messageMenu [data-op=recall] {color:#ff969e}
+  #messageDialog {width:min(400px,94vw);max-height:90vh;padding:20px;margin:auto;overflow:auto}
+  #messageDialog::backdrop {background:#00142080}
+  #messageDialog h2 {font-size:18px;margin:0}
+  #messageDialog p {font-size:13px;line-height:1.5;color:var(--text-secondary);margin:10px 0;overflow-wrap:anywhere}
+  #msgSample {background:var(--bg-card-subtle);border-radius:10px;padding:10px;max-height:90px;overflow:auto}
+  #msgSearch {width:100%;border:1px solid var(--hairline-soft);border-radius:10px;padding:10px;font:inherit;color:inherit;background:var(--bg-card-subtle)}
+  #msgTargets {max-height:min(32vh,260px);overflow:auto;margin-top:6px}
+  #msgTargets img,#msgTargets .msg-avatar {flex-shrink:0}
+  #msgTargets [aria-pressed=true]::after {content:'✓';margin-left:auto}
+  #messageDialog footer {display:flex;gap:8px;justify-content:flex-end;margin-top:15px}
+  #messageDialog #msgConfirm {color:white;background:#08786e}
+  #messageDialog #msgConfirm.danger {background:#b93541}
+  #messageDialog #msgConfirm:disabled {opacity:.45;cursor:default}
 </style>
 </head>
 <body>
@@ -6562,6 +6605,17 @@ body.welcome .arrival-copy.home-card {width:clamp(390px,35vw,500px);padding:clam
     </div>
     <span class="privacy-hint" id="trialPrivacy"><span class="stage-mode"></span> · Không dùng mic hoặc camera thật</span>
   </div>
+</dialog>
+<div id="messageMenu" role="menu" aria-label="Tùy chọn tin nhắn" hidden></div>
+<dialog id="messageDialog" aria-labelledby="msgTitle">
+  <h2 id="msgTitle"></h2>
+  <p id="msgSample"></p>
+  <div id="msgPeople">
+    <input id="msgSearch" type="search" placeholder="Tìm người hoặc nhóm" aria-label="Tìm người hoặc nhóm">
+    <div id="msgTargets"></div>
+  </div>
+  <p id="msgHint" aria-live="polite"></p>
+  <footer><button id="msgCancel">Hủy</button><button id="msgConfirm"></button></footer>
 </dialog>
 <dialog id="sourcePicker" aria-labelledby="sourceTitle" aria-describedby="sourceHint">
   <div class="pick-title"><h2 id="sourceTitle">Chia sẻ màn hình</h2><button id="closePicker" aria-label="Đóng">×</button></div>
@@ -10362,10 +10416,14 @@ function formatRelativeActive(ts) {
   return `Hoạt động ${DATE_FMT.format(new Date(ms))}`;
 }
 
+function channelReady(t) {
+  if(t.platform==='zalo')return state.zalo_state===2;
+  return state.meta_state===2 && (isE2EEThread(t)?state.meta_encrypted_ready:state.meta_web_ready)!==false;
+}
 function buildThreadPresence(t) {
   const isZalo = t.platform === 'zalo';
   const platLabel = isZalo ? 'Zalo' : 'Messenger';
-  const clientConnected = demoMode || (isZalo ? state.zalo_state === 2 : state.meta_state === 2);
+  const clientConnected = demoMode || channelReady(t);
   const typingList = Array.isArray(t.typing) ? t.typing.filter(Boolean) : [];
   const groupChat = isGroupThread(t);
   const memberCount = Math.max(0, Number(t.member_count) || (Array.isArray(t.members) ? t.members.length : 0));
@@ -10736,7 +10794,7 @@ function loadOlderHistory(newer = false) {
     gallerySession.pendingScroll = {newer};
     return;
   }
-  const platformOnline = (t.platform === 'zalo' ? state.zalo_state : state.meta_state) === 2;
+  const platformOnline = channelReady(t);
   if (!platformOnline) return;
   if (threads.some(x => x.platform === t.platform && x.history?.loading)) return;
 
@@ -11911,6 +11969,7 @@ function renderSettingsPopover() {
   if (pop.hidden) return;
   const body = document.getElementById('settingsPopoverBody');
   const { zs, active, warn, err } = getZaloSyncUiState();
+  const partial = state.meta_state===2 && (state.meta_web_ready===false || state.meta_encrypted_ready===false);
   const metaStatusText = state.meta_status || (state.meta_state === 2 ? 'Đã kết nối' : state.meta_state === 1 ? 'Đang mở kết nối…' : 'Chưa kết nối');
   const zaloStatusText = active
     ? (zs?.message || 'Đang đồng bộ từ điện thoại…')
@@ -11929,10 +11988,12 @@ function renderSettingsPopover() {
         <div class="popover-card-actions">
           ${state.meta_state > 0 ? `<button type="button" class="popover-mini-btn" data-render-key="pop-meta-pin" data-popover-action="restore_history" title="Khôi phục lịch sử mã hóa Messenger">Mở PIN</button>` : ''}
           ${state.meta_state > 0 || state.meta_has_session ? `<button type="button" class="popover-mini-btn logout-btn" data-popover-action="logout-meta">Đăng xuất</button>` : ''}
-          <button type="button" class="popover-mini-btn" data-render-key="pop-meta-conn" data-popover-action="connect-meta">${state.meta_state === 2 ? 'Kết nối lại' : 'Kết nối'}</button>
+          ${state.meta_has_session && (state.meta_state !== 2 || partial) ? '<button type="button" class="popover-mini-btn" data-popover-action="retry-meta">Thử lại</button>' : ''}
+          <button type="button" class="popover-mini-btn" data-render-key="pop-meta-conn" data-popover-action="connect-meta">${state.meta_has_session ? 'Đăng nhập lại' : 'Kết nối'}</button>
         </div>
       </div>
       <div class="popover-card-sub">${escapeHtml(metaStatusText)}</div>
+      ${partial?'<div class="popover-card-sub">'+(state.meta_web_ready?'Tin thường đã kết nối · Tin mã hóa đang ngắt':'Tin mã hóa đã kết nối · Tin thường đang ngắt')+'</div>':''}
     </div>
     <div class="popover-card" data-render-key="pop-zalo">
       <div class="popover-card-top">
@@ -12523,7 +12584,7 @@ function renderUI(forceScrollBottom = false) {
 
   if (selectedThread && !demoMode) {
     const isZ = selectedThread.platform === 'zalo';
-    const platOnline = (isZ ? state.zalo_state : state.meta_state) === 2;
+    const platOnline = channelReady(selectedThread);
     const gen = isZ ? (state.zalo_generation || 0) : (state.meta_generation || 0);
     const syncRev = isZ ? (state.zalo_sync_rev || 0) : (state.meta_sync_rev || 0);
     const reconn = isZ ? zaloReconnectSeq : metaReconnectSeq;
@@ -12546,6 +12607,7 @@ function renderUI(forceScrollBottom = false) {
   renderReplyPreview();
   if (!selectedThread) {
     lastRenderedMessages = [];
+    checkMessageContext();
     lastRenderedThreadKey = '';
     const nextHeader = getEffectiveActiveCall() ? '<button class="header-call-chip" id="headerActiveCallChip" data-header-action="open-call-overlay">Đang gọi</button>' : '';
     if (nextHeader !== lastHeaderHtml) {
@@ -12572,7 +12634,7 @@ function renderUI(forceScrollBottom = false) {
   } else {
     homeNameSize.disconnect();
     const isZalo = selectedThread.platform === 'zalo';
-    const clientOnline = demoMode || (isZalo ? state.zalo_state === 2 : state.meta_state === 2);
+    const clientOnline = demoMode || channelReady(selectedThread);
     const presence = buildThreadPresence(selectedThread);
     const selTitle = displayThreadTitle(selectedThread);
     const cached = waitingHydration && cachedConversation(selectedThread);
@@ -12580,6 +12642,7 @@ function renderUI(forceScrollBottom = false) {
     const msgs = restored?.length ? restored : browsing
       ? orderedMessages({ messages: history.messages || [] }) : orderedMessages(selectedThread);
     lastRenderedMessages = msgs;
+    checkMessageContext();
     const e2ee = isE2EEThread(selectedThread);
     const groupChat = isGroupThread(selectedThread);
     const drawerOpen = isDrawerOpen(true);
@@ -12790,8 +12853,9 @@ function renderUI(forceScrollBottom = false) {
                 ${showFooter ? `<div class="bubble-footer" data-render-key="footer">${reactsHtml}${showFooterMeta && (timeStr || statusHtml) ? `<div class="bubble-meta">${timeStr ? `<span>${escapeHtml(timeStr)}</span>` : ''}${statusHtml}</div>` : ''}</div>` : ''}
               </div>
               ${msgText || canReply(m) ? `<div class="bubble-actions" data-render-key="acts">
-                ${msgText ? `<button type="button" class="bubble-act-btn" data-action="copy-msg" data-msg-id="${msgIdAttr}" title="Sao chép nội dung tin nhắn">${SVG_COPY}<span>Sao chép</span></button>` : ''}
-                ${canReply(m) ? `<button type="button" class="bubble-act-btn" data-action="quote-msg" data-msg-id="${msgIdAttr}" aria-label="Trả lời tin nhắn" title="Trả lời">${SVG_QUOTE}</button>` : ''}
+                ${msgText ? `<button type="button" class="bubble-act-btn" data-action="copy-msg" data-msg-id="${msgIdAttr}" aria-label="Sao chép" title="Sao chép nội dung tin nhắn">${SVG_COPY}</button>` : ''}
+                ${canReply(m) ? `<button type="button" class="bubble-act-btn" data-action="quote-msg" data-msg-id="${msgIdAttr}" aria-label="Trả lời tin nhắn" title="Trả lời">${SVG_QUOTE}</button>
+                <button type="button" class="bubble-act-btn" data-action="more-msg" data-msg-id="${msgIdAttr}" aria-haspopup="menu" aria-expanded="false" aria-label="Tùy chọn tin nhắn" title="Thêm tùy chọn"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="2.5" cy="8" r="1.6"/><circle cx="8" cy="8" r="1.6"/><circle cx="13.5" cy="8" r="1.6"/></svg></button>` : ''}
               </div>` : ''}
             </div>
           </div>
@@ -12848,7 +12912,7 @@ function renderUI(forceScrollBottom = false) {
     hintLeft.textContent = uploadingAttachments
       ? 'Đang tải tệp đính kèm lên…'
       : (!clientOnline && !demoMode)
-        ? `${isZalo ? 'Zalo' : 'Messenger'} chưa kết nối — bấm biểu tượng kênh bên trái để kết nối`
+        ? (isZalo ? 'Zalo chưa kết nối' : (e2ee ? 'Kênh mã hóa Messenger' : 'Messenger')+' chưa kết nối · Mở Cài đặt để thử lại')
         : '';
   }
 
@@ -13202,7 +13266,8 @@ settingsPop.addEventListener('click', async (e) => {
     renderSettingsPopover();
     return;
   }
-  if (act === 'connect-meta') connectPlatform('messenger');
+  if (act === 'retry-meta') apiPost({action:'reconnect_messenger'});
+  else if (act === 'connect-meta') connectPlatform('messenger');
   else if (act === 'connect-zalo') connectPlatform('zalo');
   else if (act === 'reconnect-zalo') {
     showToast('Đang kết nối lại Zalo…');
@@ -13511,6 +13576,200 @@ document.getElementById('jumpLatestBtn').addEventListener('click', () => showLat
 
 // Viewport delegation (copy, quote, retry, image lightbox, welcome actions)
 const chatViewportEl = document.getElementById('chatViewport');
+const messageMenu=document.getElementById('messageMenu');
+const messageDialog=document.getElementById('messageDialog');
+const msgUI=id=>document.getElementById('msg'+id);
+let menuAnchor=null, messageContext=null;
+function closeMessageMenu(restore=false) {
+  if(messageMenu.hidden)return;
+  messageMenu.hidden=true;
+  menuAnchor?.setAttribute('aria-expanded','false');
+  if(restore)menuAnchor?.focus({preventScroll:true});
+  menuAnchor=null;
+  messageMenu.replaceChildren();
+}
+function currentMessage(ctx) {
+  if(ctx.key!==selectedKey || homeOpen || demoMode!==ctx.demo)return null;
+  const msg=lastRenderedMessages.find(m=>String(m.id)===ctx.id);
+  return msg && canReply(msg) && msg.own===ctx.own && msg.text===ctx.text ? msg : null;
+}
+function checkMessageContext() {
+  if(messageContext && (!messageMenu.hidden || messageDialog.open) && !currentMessage(messageContext)){
+    closeMessageMenu();
+    messageDialog.close();
+    messageContext=null;
+  }
+}
+function fileSource(att) {
+  if(!att || att.kind==='link')return '';
+  const url=safeUrl(att.url,{allowDataImage:true});
+  return /^(?:data:image\/|https:\/\/|http:\/\/127\.0\.0\.1:\d+\/(?:media\/[\w-]+|photo\/[\da-f-]+\/full)$)/i.test(url)?url:'';
+}
+function attachmentFilename(att,mime='') {
+  const ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif','audio/ogg':'ogg','audio/mpeg':'mp3','video/mp4':'mp4','application/pdf':'pdf'}[mime];
+  const name=String(att.name||'ChatHub-'+att.kind).replace(/[\x00-\x1f\\/:*?"<>|\u202a-\u202e]/g,'_').slice(0,160).trim().replace(/[. ]+$/,'')||'ChatHub';
+  return ext&&!/\.[a-z0-9]{1,8}$/i.test(name)?name+'.'+ext:name;
+}
+async function readMessageFile(att,forward) {
+  const src=fileSource(att);
+  if(!src)throw Error('Tệp gốc chưa sẵn sàng.');
+  const url=src.startsWith('https:')?'/api/media?download=1&url='+encodeURIComponent(src):src;
+  const res=await fetch(url,{credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',
+    headers:url.startsWith('/')?{'X-ChatHub-Token':TOKEN}:{},signal:AbortSignal.timeout(100000)});
+  if(!res.ok)throw Error('Không tải được tệp gốc. Liên kết có thể đã hết hạn.');
+  const checkSize=n=>{if(forward && n>MAX_UPLOAD_BYTES)throw Error('Chỉ chuyển tiếp được tệp tối đa 16 MiB.')};
+  checkSize(Number(res.headers.get('content-length')));
+  const blob=await res.blob();
+  checkSize(blob.size);
+  if(!blob.size)throw Error('Tệp trống.');
+  const mime=res.headers.get('X-File-Type')||blob.type||'application/octet-stream';
+  return {blob,mime,name:attachmentFilename(att,mime)};
+}
+async function downloadMessageFile(att) {
+  try {
+    const file=await readMessageFile(att,false);
+    const a=document.createElement('a');
+    a.download=file.name;
+    a.href=URL.createObjectURL(file.blob);
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href),60000);
+  } catch(err){showToast(err.message,'error')}
+}
+function forwardBody(msg) {
+  let body=replyParts(msg,lastRenderedMessages,lastRenderedMessages.indexOf(msg)).text||'';
+  if(msg.attachments?.length && /^\[(Hình ảnh|Ảnh|Liên kết|Tệp( đính kèm)?|File|Nhãn dán|Video|Tin nhắn thoại|Âm thanh)\]$/i.test(body))body='';
+  for(const a of msg.attachments||[]) {
+    if(a.kind==='link' && /^https?:\/\//.test(safeUrl(a.url)) && !body.includes(a.url))
+      body=[body,a.url].filter(Boolean).join('\n');
+  }
+  return body;
+}
+function openMessageMenu(anchor,msg,point) {
+  const toggle=menuAnchor===anchor&&!point;
+  closeMessageMenu();
+  if(toggle||!canReply(msg))return;
+  menuAnchor=anchor;
+  anchor.setAttribute('aria-expanded','true');
+  const ctx=messageContext={key:selectedKey,id:String(msg.id),own:msg.own,text:msg.text,demo:demoMode};
+  function item(op,label,icon,run) {
+    const b=document.createElement('button');
+    b.type='button'; b.dataset.op=op; b.setAttribute('role','menuitem');
+    b.innerHTML=icon+'<span>'+escapeHtml(label)+'</span>'; b.title=label;
+    b.onclick=()=>{closeMessageMenu();const m=currentMessage(ctx);if(m)run(m)};
+    messageMenu.append(b);
+  }
+  item('reply','Trả lời',SVG_QUOTE,quoteMessageToComposer);
+  if(msg.text)item('copy','Sao chép',SVG_COPY,m=>copyText(replyParts(m,lastRenderedMessages,lastRenderedMessages.indexOf(m)).text));
+  const files=(msg.attachments||[]).map((a,i)=>fileSource(a)?i:-1).filter(i=>i>=0);
+  const forwardIcon=iconPath('M14 4l7 7-7 7v-4C8 14 5 16 3 20c0-8 4-12 11-12z');
+  if(!demoMode && !files.length && forwardBody(msg).trim() && !(msg.attachments||[]).some(a=>a.kind!=='link'))
+    item('forward','Chuyển tiếp',forwardIcon,m=>showMessageDialog(ctx,m,'forward'));
+  for(const i of files){
+    const suffix=files.length>1?' · '+(i+1)+' '+(msg.attachments[i].name||''):'';
+    if(!demoMode)item('forward','Chuyển tiếp'+suffix,forwardIcon,m=>showMessageDialog(ctx,m,'forward',i));
+    item('download','Tải xuống'+suffix,SVG_DOWNLOAD,m=>downloadMessageFile(m.attachments[i]));
+  }
+  if(msg.own&&!demoMode)item('recall','Thu hồi',iconPath('M4 10a8 8 0 1 1 2 8M4 4v6h6'),m=>showMessageDialog(ctx,m,'recall'));
+  messageMenu.hidden=false;
+  const rect=anchor.getBoundingClientRect(),y=point?.clientY??rect.bottom;
+  const x=point?.clientX??(msg.own?rect.right-messageMenu.offsetWidth:rect.left);
+  const h=messageMenu.offsetHeight;
+  messageMenu.style.left=Math.max(8,Math.min(x,innerWidth-messageMenu.offsetWidth-8))+'px';
+  messageMenu.style.top=Math.max(8,Math.min(innerHeight-h-8,y+h+12>innerHeight?(point?.clientY??rect.top)-h-4:y+4))+'px';
+  messageMenu.firstElementChild.focus({preventScroll:true});
+}
+function showMessageDialog(ctx,msg,op,index=-1) {
+  const source=activeThreads().find(t=>threadKey(t)===ctx.key);
+  if(!source || demoMode)return;
+  const recall=op==='recall',body=forwardBody(msg),att=msg.attachments?.[index];
+  const targets=activeThreads().filter(t=>t.account_id===source.account_id&&t.platform===source.platform&&threadKey(t)!==ctx.key);
+  const search=msgUI('Search'),list=msgUI('Targets'),confirm=msgUI('Confirm'),hint=msgUI('Hint');
+  let to='';
+  msgUI('Title').textContent=recall?'Thu hồi tin nhắn?':'Chuyển tiếp qua '+(source.platform==='zalo'?'Zalo':'Messenger');
+  msgUI('Sample').textContent=[att?attachmentFilename(att):'',body.slice(0,220)].filter(Boolean).join(' · ')||replySnippet(msg);
+  msgUI('People').hidden=recall;
+  confirm.textContent=recall?'Thu hồi':'Chuyển tiếp';
+  confirm.classList.toggle('danger',recall);
+  confirm.disabled=!recall;
+  hint.textContent=recall?'Yêu cầu thu hồi tin này với mọi người trong cuộc trò chuyện.':'Chọn một người hoặc nhóm trên cùng tài khoản.';
+  search.value='';
+  const renderTargets=()=>{
+    list.replaceChildren();
+    const term=search.value.trim().toLocaleLowerCase('vi');
+    for(const t of targets) {
+      const title=displayThreadTitle(t);
+      if(!title.toLocaleLowerCase('vi').includes(term))continue;
+      const b=document.createElement('button');
+      b.setAttribute('aria-pressed',String(to===threadKey(t))); b.title=title;
+      b.innerHTML=renderMsgAvatar(title,t.avatar_url,t.platform)+'<span>'+escapeHtml(title)+'</span>';
+      b.onclick=()=>{
+        list.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed','false');
+        b.setAttribute('aria-pressed','true');
+        to=threadKey(t);
+        hint.textContent='Gửi tới '+title;
+        confirm.disabled=false;
+      };
+      list.append(b);
+    }
+    if(!list.childElementCount) list.textContent='Không tìm thấy hội thoại phù hợp.';
+  };
+  search.oninput=()=>{to='';confirm.disabled=true;hint.textContent='';renderTargets()};
+  if(!recall)renderTargets();
+  else list.replaceChildren();
+  confirm.onclick=async()=>{
+    if(confirm.disabled||!currentMessage(ctx))return;
+    confirm.disabled=true;
+    messageDialog.close();
+    const payload={action:recall?'recall_message':'forward',key:ctx.key,message_id:ctx.id};
+    try {
+      if(att){
+        const file=await readMessageFile(att,true);
+        const t=activeThreads().find(row=>threadKey(row)===to);
+        if(!t || !currentMessage(ctx) || fileSource(currentMessage(ctx).attachments?.[index])!==fileSource(att))
+          throw Error('Tin gốc hoặc hội thoại đã thay đổi. Hãy chọn lại.');
+        const qs=new URLSearchParams({forward:'1',platform:t.platform,account_id:t.account_id,thread_id:t.id,filename:file.name,mime:file.mime,caption:body});
+        const res=await fetch('/api/upload?'+qs,{method:'POST',headers:{'X-ChatHub-Token':TOKEN,'Content-Type':file.mime},body:file.blob});
+        const data=await res.json();
+        if(!res.ok||!data.ok)throw Error(data.error||'Không chuyển tiếp được tệp.');
+      }else{
+        const result=await apiPost(recall?payload:{...payload,to,text:body},{quiet:true});
+        if(!result.ok)throw Error(result.error);
+      }
+      showToast(recall?'Đã gửi yêu cầu thu hồi.':'Đã gửi yêu cầu chuyển tiếp.');
+    }catch(err){showToast(err.message,'error')}
+  };
+  messageDialog.showModal();
+  (recall?msgUI('Cancel'):search).focus();
+}
+msgUI('Cancel').onclick=()=>messageDialog.close();
+messageDialog.addEventListener('keydown',e=>e.stopPropagation());
+messageDialog.addEventListener('close',()=>{
+  if(messageDialog.open)return;
+  msgUI('Targets').replaceChildren();
+  msgUI('Search').oninput=msgUI('Confirm').onclick=null;
+  msgUI('Sample').textContent=msgUI('Hint').textContent='';
+});
+messageMenu.addEventListener('keydown',e=>{
+  e.stopPropagation();
+  if(e.key==='Escape')closeMessageMenu(true);
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){
+    e.preventDefault();
+    (e.key==='ArrowDown'?e.target.nextElementSibling||messageMenu.firstChild:e.target.previousElementSibling||messageMenu.lastChild).focus();
+  }
+});
+document.addEventListener('pointerdown',e=>{if(!messageMenu.hidden && !messageMenu.contains(e.target)&&!menuAnchor?.contains(e.target))closeMessageMenu()},true);
+document.addEventListener('focusin',e=>{if(!messageMenu.hidden && !messageMenu.contains(e.target)&&e.target!==menuAnchor)closeMessageMenu()});
+window.addEventListener('resize',()=>closeMessageMenu());
+chatViewportEl.addEventListener('scroll',()=>closeMessageMenu(),{passive:true});
+chatViewportEl.addEventListener('contextmenu',e=>{
+  const anchor=e.target.closest('.msg-row')?.querySelector('[data-action="more-msg"]');
+  const msg=anchor&&lastRenderedMessages.find(m=>String(m.id)===anchor.dataset.msgId);
+  if(!msg||window.getSelection()?.toString())return;
+  e.preventDefault();openMessageMenu(anchor,msg,e);
+});
+
 chatViewportEl.addEventListener('keydown',e=>{
   if(e.target.matches('.msg-image')&&(e.key==='Enter'||e.key===' ')){
     e.preventDefault();
@@ -13554,6 +13813,9 @@ chatViewportEl.addEventListener('click', (e) => {
     toggleDemo();
   } else if (action === 'call-back') {
     initiateCall(actEl.dataset.callMode || 'audio');
+  } else if (action === 'more-msg') {
+    const msg=lastRenderedMessages.find(m=>String(m.id)===actEl.dataset.msgId);
+    if(msg)openMessageMenu(actEl,msg);
   } else if (action === 'copy-msg' || action === 'quote-msg' || action === 'retry-send') {
     const id = actEl.dataset.msgId;
     const msg = lastRenderedMessages.find((m, idx) => String(m.id || `idx-${idx}`) === id);

@@ -822,6 +822,18 @@ export function normalizeUndo(undo) {
 }
 
 // zca-js expects the original message data, including its server/client IDs.
+export function undoForSend(command, source) {
+  const data = source?.data;
+  if (!source?.isSelf || !data || data.msgType === 'chat.undo' ||
+      ![0,1].includes(command.thread_type) || source.type !== command.thread_type ||
+      String(source.threadId) !== command.thread_id || String(data.msgId) !== command.message_id ||
+      !/^[1-9]\d*$/.test(command.message_id) || !/^[1-9]\d*$/.test(String(data.cliMsgId)) ||
+      (Number(data.ttl) > 0 && normalizeTimestampMs(data.ts) + Number(data.ttl) <= Date.now())) {
+    throw new Error('Original Zalo message unavailable');
+  }
+  return { msgId: command.message_id, cliMsgId: String(data.cliMsgId) };
+}
+
 export function quoteForSend(command, source) {
   if (!command.quote) return undefined;
   const d = source?.data;

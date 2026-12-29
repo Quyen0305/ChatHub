@@ -904,7 +904,7 @@ impl Model {
         let mut command = thread.send_command(request_id, text)?;
         let quote = thread.reply_quote(reply_to)?;
         if let Some(q) = &quote { command["quote"] = q.clone(); }
-        thread.draft = text.to_owned();
+        if !request_id.starts_with("forward-") { thread.draft = text.to_owned(); }
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -915,9 +915,9 @@ impl Model {
         } else if thread.snippet.is_empty() {
             thread.snippet = text.to_owned();
         }
-        thread.unread_count = 0;
-        if timestamp > thread.last_read_ts {
-            thread.last_read_ts = timestamp;
+        if !request_id.starts_with("forward-") {
+            thread.unread_count = 0;
+            thread.last_read_ts = thread.last_read_ts.max(timestamp);
         }
         let optimistic = Message {
             id: request_id.to_owned(),
@@ -991,9 +991,9 @@ impl Model {
         } else if thread.snippet.is_empty() {
             thread.snippet = snippet;
         }
-        thread.unread_count = 0;
-        if timestamp > thread.last_read_ts {
-            thread.last_read_ts = timestamp;
+        if !request_id.starts_with("forward-") {
+            thread.unread_count = 0;
+            thread.last_read_ts = thread.last_read_ts.max(timestamp);
         }
         let optimistic = Message {
             id: request_id.to_owned(),
@@ -1032,7 +1032,7 @@ impl Model {
             {
                 if let Some(remote_id) = remote_id.filter(|id| !id.is_empty()) {
                     if let Some(d) = draft
-                        && *d == messages[index].text
+                        && !request_id.starts_with("forward-") && *d == messages[index].text
                     {
                         d.clear();
                     }

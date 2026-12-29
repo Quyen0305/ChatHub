@@ -276,9 +276,10 @@ func (w *worker) saveHistory(ctx context.Context) error {
 		"event":      "session",
 		"request_id": id,
 		"session": session{
-			Cookies: client.GetCookies(),
-			Native:  client.MessengerLite.GetNativeSession(),
-			History: state,
+			DeviceJID: w.preferredDevice(),
+			Cookies:   client.GetCookies(),
+			Native:    client.MessengerLite.GetNativeSession(),
+			History:   state,
 		},
 	})
 	timeout := time.NewTimer(15 * time.Second)

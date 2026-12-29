@@ -34,10 +34,11 @@ func TestCannotSendUnderDifferentAccount(t *testing.T) {
 func TestSavedSessionPreservesFacebookPlatform(t *testing.T) {
     c:=&cookies.Cookies{Platform:metaTypes.Facebook}
     c.UpdateValues(map[cookies.MetaCookieName]string{"c_user":"123","xs":"fixture","datr":"device"})
-    data,err:=json.Marshal(session{Cookies:c})
+    data,err:=json.Marshal(session{Cookies:c,DeviceJID:"123:7@msgr"})
     if err!=nil {t.Fatal("cannot encode fixture session")}
     var restored session
     if json.Unmarshal(data,&restored)!=nil {t.Fatal("cannot decode fixture session")}
+    if restored.DeviceJID!="123:7@msgr" { t.Fatal("saved session lost the local Messenger device") }
     if restored.Cookies.Platform!=metaTypes.Facebook {t.Fatal("saved session lost platform and cannot be restored")}
 }
 

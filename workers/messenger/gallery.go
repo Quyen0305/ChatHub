@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -136,6 +137,10 @@ func (s *galleryServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}()
 		}
 		s.mu.Unlock()
+		if origin, err := url.Parse(r.Header.Get("Origin")); err == nil && origin.Scheme == "http" && origin.Hostname() == "127.0.0.1" && origin.Port() != "" && origin.User == nil {
+			w.Header().Set("Access-Control-Allow-Origin", "http://"+origin.Host)
+			w.Header().Set("Vary", "Origin")
+		}
 		s.serveFile(w, r, file, data)
 		return
 	}

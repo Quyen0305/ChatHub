@@ -25,6 +25,9 @@ test('Zalo PC files are restricted to matching chats and revoked after undo', as
   const url=m.attachments[0].url;
   assert.match(url,/^http:\/\/127\.0\.0\.1:\d+\/photo\/[a-f0-9-]+\/full$/);
   assert.deepEqual(Buffer.from(await (await fetch(url)).arrayBuffer()),png);
+  const origin='http://127.0.0.1:56789';
+  assert.equal((await fetch(url,{headers:{origin}})).headers.get('access-control-allow-origin'),origin);
+  assert.equal((await fetch(url,{headers:{origin:'https://other.invalid'}})).headers.get('access-control-allow-origin'),null);
   const same=photo();
   service.attach(same);
   assert.equal(same.attachments[0].url,url);

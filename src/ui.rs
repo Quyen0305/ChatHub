@@ -513,7 +513,7 @@ impl Drop for WinHttpHandle {
     }
 }
 
-fn fetch_allowlisted_media(parsed: &ParsedMediaUrl) -> Result<(String, Vec<u8>), String> {
+fn fetch_allowlisted_media(parsed: &ParsedMediaUrl, download: bool) -> Result<(String, Vec<u8>), String> {
     unsafe {
         let agent = wide("Mozilla/5.0 (Windows NT 10.0; Win64; x64) ChatHub/1.0");
         let mut session = WinHttpOpen(
@@ -629,7 +629,8 @@ fn fetch_allowlisted_media(parsed: &ParsedMediaUrl) -> Result<(String, Vec<u8>),
         };
         let valid_ct = (content_type.starts_with("image/") && !content_type.contains("svg"))
             || content_type == "application/octet-stream";
-        if !valid_ct {
+        if !valid_ct && (!download || content_type.contains("html") || content_type.contains("svg")
+            || content_type.contains("javascript") || content_type.contains("xml") && content_type.starts_with("text/")) {
             return Err("Định dạng phản hồi không phải hình ảnh hợp lệ.".to_owned());
         }
 
@@ -649,8 +650,8 @@ fn fetch_allowlisted_media(parsed: &ParsedMediaUrl) -> Result<(String, Vec<u8>),
             if read_bytes == 0 {
                 break;
             }
-            if body.len() + read_bytes as usize > MAX_MEDIA_PROXY_BYTES {
-                return Err("Ảnh vượt giới hạn 8 MiB.".to_owned());
+            if body.len() + read_bytes as usize > if download { 64 * 1024 * 1024 } else { MAX_MEDIA_PROXY_BYTES } {
+                return Err("Tệp vượt giới hạn tải.".to_owned());
             }
             body.extend_from_slice(&chunk[..read_bytes as usize]);
         }
@@ -1131,6 +1132,7 @@ struct ActionOutcome {
 }
 
 struct UploadAttachmentRequest {
+    forward: bool,
     index: Option<usize>,
     platform: String,
     account_id: String,
@@ -1929,8 +1931,18 @@ fn handle_http_client(
                 return;
             }
         };
-        match fetch_allowlisted_media(&parsed) {
+        let download = parse_query_param(target, "download") == Some("1");
+        match fetch_allowlisted_media(&parsed, download) {
             Ok((content_type, bytes)) => {
+                if download {
+                    let mime = if content_type.bytes().all(|b| b.is_ascii_alphanumeric() || b"/.+-_".contains(&b)) {
+                        &content_type
+                    } else { "application/octet-stream" };
+                    let head = format!("HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nContent-Disposition: attachment\r\nX-Content-Type-Options: nosniff\r\nContent-Type: application/octet-stream\r\nX-File-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",bytes.len());
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&bytes);
+                    return;
+                }
                 let head = format!(
                     "HTTP/1.1 200 OK\r\nCache-Control: private, max-age=300\r\nX-Content-Type-Options: nosniff\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     bytes.len()
@@ -2112,6 +2124,7 @@ fn handle_http_client(
         if action_tx
             .send(UiActionRequest {
                 kind: UiRequestKind::Upload(UploadAttachmentRequest {
+                    forward: parse_query_param(target, "forward") == Some("1"),
                     index,
                     platform,
                     account_id,
@@ -3292,6 +3305,7 @@ struct App {
     shared_state: SharedState,
     state_rev: u64,
     meta_sync_rev: u64,
+    meta_channels: Option<(bool, bool)>,
     zalo_sync_rev: u64,
     zalo_sync: ZaloSyncState,
     update: crate::update::Update,
@@ -3938,6 +3952,8 @@ impl App {
             "meta_generation": self.workers.get("messenger").map(|w| w.generation).unwrap_or(0),
             "zalo_generation": self.workers.get("zalo").map(|w| w.generation).unwrap_or(0),
             "meta_sync_rev": self.meta_sync_rev,
+            "meta_web_ready": self.meta_channels.map(|c| c.0),
+            "meta_encrypted_ready": self.meta_channels.map(|c| c.1),
             "zalo_sync_rev": self.zalo_sync_rev,
             "zalo_sync": {
                 "stage": self.zalo_sync.stage,
@@ -4283,6 +4299,7 @@ impl App {
         self.save_draft();
         self.model.fail_pending(platform);
         self.online.insert(platform.into(), false);
+        if platform == "messenger" { self.meta_channels = None; }
         self.active_accounts.remove(platform);
         if !resume {
             let _ = self.forget_home_profile(platform);
@@ -4867,18 +4884,25 @@ impl App {
                     self.set_banner(msg);
                     msg.to_owned()
                 }),
-            "reconnect_zalo" => {
-                let resume = self.data.join("zalo.session").exists();
-                self.start("zalo", resume);
-                if self.workers.contains_key("zalo") {
+            "reconnect_zalo" | "reconnect_messenger" => {
+                let platform = if payload["action"] == "reconnect_zalo" { "zalo" } else { "messenger" };
+                let resume = self.data.join(format!("{platform}.session")).is_file();
+                if platform == "messenger" && (!resume || self.auth.open
+                    || self.calls.active_call.as_ref().is_some_and(|c| c.platform == platform)
+                    || self.calls.incoming_call.as_ref().is_some_and(|c| c.platform == platform)
+                    || self.model.threads.iter().any(|t| t.platform == platform && t.messages.iter().any(|m| m.status == "Đang gửi"))) {
+                    return Err("Kiểm tra phiên đăng nhập hoặc chờ cuộc gọi, gửi tin hoàn tất.".into());
+                }
+                self.start(platform, resume);
+                if self.workers.contains_key(platform) {
                     self.dirty = true;
                     Ok(ActionOutcome::default())
                 } else {
                     let msg = self
                         .statuses
-                        .get("zalo")
+                        .get(platform)
                         .cloned()
-                        .unwrap_or_else(|| "Không kết nối lại được Zalo.".to_owned());
+                        .unwrap_or_else(|| format!("Không kết nối lại được {platform}."));
                     self.set_banner(&msg);
                     Err(msg)
                 }
@@ -5523,6 +5547,43 @@ impl App {
                 self.set_banner("Đang mở hội thoại trong Zalo PC…");
                 Ok(ActionOutcome::default())
             }
+            "recall_message" | "forward" => {
+                if !payload["key"].is_string() { return Err("Thiếu hội thoại.".into()); }
+                let idx = self.action_thread_index(payload).ok_or("Hội thoại không tồn tại.")?;
+                let thread = &self.model.threads[idx];
+                let platform = thread.platform.clone();
+                if self.active_accounts.get(&platform) != Some(&thread.account_id)
+                    || self.online.get(&platform) != Some(&true) {
+                    return Err("Kênh chưa kết nối đúng tài khoản.".into());
+                }
+                let id = payload["message_id"].as_str().ok_or("Thiếu mã tin nhắn.")?;
+                let original = thread.reply_quote(id)?.ok_or("Tin nhắn không khả dụng.")?;
+                if payload["action"] == "recall_message" {
+                    if original["own"] != true { return Err("Chỉ được thu hồi tin do bạn gửi.".into()); }
+                    let cmd = json!({"cmd":"recall_message", "account_id":thread.account_id,
+                        "thread_id":thread.id, "thread_type":thread.kind, "message_id":id});
+                    self.write(&platform, &cmd).map_err(|_| "Không gửi được yêu cầu thu hồi.")?;
+                } else {
+                    let account = thread.account_id.clone();
+                    let to = payload["to"].as_str().ok_or("Chọn người nhận.")?;
+                    let dest = self.action_thread_index(&json!({"key":to})).ok_or("Người nhận không còn khả dụng.")?;
+                    let target = &self.model.threads[dest];
+                    if dest == idx || target.platform != platform || target.account_id != account {
+                        return Err("Chọn hội thoại khác trên cùng tài khoản.".into());
+                    }
+                    self.request += 1;
+                    let req = format!("forward-{}-{}", std::process::id(), self.request);
+                    let text = payload["text"].as_str().unwrap_or_default();
+                    let cmd = self.model.queue_reply(dest, &req, text, "")?;
+                    if self.write(&platform, &cmd).is_err() {
+                        self.model.ack(&req, None);
+                        return Err("Không chuyển tiếp được tin nhắn.".into());
+                    }
+                    self.dirty = true;
+                    self.render_chat(false);
+                }
+                Ok(ActionOutcome::default())
+            }
             "set_thread_mute" => {
                 let idx = self.action_thread_index(payload).ok_or("Hội thoại không tồn tại.")?;
                 let enabled = payload["enabled"].as_bool().ok_or("Cài đặt không hợp lệ.")?;
@@ -5651,7 +5712,13 @@ impl App {
             cleanup_file(&req.file_path);
             return Err("Thêm lời trả lời khi gửi kèm tệp trên Zalo.".to_owned());
         }
-        let client_id = format!("upload-{}-{}", std::process::id(), self.request);
+        if req.forward && (self.active_accounts.get(&platform) != Some(&account_id)
+            || req.account_id != account_id || req.thread_id != thread_id || req.platform != platform) {
+            cleanup_file(&req.file_path);
+            return Err("Tài khoản chuyển tiếp đã thay đổi.".into());
+        }
+        let prefix = if req.forward { "forward-upload" } else { "upload" };
+        let client_id = format!("{prefix}-{}-{}", std::process::id(), self.request);
         let kind = classify_attachment_kind(&req.mime, &req.filename);
         let attachment = Attachment {
             kind: kind.to_owned(),
@@ -5692,7 +5759,7 @@ impl App {
             self.render_chat(false);
             return Err(msg.to_owned());
         }
-        self.selected = Some(idx);
+        if !req.forward { self.selected = Some(idx); }
         self.dirty = true;
         self.render_chat(false);
         Ok(ActionOutcome {
@@ -5764,6 +5831,13 @@ impl App {
             event_name,
         );
         self.online.insert(platform.clone(), online);
+        if platform == "messenger" {
+            if !online {
+                self.meta_channels = None;
+            } else if let (Some(web), Some(encrypted)) = (event["web_ready"].as_bool(), event["encrypted_ready"].as_bool()) {
+                self.meta_channels = Some((web, encrypted));
+            }
+        }
         if platform == "messenger" && matches!(event_name, "worker_exit" | "offline" | "error") {
             for t in &mut self.model.threads {
                 if t.platform == "messenger" && t.cover_state != CoverState::Ready {
@@ -5968,6 +6042,9 @@ impl App {
                 }
                 self.dirty = true;
                 self.render_chat(false);
+            }
+            "recall_error" => {
+                self.set_banner(event["text"].as_str().unwrap_or("Chưa xác nhận thu hồi."));
             }
             "sent" | "send_error" => {
                 self.save_draft();
@@ -7076,7 +7153,7 @@ unsafe fn run_native() {
         closing_calls: Vec::new(), live_streams: (false, false), call_window: None, messenger_share: MessengerShare::default(),
         exit_after_hangup: false,
         shared_state,
-        state_rev: 0, meta_sync_rev: 0, zalo_sync_rev: 0,
+        state_rev: 0, meta_sync_rev: 0, meta_channels: None, zalo_sync_rev: 0,
         zalo_sync: ZaloSyncState::default(),
         update: Default::default(),
         calls: CallManager::new(),
@@ -7517,7 +7594,7 @@ mod lifecycle_tests {
             exit_after_hangup: false,
             shared_state: Arc::clone(&shared),
             state_rev: 0,
-            meta_sync_rev: 0,
+            meta_sync_rev: 0, meta_channels: None,
             zalo_sync_rev: 0,
             zalo_sync: ZaloSyncState::default(),
             update: Default::default(),
@@ -8593,6 +8670,7 @@ mod lifecycle_tests {
             let offline_file = uploads_dir.join("aaa_offline.png");
             std::fs::write(&offline_file, b"pngdata").unwrap();
             let err = app.handle_upload_attachment(UploadAttachmentRequest {
+                forward: false,
                 index: None,
                 platform: "zalo".into(),
                 account_id: "z-self".into(),
@@ -8615,6 +8693,7 @@ mod lifecycle_tests {
             std::fs::write(&staged_file, b"pngdata").unwrap();
             let outcome = app
                 .handle_upload_attachment(UploadAttachmentRequest {
+                    forward: false,
                     index: None,
                     platform: "zalo".into(),
                     account_id: "z-self".into(),
@@ -9066,6 +9145,50 @@ mod lifecycle_tests {
         );
         assert!(resp.starts_with("HTTP/1.1 403"), "expected 403: {resp}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn message_actions_validate_owner_account_and_preserve_drafts() {
+        unsafe {
+            for platform in ["messenger","zalo"] {
+                let dir = std::env::temp_dir().join(format!("chathub-ops-{platform}-{}",std::process::id()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let (mut app, _) = make_headless_app(dir.clone());
+                let (worker, cmds) = spawn_mock_worker(1);
+                app.workers.insert(platform.into(), worker);
+                for (thread,id,own) in [("42","mine",true),("42","peer",false),("43","other",false)] {
+                    app.model.apply(&json!({"event":"message","platform":platform,"account_id":"123",
+                        "thread_id":thread,"id":id,"own":own,"sender_id":if own {"123"} else {thread},
+                        "text":"abc","timestamp":1710000000000i64})).unwrap();
+                }
+                let key = format!("{platform}:123:42");
+                let mut recall = json!({"action":"recall_message","key":key,"message_id":"mine"});
+                assert!(app.handle_ui_action(&recall).is_err());
+                app.online.insert(platform.into(),true);
+                app.active_accounts.insert(platform.into(),"wrong".into());
+                assert!(app.handle_ui_action(&recall).is_err());
+                app.active_accounts.insert(platform.into(),"123".into());
+                app.handle_ui_action(&recall).unwrap();
+                let sent=cmds.try_recv().unwrap();
+                assert_eq!(sent["cmd"],"recall_message");
+                assert_eq!(sent["message_id"],"mine");
+                recall["message_id"]=json!("peer");
+                assert!(app.handle_ui_action(&recall).is_err());
+                let dst=app.model.find_thread_index(platform,"123","43").unwrap();
+                app.model.threads[dst].draft="abc".into();
+                app.model.threads[dst].unread_count=3;
+                app.handle_ui_action(&json!({"action":"forward","key":key,"message_id":"peer",
+                    "text":"abc","to":format!("{platform}:123:43")})).unwrap();
+                let sent=cmds.try_recv().unwrap();
+                assert_eq!(sent["thread_id"],"43");
+                app.model.ack(sent["request_id"].as_str().unwrap(),Some("real"));
+                assert_eq!(app.model.threads[dst].draft,"abc");
+                assert_eq!(app.model.threads[dst].unread_count,3);
+                assert!(app.selected.is_none());
+                drop(app);
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
     }
 
     #[test]
