@@ -1461,10 +1461,6 @@
     flex-shrink: 0;
   }
 
-  .history-cue.loading {
-    color: var(--sync-text);
-    font-weight: 600;
-  }
 
   .history-cue.error {
     color: var(--err-text);
@@ -7015,6 +7011,7 @@ let metaReconnectSeq = 0;
 let zaloReconnectSeq = 0;
 let lastAvatarRepairGen = -1;
 let dismissedSyncBannerSig = '';
+let waitingForPhone = false;
 let pendingHistoryLatestKey = '';
 let pendingHistoryLatestUntil = 0;
 let lastRenderedMessages = [];
@@ -11827,7 +11824,7 @@ function getZaloSyncUiState() {
   const active = ['preparing', 'restoring', 'awaiting_phone', 'downloading', 'decoding', 'publishing'].includes(stage);
   const warn = ['blocked', 'unsupported_v2'].includes(stage);
   const err = stage === 'failed';
-  return { zs, stage, active, warn, err, visible: Boolean(!demoMode && zs && (active || warn || err)) };
+  return { zs, stage, active, warn, err, visible: !demoMode && (warn || err) };
 }
 
 function renderSyncBanner() {
@@ -11835,7 +11832,7 @@ function renderSyncBanner() {
   const textEl = document.getElementById('syncBannerText');
   const iconEl = document.getElementById('syncBannerIcon');
   const retryBtn = document.getElementById('syncRetryBtn');
-  const { zs, stage, active, warn, err, visible } = getZaloSyncUiState();
+  const { zs, stage, warn, err, visible } = getZaloSyncUiState();
 
   if (!visible) {
     banner.hidden = true;
@@ -11849,12 +11846,10 @@ function renderSyncBanner() {
 
   banner.className = 'sync-banner' + (err ? ' error' : warn ? ' warn' : '');
   banner.hidden = false;
-  iconEl.innerHTML = active ? `<span class="spin" style="display:inline-flex">${SVG_SYNC}</span>` : SVG_SYNC;
+  iconEl.innerHTML = SVG_SYNC;
   const fallbackMsg = stage === 'unsupported_v2'
     ? 'Zalo điện thoại yêu cầu giao thức sync-v2 chưa hỗ trợ.'
-    : err
-      ? 'Đồng bộ lịch sử điện thoại Zalo chưa hoàn tất.'
-      : 'Đang đồng bộ bản sao lịch sử Zalo từ điện thoại…';
+    : 'Đồng bộ lịch sử điện thoại Zalo chưa hoàn tất.';
   textEl.textContent = zs.message || fallbackMsg;
   retryBtn.hidden = !zs.can_retry;
 }
@@ -12125,6 +12120,11 @@ function updateCharCount() {
 }
 
 function reconcileIncomingState(nextState) {
+  const phoneRequest = nextState.zalo_sync?.stage === 'awaiting_phone';
+  if (phoneRequest && !waitingForPhone && !demoMode) {
+    showToast('Nếu Zalo yêu cầu, hãy xác nhận đồng bộ trên điện thoại.');
+  }
+  waitingForPhone = phoneRequest;
   if (prevMetaState !== -1 && prevMetaState !== 2 && nextState.meta_state === 2) metaReconnectSeq++;
   if (prevZaloState !== -1 && prevZaloState !== 2 && nextState.zalo_state === 2) zaloReconnectSeq++;
   prevMetaState = Number(nextState.meta_state || 0);
@@ -12445,7 +12445,6 @@ function renderUI(forceScrollBottom = false) {
 
   const history = selectedThread?.history;
   const browsing = Boolean(history?.active && (history.loaded || history.before > 0 || (history.messages && history.messages.length > 0)));
-  const platformOtherLoading = Boolean(selectedThread && all.some(x => x.platform === selectedThread.platform && threadKey(x) !== selectedKey && x.history?.loading));
   const waitingHydration = Boolean(selectedThread && !demoMode && state.selected_key !== undefined && state.selected_key !== selectedKey && (selectedThread.messages?.length || 0) <= 1);
 
   const historyToolbar = document.getElementById('historyToolbar');
@@ -12453,23 +12452,14 @@ function renderUI(forceScrollBottom = false) {
   const historyRetryBtn = document.getElementById('historyRetryBtn');
   if (selectedThread && !demoMode) {
     historyToolbar.hidden = false;
-    const isLoading = Boolean(history?.loading || waitingHydration || platformOtherLoading);
     const hasErr = Boolean(history?.error);
     const isNotice = Boolean((browsing && !history.has_more) || (historyGapKey === selectedKey && !browsing));
-    historyToolbar.className = 'history-cue' + (isLoading ? ' loading' : hasErr ? ' error' : isNotice ? ' notice' : '');
-    historyInfo.textContent = history?.loading
-      ? 'Đang tải lịch sử…'
-      : waitingHydration
-        ? 'Đang tải tin nhắn…'
-        : platformOtherLoading
-          ? 'Đang tải lịch sử ở hội thoại khác…'
-          : history?.error
-            ? history.error
-            : (browsing && !history.has_more)
-              ? 'Đã tới cuối phần lịch sử nền tảng cung cấp'
-              : (historyGapKey === selectedKey && !browsing)
-                ? 'Phần lưu trữ thiếu đoạn nối; đang hiển thị tin gần đây.'
-                : '↑ Cuộn lên để xem tin cũ hơn';
+    historyToolbar.className = 'history-cue' + (hasErr ? ' error' : isNotice ? ' notice' : '');
+    historyInfo.textContent = history?.error || (browsing && !history.has_more && !history.loading
+      ? 'Đã tới cuối phần lịch sử nền tảng cung cấp'
+      : historyGapKey === selectedKey && !browsing
+        ? 'Phần lưu trữ thiếu đoạn nối, đang hiển thị tin gần đây.'
+        : '↑ Cuộn lên để xem tin cũ hơn');
     historyRetryBtn.hidden = !hasErr;
     const needsPin = hasErr && history.pin_required && selectedThread.platform==='messenger';
     historyRetryBtn.dataset.action = needsPin ? 'restore_history' : 'retry';
@@ -12549,8 +12539,8 @@ function renderUI(forceScrollBottom = false) {
 
     const syncChipHtml = zaloSyncUi.visible
       ? `<button type="button" class="header-sync-chip ${zaloSyncUi.err ? 'error' : zaloSyncUi.warn ? 'warn' : ''}" id="headerSyncChip" data-header-action="focus-sync" title="${escapeHtml(zaloSyncUi.zs?.message || '')}">
-          <span class="${zaloSyncUi.active ? 'spin' : ''}" style="display:inline-flex">${SVG_SYNC}</span>
-          <span>${zaloSyncUi.active ? 'Zalo đang đồng bộ' : zaloSyncUi.err ? 'Lỗi đồng bộ Zalo' : 'Zalo cần đồng bộ'}</span>
+          <span style="display:inline-flex">${SVG_SYNC}</span>
+          <span>${zaloSyncUi.err ? 'Lỗi đồng bộ Zalo' : 'Zalo cần đồng bộ'}</span>
         </button>`
       : '';
 

@@ -881,6 +881,34 @@ test('selected_key hydration guards premature fetch_older and sync_rev re-seeds 
   await reseed;
 });
 
+test('background sync stays in Settings without a loading bar on Home or inside a chat',async()=>{
+  const tab=await browser.newPage({reducedMotion:'reduce'});
+  await tab.route('**/api/action',route=>route.fulfill({json:{ok:true}}));
+  try {
+    await tab.goto(base+'/?home=1');
+    await tab.evaluate(f=>{
+      state={...f,selected_key:null,recent_key:threadKey(f.threads[0])};
+      reconcileIncomingState(state);renderUI(true);
+    },fixture);
+    for(const home of [true,false]){
+      if(!home)await tab.locator('.resume-chat').click();
+      const stages=await tab.evaluate(()=>{
+        return ['preparing','restoring','awaiting_phone','downloading','decoding','publishing'].map(stage=>{
+          state.zalo_sync={stage,message:'Tiến trình thử '+stage};
+          state.threads[0].history={loading:true};
+          reconcileIncomingState(state);renderUI();
+          return [document.getElementById('syncBanner').hidden,!!document.getElementById('headerSyncChip'),
+            getZaloSyncUiState().active,document.getElementById('historyInfo').textContent.includes('Đang tải')];
+        });
+      });
+      for(const flags of stages)assert.deepEqual(flags,[true,false,true,false]);
+      await tab.locator('#btnSettings').click();
+      assert.match(await tab.locator('#settingsPopoverBody').innerText(),/Tiến trình thử publishing/);
+      await tab.keyboard.press('Escape');
+    }
+  } finally {await tab.close();}
+});
+
 test('Zalo phone-sync banner surfaces stage and triggers retry_zalo_sync',async()=>{
   await page.reload();await loadFixture();
   await page.evaluate(()=>{
