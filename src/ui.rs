@@ -3149,6 +3149,7 @@ impl Default for ZaloSyncState {
 struct Auth {
     hwnd: HWND,
     open: bool,
+    pending: Option<Value>,
     seq: u64,
     platform: String,
     browser: bool,
@@ -3858,6 +3859,7 @@ impl App {
             "threads": threads_json,
             "media_page": self.media_page.as_ref().and_then(|p| p.result.as_ref()),
             "meta_state": m_state,
+            "meta_status": m_txt,
             "zalo_state": z_state,
             "zalo_status": z_txt,
             "meta_has_session": self.data.join("messenger.session").exists(),
@@ -4425,6 +4427,7 @@ impl App {
                                 | "qr"
                                 | "login"
                                 | "connected"
+                                | "history_done"
                                 | "zalo_sync"
                                 | "call_incoming"
                                 | "incoming_call"
@@ -4488,6 +4491,14 @@ impl App {
     }
 
     unsafe fn close_auth(&mut self) {
+        self.hide_auth();
+        if let Some(event) = self.auth.pending.take() {
+            // Recheck the worker generation before showing a deferred dialog.
+            self.event(event);
+        }
+    }
+
+    unsafe fn hide_auth(&mut self) {
         self.auth.open = false;
         if !self.auth.hwnd.is_null() {
             ShowWindow(self.auth.hwnd, SW_HIDE);
@@ -4504,6 +4515,12 @@ impl App {
     }
 
     unsafe fn cancel_auth(&mut self) {
+        if !self.auth.open { return; }
+        if self.auth.history {
+            let _ = self.write("messenger", &json!({"cmd":"cancel_history"}));
+            self.close_auth();
+            return;
+        }
         if let Some(mut login) = self.messenger_login_host.take() {
             login.close();
         }
@@ -4516,7 +4533,7 @@ impl App {
     }
 
     unsafe fn auth_view(&mut self, platform: &str, event: &Value) {
-        self.close_auth();
+        self.hide_auth();
         self.auth.open = true;
         self.auth.seq += 1;
         self.auth.platform = platform.into();
@@ -5124,7 +5141,9 @@ impl App {
                 Ok(ActionOutcome::default())
             }
             "auth_cancel" => {
-                self.cancel_auth();
+                if payload["seq"].as_u64().is_none_or(|seq| seq == self.auth.seq) {
+                    self.cancel_auth();
+                }
                 Ok(ActionOutcome::default())
             }
             "copy" => {
@@ -5607,6 +5626,12 @@ impl App {
             return;
         }
         let event_name = event["event"].as_str().unwrap_or("");
+        if self.auth.pending.as_ref().is_some_and(|pending| {
+            pending["platform"] == platform && (matches!(event_name, "history_done" | "worker_exit" | "error")
+                || (event_name == "connected" && pending["history"] != true))
+        }) {
+            self.auth.pending = None;
+        }
         if let Some(req) = event["request_id"].as_str().filter(|id| id.starts_with("media-"))
             && matches!(event_name, "message" | "history_page")
         {
@@ -5791,6 +5816,12 @@ impl App {
                     self.close_auth();
                 }
                 if platform == "messenger" {
+                    for t in &mut self.model.threads {
+                        if t.platform == platform && t.history.pin_required && event["account_id"] == t.account_id {
+                            t.history.pin_required = false;
+                            t.history.error.clear();
+                        }
+                    }
                     self.meta_sync_rev += 1;
                 }
                 self.update_status(
@@ -5798,9 +5829,19 @@ impl App {
                     event["text"].as_str().unwrap_or("Đã mở bộ nhớ an toàn."),
                 );
             }
-            "qr" | "login" => self.auth_view(&platform, &event),
+            "qr" | "login" => {
+                // Zalo QR and Messenger recovery can arrive in the same startup tick.
+                if self.auth.open && self.auth.platform != platform && (self.auth.history || event["history"] == true) {
+                    self.auth.pending = Some(event);
+                    return;
+                }
+                self.auth_view(&platform, &event);
+            }
             "connected" => {
-                if self.auth.platform == platform {
+                // A chat socket reconnect is not confirmation of secure-storage recovery.
+                if self.auth.open && self.auth.platform == platform && (!self.auth.history
+                    || (!self.auth.account_id.is_empty() && event["account_id"].as_str()
+                        .is_some_and(|id| !id.is_empty() && id != self.auth.account_id))) {
                     self.close_auth();
                 }
                 if platform == "zalo" {
@@ -6152,7 +6193,7 @@ impl App {
                     self.leave_messenger_call();
                 }
                 self.calls.on_platform_reset(&platform);
-                if self.auth.platform == platform && (platform != "messenger" || self.auth.browser) {
+                if self.auth.platform == platform && (platform != "messenger" || self.auth.browser || self.auth.history) {
                     self.close_auth();
                 }
                 if let Some(worker) = self.workers.remove(&platform) {
@@ -6957,7 +6998,7 @@ unsafe fn run_native() {
         model: Model::default(), media_page: None, selected: None, workers: HashMap::new(), reaping: vec![], statuses: HashMap::new(), online: HashMap::new(),
         tx, rx, priority_tx, priority_rx, action_rx, root, data, job, instance_mutex, font,
         extra_fonts: vec![hero_font, title_font, section_font, bold_font, small_font, small_bold_font, tiny_font],
-        auth: Auth { hwnd: auth_hwnd, open: false, seq: 0, platform: String::new(), browser: false, history: false, account_id: String::new(), is_qr: false, is_error: false, instructions: String::new(), submit_label: String::new(), fields_json: vec![], edits: vec![], children: vec![], bitmap: null_mut() },
+        auth: Auth { hwnd: auth_hwnd, open: false, pending: None, seq: 0, platform: String::new(), browser: false, history: false, account_id: String::new(), is_qr: false, is_error: false, instructions: String::new(), submit_label: String::new(), fields_json: vec![], edits: vec![], children: vec![], bitmap: null_mut() },
         generation: 0, request: 0, gdiplus,
         notifications_enabled: true, hide_read_receipts, messenger_viewing: None,
         tray_added: false, last_msg_notify: None, last_unread_title: 0,
@@ -7415,6 +7456,7 @@ mod lifecycle_tests {
             auth: Auth {
                 hwnd: null_mut(),
                 open: false,
+                pending: None,
                 seq: 0,
                 platform: String::new(),
                 browser: false,
@@ -7717,6 +7759,56 @@ mod lifecycle_tests {
             },
             rx,
         )
+    }
+
+    #[test]
+    fn messenger_pin_survives_reconnect_and_other_channel_auth() {
+        unsafe {
+            let (mut app, shared) = make_headless_app(std::env::temp_dir());
+            let (messenger, commands) = spawn_mock_worker(1);
+            let (zalo, _zalo_commands) = spawn_mock_worker(2);
+            app.workers.insert("messenger".into(), messenger);
+            app.workers.insert("zalo".into(), zalo);
+            let pin = json!({"event":"login","history":true,"platform":"messenger","account_id":"self",
+                "_generation":1,"step":{"type":"user_input","instructions":"Nhập PIN",
+                    "user_input":{"fields":[{"id":"pin","type":"password","max_length":6,"input_mode":"numeric"}]}}});
+            let connected = json!({"event":"connected","platform":"messenger","account_id":"self","_generation":1});
+            let qr = json!({"event":"qr","platform":"zalo","text":"Quét QR","_generation":2});
+            app.handle_ui_action(&json!({"action":"restore_history"})).unwrap();
+            assert_eq!(commands.try_recv().unwrap()["cmd"], "history");
+            app.event(qr.clone());
+            app.event(pin.clone());
+            app.event(connected.clone());
+            assert!(app.auth.open && app.auth.is_qr);
+            app.event(json!({"event":"connected","platform":"zalo","_generation":2}));
+            assert!(app.auth.open && app.auth.history);
+            let seq = app.auth.seq;
+            app.event(connected.clone());
+            app.sync_web_snapshot();
+            let snap: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+            assert_eq!(snap["meta_state"], 2);
+            assert_eq!(snap["auth"]["open"], true);
+            assert_eq!(snap["auth"]["seq"], seq);
+            assert_eq!(snap["auth"]["fields"][0]["id"], "pin");
+            app.handle_ui_action(&json!({"action":"auth_cancel","seq":seq-1})).unwrap();
+            assert!(app.auth.open);
+            app.handle_ui_action(&json!({"action":"auth_cancel","seq":seq})).unwrap();
+            assert_eq!(commands.try_recv().unwrap()["cmd"], "cancel_history");
+            assert!(!app.auth.open);
+
+            app.event(pin);
+            app.event(qr);
+            assert!(app.auth.history && app.auth.open);
+            app.handle_ui_action(&json!({"action":"auth_submit","seq":app.auth.seq,
+                "fields":{"pin":"012345"}})).unwrap();
+            let restore = commands.try_recv().unwrap();
+            assert_eq!(restore["cmd"], "restore_history");
+            assert_eq!(restore["account_id"], "self");
+            assert_eq!(restore["fields"]["pin"], "012345");
+            assert!(app.auth.open && app.auth.is_qr);
+            app.event(json!({"event":"history_done","platform":"messenger","account_id":"self","_generation":1}));
+            assert!(app.auth.open && app.auth.is_qr);
+        }
     }
 
     #[test]

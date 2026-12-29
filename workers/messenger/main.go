@@ -423,7 +423,6 @@ type worker struct {
 	socketLive         atomic.Bool
 	dgwConnected       atomic.Bool
 	e2eeConnected      atomic.Bool
-	pinPromptOpen      atomic.Bool
 
 	// History & backup upload state.
 	historyMu          sync.Mutex
@@ -438,7 +437,9 @@ type worker struct {
 	historyAck         chan command
 	historyAckMu       sync.Mutex
 	historyWaiters     map[string]chan bool
-	historyPrompted    atomic.Bool
+	historyPromptMu    sync.Mutex
+	historyPrompted    bool
+	historyWaiting     bool
 	historyPending     atomic.Bool
 	historyPriorityID  atomic.Value
 
@@ -772,25 +773,17 @@ func (w *worker) installClientEventHandler(c *messagix.Client) {
 		case *messagix.ConnectedEvent:
 			w.socketLive.Store(true)
 			w.dgwConnected.Store(true)
-			if !w.pinPromptOpen.Load() {
-				msg := "Messenger: đã kết nối kênh hội thoại."
-				if w.e2eeConnected.Load() {
-					msg = "Messenger đã kết nối, có kênh mã hóa."
-				}
-				emit(map[string]any{"event": "connected", "text": msg})
-			} else {
-				status("Messenger: đã kết nối kênh hội thoại.")
+			msg := "Messenger: đã kết nối kênh hội thoại."
+			if w.e2eeConnected.Load() {
+				msg = "Messenger đã kết nối, có kênh mã hóa."
 			}
+			emit(map[string]any{"event": "connected", "text": msg})
 			w.drainDeferredMetadata()
 			go w.backfillInboxThreads(c)
 		case *messagix.ReconnectedEvent:
 			w.socketLive.Store(true)
 			w.dgwConnected.Store(true)
-			if !w.pinPromptOpen.Load() {
-				emit(map[string]any{"event": "connected", "text": "Messenger: đã kết nối lại kênh hội thoại."})
-			} else {
-				status("Messenger: đã kết nối lại kênh hội thoại.")
-			}
+			emit(map[string]any{"event": "connected", "text": "Messenger: đã kết nối lại kênh hội thoại."})
 			w.drainDeferredMetadata()
 		case *messagix.TransientDisconnectEvent:
 			w.socketLive.Store(false)
@@ -1260,7 +1253,9 @@ func main() {
 		case "send_attachment":
 			go w.sendAttachment(c)
 		case "history":
-			go w.beginHistory()
+			go w.beginHistory(true)
+		case "cancel_history":
+			w.cancelHistoryPrompt()
 		case "refresh_metadata":
 			w.refreshMetadata()
 		case "restore_history":

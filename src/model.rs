@@ -376,6 +376,7 @@ pub struct HistoryWindow {
     pub newer_end: bool,
     pub has_more: bool,
     pub error: String,
+    pub pin_required: bool,
     pub messages: Vec<Message>,
     pending: Vec<Message>,
     detached_tail: bool,
@@ -631,6 +632,7 @@ impl Thread {
                 "request_id": self.history.request_id,
                 "has_more": self.history.has_more,
                 "error": self.history.error,
+                "pin_required": self.history.pin_required,
                 "messages": encode_messages(if selected { &self.history.messages } else { &[] }),
             },
         })
@@ -864,6 +866,7 @@ impl Model {
                 thread.history.loading = false;
                 thread.history.pending.clear();
                 thread.history.request_id.clear();
+                thread.history.pin_required = false;
                 thread.history.error =
                     "Kết nối đã dừng khi tải lịch sử. Kết nối lại rồi thử tiếp.".into();
                 if !thread.history.loaded {
@@ -1089,6 +1092,7 @@ impl Model {
                 && t.history.request_id == req_id
         }) {
             thread.history.loading = false;
+            thread.history.pin_required = false;
             thread.history.error = error;
             thread.history.pending.clear();
             if !thread.history.loaded {
@@ -1514,6 +1518,7 @@ impl Model {
                 }
                 thread.history.loading = false;
                 thread.history.error = error.into_owned();
+                thread.history.pin_required = event["pin_required"] == true && !thread.history.error.is_empty();
                 if thread.history.error.is_empty() {
                     let h = &mut thread.history;
                     let was_loaded = h.loaded;
@@ -1733,6 +1738,7 @@ impl Model {
             thread.history.request_id = get_str(event, "request_id").into_owned();
             thread.history.pending.clear();
             thread.history.error.clear();
+            thread.history.pin_required = false;
             thread.history.newer = event["newer"].as_bool().unwrap_or(false);
             return Ok(());
         }

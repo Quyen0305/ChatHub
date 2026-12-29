@@ -2525,16 +2525,8 @@ func (w *worker) handleE2EEEvent(event any) {
 		w.mu.Lock()
 		w.e2eeHistory = false
 		w.mu.Unlock()
-		if !w.pinPromptOpen.Load() {
-			emit(map[string]any{"event": "connected", "text": "Messenger đã kết nối, có kênh mã hóa."})
-		} else {
-			status("Messenger đã kết nối, có kênh mã hóa.")
-		}
-		if w.historyPrompted.CompareAndSwap(false, true) {
-			go w.beginHistory()
-		} else if w.historyReady() {
-			w.startHistory()
-		}
+		emit(map[string]any{"event": "connected", "text": "Messenger đã kết nối, có kênh mã hóa."})
+		go w.beginHistory(false)
 	case *events.Disconnected:
 		w.e2eeConnected.Store(false)
 		w.mu.Lock()

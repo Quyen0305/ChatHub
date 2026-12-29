@@ -11689,7 +11689,7 @@ async function submitAuth() {
 }
 
 function cancelAuth() {
-  apiPost({ action: 'auth_cancel' });
+  apiPost({ action: 'auth_cancel', seq:state.auth?.seq });
 }
 
 function previewTextForThread(t, last) {
@@ -11864,7 +11864,7 @@ function renderSettingsPopover() {
   if (pop.hidden) return;
   const body = document.getElementById('settingsPopoverBody');
   const { zs, active, warn, err } = getZaloSyncUiState();
-  const metaStatusText = state.meta_state === 2 ? 'Đã kết nối · E2EE sẵn sàng' : state.meta_state === 1 ? 'Đang mở kết nối…' : 'Chưa kết nối';
+  const metaStatusText = state.meta_status || (state.meta_state === 2 ? 'Đã kết nối' : state.meta_state === 1 ? 'Đang mở kết nối…' : 'Chưa kết nối');
   const zaloStatusText = active
     ? (zs?.message || 'Đang đồng bộ từ điện thoại…')
     : (warn || err)
@@ -11880,7 +11880,7 @@ function renderSettingsPopover() {
       <div class="popover-card-top">
         <span class="popover-card-title"><span class="inline-dot ${state.meta_state === 2 ? 'online' : state.meta_state === 1 ? 'warn' : ''}"></span>Messenger</span>
         <div class="popover-card-actions">
-          ${state.meta_state === 2 ? `<button type="button" class="popover-mini-btn" data-render-key="pop-meta-pin" data-popover-action="restore_history">Mở PIN</button>` : ''}
+          ${state.meta_state > 0 ? `<button type="button" class="popover-mini-btn" data-render-key="pop-meta-pin" data-popover-action="restore_history" title="Khôi phục lịch sử mã hóa Messenger">Mở PIN</button>` : ''}
           ${state.meta_state > 0 || state.meta_has_session ? `<button type="button" class="popover-mini-btn logout-btn" data-popover-action="logout-meta">Đăng xuất</button>` : ''}
           <button type="button" class="popover-mini-btn" data-render-key="pop-meta-conn" data-popover-action="connect-meta">${state.meta_state === 2 ? 'Kết nối lại' : 'Kết nối'}</button>
         </div>
@@ -12471,6 +12471,9 @@ function renderUI(forceScrollBottom = false) {
                 ? 'Phần lưu trữ thiếu đoạn nối; đang hiển thị tin gần đây.'
                 : '↑ Cuộn lên để xem tin cũ hơn';
     historyRetryBtn.hidden = !hasErr;
+    const needsPin = hasErr && history.pin_required && selectedThread.platform==='messenger';
+    historyRetryBtn.dataset.action = needsPin ? 'restore_history' : 'retry';
+    historyRetryBtn.textContent = needsPin ? 'Mở PIN' : 'Thử lại';
   } else {
     historyToolbar.hidden = true;
     historyRetryBtn.hidden = true;
@@ -13163,7 +13166,6 @@ settingsPop.addEventListener('click', async (e) => {
     showToast('Đang yêu cầu đồng bộ lại lịch sử Zalo…');
     apiPost({ action: 'retry_zalo_sync' });
   } else if (act === 'restore_history') {
-    showToast('Đang mở hộp thoại khôi phục lịch sử Messenger…');
     apiPost({ action: 'restore_history' });
   }
   toggleSettingsPopover(false);
@@ -13450,7 +13452,11 @@ document.getElementById('syncDismissBtn').addEventListener('click', () => {
   if (zs) dismissedSyncBannerSig = `${zs.stage || ''}:${zs.reason || ''}:${zs.message || ''}`;
   document.getElementById('syncBanner').hidden = true;
 });
-document.getElementById('historyRetryBtn').addEventListener('click', () => {
+document.getElementById('historyRetryBtn').addEventListener('click', e => {
+  if (e.currentTarget.dataset.action === 'restore_history') {
+    apiPost({ action: 'restore_history' });
+    return;
+  }
   historyRequests.clear();
   loadOlderHistory(false);
 });

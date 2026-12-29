@@ -400,6 +400,59 @@ test('transcript sorts both directions chronologically and separates calendar da
   assert.deepEqual(await page.locator('.bubble-text').allTextContents(),['Tin hôm trước','Tin sáng nay','Tin mới nhất từ bạn']);
   assert.equal(await page.locator('.date-divider').count(),2);
 });
+test('Messenger PIN opens while connecting on Home and directly from encrypted history',async()=>{
+  const tab=await browser.newPage({viewport:{width:920,height:620},reducedMotion:'reduce'});
+  const requests=[];
+  await tab.route('**/api/action',route=>{
+    requests.push(route.request().postDataJSON());
+    return route.fulfill({json:{ok:true}});
+  });
+  try {
+    await tab.goto(base);
+    await tab.evaluate(()=>{
+      state={meta_state:1,meta_has_session:true,threads:[],meta_status:'Đang chờ kết nối mã hóa'};
+      renderUI();
+    });
+    await tab.locator('#btnSettings').click();
+    const open=tab.locator('[data-popover-action=restore_history]');
+    assert.ok(await open.isVisible());
+    assert.match(await tab.locator('#settingsPopoverBody').innerText(),/Đang chờ kết nối mã hóa/);
+    const sent=tab.waitForRequest(r=>r.url().endsWith('/api/action')&&r.postDataJSON()?.action==='restore_history');
+    await open.click();await sent;
+    await tab.evaluate(()=>{
+      state.auth={open:true,history:true,seq:1,platform:'messenger',is_error:true,instructions:'Đang chờ kết nối mã hóa.'};
+      renderUI();
+    });
+    assert.ok(await tab.locator('#authModal').isVisible());
+    assert.ok(await tab.locator('#authSubmitBtn').isHidden());
+    await tab.evaluate(()=>{
+      state.meta_state=2;
+      state.auth={open:true,history:true,seq:2,platform:'messenger',submit_label:'Khôi phục lịch sử',
+        fields:[{id:'pin',name:'PIN',type:'password',max_length:6,input_mode:'numeric'}]};
+      renderUI();
+    });
+    const boxes=tab.locator('.pin-otp-box');
+    assert.equal(await boxes.count(),6);
+    assert.ok(await boxes.first().isVisible());
+    assert.ok(await boxes.last().isVisible());
+    await tab.keyboard.type('01');
+    await tab.evaluate(()=>{state.meta_sync_rev=2;renderUI();});
+    assert.equal(await tab.locator('[data-field-id=pin]').inputValue(),'01');
+    await tab.locator('#authCancelBtn').click();
+    await tab.evaluate(f=>{
+      state=f;selectedKey=threadKey(f.threads[0]);
+      f.threads[0].history={error:'Cần mở bộ nhớ an toàn',pin_required:true};
+      renderUI(true);
+    },fixture);
+    assert.equal(await tab.locator('#historyRetryBtn').innerText(),'Mở PIN');
+    const reopen=tab.waitForRequest(r=>r.url().endsWith('/api/action')&&r.postDataJSON()?.action==='restore_history');
+    await tab.locator('#historyRetryBtn').click();await reopen;
+    assert.equal(requests.filter(r=>r.action==='restore_history').length,2);
+    assert.ok(requests.some(r=>r.action==='auth_cancel'&&r.seq===2));
+    assert.ok(!requests.some(r=>r.action==='auth_submit'));
+  } finally {await tab.close();}
+});
+
 test('PIN dialog masks input, clears submitted PIN and binds submission to dialog sequence',async()=>{
   await loadFixture();
   await page.evaluate(()=>{state.auth={open:true,seq:9,platform:'messenger',history:true,instructions:'PIN giả để kiểm thử',submit_label:'Khôi phục lịch sử',fields:[{id:'pin',name:'PIN',type:'password',max_length:6,input_mode:'numeric'}]};renderUI();});

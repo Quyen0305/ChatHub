@@ -28,6 +28,69 @@ func TestHistoryPINRejectsMalformedInputBeforeAnyNetworkUse(t *testing.T) {
 	}
 }
 
+func TestHistoryDialogWaitsForEncryptedChannelAndReopensOnRequest(t *testing.T) {
+	w := metadataWorker()
+	out := captureMetadataEvents(t, func() {
+		w.beginHistory(false)
+		if w.historyPrompted {
+			t.Fatal("early connection consumed the prompt")
+		}
+		w.beginHistory(true)
+		w.historyDialog(false, true)
+		w.historyDialog(false, true)
+		w.cancelHistoryPrompt()
+		w.historyDialog(false, true)
+		w.historyDialog(true, true)
+	})
+	if len(out) != 3 {
+		t.Fatalf("expected waiting, automatic PIN, manual PIN, got %v", out)
+	}
+	for i, event := range out {
+		if event["event"] != "login" || event["history"] != true {
+			t.Fatalf("missing history dialog: %v", event)
+		}
+		step := event["step"].(map[string]any)
+		fields := step["user_input"].(map[string]any)["fields"].([]any)
+		if i == 0 {
+			if step["type"] != "notice" || len(fields) != 0 {
+				t.Fatal("waiting for connection must not collect a PIN")
+			}
+		} else if len(fields) != 1 || fields[0].(map[string]any)["id"] != "pin" ||
+			fields[0].(map[string]any)["max_length"] != float64(6) {
+			t.Fatal("missing six-digit PIN field")
+		}
+	}
+}
+
+func TestPendingHistoryDialogCanBeDismissedAndManualRequestsAlwaysRespond(t *testing.T) {
+	w := metadataWorker()
+	out := captureMetadataEvents(t, func() {
+		w.beginHistory(true)
+		w.cancelHistoryPrompt()
+		w.historyDialog(false, true)
+		w.historyBusy.Store(true)
+		w.historyDialog(true, true)
+		w.historyBusy.Store(false)
+		w.historyLocked.Store(true)
+		w.historyDialog(true, true)
+		w.historyLocked.Store(false)
+		w.history = &historyState{AccountID: "1", Device: &securehistory.Device{}}
+		w.historyDialog(true, true)
+		w.history.Device.ID = "enrolled"
+		if !w.historyDialog(true, true) {
+			t.Fatal("already enrolled account should sync")
+		}
+	})
+	if len(out) != 5 {
+		t.Fatalf("unexpected dialogs: %v", out)
+	}
+	for _, event := range out {
+		if event["history"] != true || event["step"].(map[string]any)["type"] != "notice" {
+			t.Fatalf("expected an explanation without asking for PIN: %v", event)
+		}
+	}
+}
+
 func TestOversizedArchivedMediaCannotBreakHostFrameLimit(t *testing.T) {
 	events := captureMetadataEvents(t, func() {
 		emit(map[string]any{"event": "message", "id": "image", "thread_id": "42", "text": "[Hình ảnh]", "attachments": []map[string]any{{"kind": "image", "url": strings.Repeat("a", 1100000), "preview_url": strings.Repeat("a", 1100000)}}})

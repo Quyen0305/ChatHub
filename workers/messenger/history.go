@@ -99,7 +99,6 @@ func historyFailure(err error) (string, bool) {
 }
 
 func (w *worker) emitHistoryStep(message string, notice bool) {
-	w.pinPromptOpen.Store(!notice)
 	emit(historyStep(message, notice))
 }
 
@@ -122,52 +121,89 @@ func (w *worker) deliverHistoryAck(c command) {
 	}
 }
 
-func (w *worker) beginHistory() {
-	client := w.getClient()
-	e2ee := w.getE2EE()
-	if client == nil || e2ee == nil || !e2ee.IsConnected() {
-		status("Đang chờ kênh mã hóa Messenger để mở bộ nhớ an toàn.")
-		return
+func (w *worker) cancelHistoryPrompt() {
+	w.historyPromptMu.Lock()
+	w.historyWaiting = false
+	w.historyPrompted = true
+	w.historyPromptMu.Unlock()
+}
+
+// A manual request always gets a dialog. Only consume the automatic prompt
+// when the encrypted channel is ready to accept a PIN.
+func (w *worker) historyDialog(manual, connected bool) bool {
+	if !connected {
+		if manual {
+			w.historyWaiting = true
+			w.emitHistoryStep("Đang chờ kết nối mã hóa Messenger. Hộp nhập PIN sẽ hiện khi kết nối sẵn sàng. Nếu chờ lâu, hãy kết nối lại Messenger trong Cài đặt.", true)
+		}
+		return false
 	}
-	if w.historyBusy.Load() {
-		status("Messenger đang xử lý lịch sử mã hóa…")
-		return
+	manual = manual || w.historyWaiting
+	w.historyWaiting = false
+	if !manual && w.historyPrompted {
+		return w.historyReady()
 	}
 	if w.historyLocked.Load() {
+		w.historyPrompted = true
 		w.emitHistoryStep("Messenger báo đã hết lượt thử PIN. Kiểm tra bộ nhớ an toàn trong ứng dụng chính thức.", true)
-		return
+		return false
 	}
+	if w.historyBusy.Load() {
+		if manual {
+			w.emitHistoryStep("Messenger đang xử lý lịch sử mã hóa. Vui lòng chờ hoàn tất.", true)
+		}
+		return false
+	}
+	w.historyPrompted = true
 	w.historyMu.Lock()
 	state := w.history
 	w.historyMu.Unlock()
 	if state != nil && state.Device != nil {
-		if state.Device.ID == "" {
+		if state.Device.ID == "" || !accountMatches(state.AccountID, w.getUserID()) {
 			w.emitHistoryStep("Lượt đăng ký bộ nhớ an toàn trước chưa được Messenger xác nhận. ChatHub đã dừng để tránh đăng ký lặp; kiểm tra các thiết bị trong bộ nhớ an toàn Messenger trước khi xử lý lại.", true)
-			return
+			return false
 		}
-		if w.historyDirty.Load() {
-			saveCtx, cancel := context.WithTimeout(w.baseContext(), 15*time.Second)
-			if err := w.saveHistory(saveCtx); err == nil {
-				w.historyDirty.Store(false)
-			}
-			cancel()
+		if manual {
+			w.emitHistoryStep("Bộ nhớ an toàn Messenger đã mở trên thiết bị này. ChatHub sẽ đồng bộ lịch sử mà không cần nhập lại PIN.", true)
 		}
-		w.startHistory()
-		return
+		return true
 	}
 	w.emitHistoryStep("Khôi phục lịch sử Messenger trên thiết bị này.", false)
+	return false
+}
+
+func (w *worker) beginHistory(manual bool) {
+	w.historyPromptMu.Lock()
+	e2ee := w.getE2EE()
+	syncHistory := w.historyDialog(manual, w.getClient() != nil && e2ee != nil && e2ee.IsConnected())
+	w.historyPromptMu.Unlock()
+	if !syncHistory {
+		return
+	}
+	if w.historyDirty.Load() {
+		saveCtx, cancel := context.WithTimeout(w.baseContext(), 15*time.Second)
+		if err := w.saveHistory(saveCtx); err == nil {
+			w.historyDirty.Store(false)
+		}
+		cancel()
+	}
+	w.startHistory()
 }
 
 func (w *worker) submitHistory(c command) {
 	pin := []byte(c.Fields["pin"])
 	delete(c.Fields, "pin")
-	w.pinPromptOpen.Store(false)
 	client := w.getClient()
 	e2ee := w.getE2EE()
 	userID := w.getUserID()
-	if !accountMatches(c.AccountID, userID) || client == nil || e2ee == nil || !e2ee.IsConnected() {
+	if !accountMatches(c.AccountID, userID) {
 		clear(pin)
-		status("Phiên khôi phục không còn hợp lệ. Chọn Khôi phục lịch sử lại.")
+		w.emitHistoryStep("Phiên khôi phục không còn hợp lệ. Chọn Mở PIN lại trong Cài đặt.", true)
+		return
+	}
+	if client == nil || e2ee == nil || !e2ee.IsConnected() {
+		clear(pin)
+		go w.beginHistory(true)
 		return
 	}
 	if w.historyLocked.Load() {
@@ -182,6 +218,7 @@ func (w *worker) submitHistory(c command) {
 	}
 	if !w.historyBusy.CompareAndSwap(false, true) {
 		clear(pin)
+		w.emitHistoryStep("Messenger đang xử lý lịch sử mã hóa. Vui lòng chờ hoàn tất.", true)
 		return
 	}
 	go func() {
@@ -207,7 +244,6 @@ func (w *worker) submitHistory(c command) {
 			w.emitHistoryStep(message, notice)
 			return
 		}
-		w.pinPromptOpen.Store(false)
 		emit(map[string]any{"event": "history_done", "text": "Đã mở bộ nhớ an toàn. Đang tải lịch sử Messenger…"})
 		w.fetchKnownHistory("")
 	}()
@@ -746,9 +782,11 @@ func (w *worker) startOlderHistory(c command) {
 	ready := w.history != nil && w.history.AccountID == c.AccountID && w.history.Device != nil && w.history.Device.ID != ""
 	w.historyMu.Unlock()
 	if !ready {
-		done(0, false, "", "Cần mở bộ nhớ an toàn Messenger bằng PIN để xem lịch sử mã hóa.")
-		if !w.historyLocked.Load() && w.historyPrompted.CompareAndSwap(false, true) {
-			go w.beginHistory()
+		emit(map[string]any{"event": "history_page", "thread_id": c.ThreadID, "request_id": c.RequestID,
+			"before": 0, "after": 0, "has_more": false, "pin_required": true,
+			"error": "Cần mở bộ nhớ an toàn Messenger bằng PIN để xem lịch sử mã hóa."})
+		if !w.historyLocked.Load() {
+			go w.beginHistory(false)
 		}
 		return
 	}
