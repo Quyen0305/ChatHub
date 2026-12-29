@@ -217,6 +217,37 @@ test('Home counts unread messages without selecting a chat, restores the draft a
   } finally { await tab.close(); }
 });
 
+test('Home keeps the greeting and buttons in place while the account profile loads',async()=>{
+  const tab=await browser.newPage({viewport:{width:1164,height:760},reducedMotion:'reduce'});
+  try {
+    await tab.route('**/api/action',r=>r.fulfill({json:{ok:true}}));
+    await tab.goto(base+'/?home=1');
+    await tab.evaluate(f=>{
+      state={...f,meta_state:1,zalo_state:1,selected_key:null,profile_name:null};
+      reconcileIncomingState(state);renderUI(true);
+    },fixture);
+    const positions=await tab.evaluate(async()=>{
+      await document.fonts.ready;
+      const measure=()=>['.home-card','.home-card h2','.home-channels','.resume-chat']
+        .map(selector=>document.querySelector(selector).getBoundingClientRect().top);
+      const before=measure();
+      state.profile_name='Tên tài khoản thử';
+      state.zalo_state=2;
+      state.zalo_sync={stage:'restoring',message:'Đang kiểm tra bản lịch sử Zalo đã lưu trên máy…'};
+      reconcileIncomingState(state);renderUI();
+      const during=measure();
+      state.meta_state=2;state.zalo_sync={stage:'ready'};
+      reconcileIncomingState(state);renderUI();
+      return [before,during,measure()];
+    });
+    for (const next of positions.slice(1)) {
+      assert.ok(next.every((y,i)=>Math.abs(y-positions[0][i])<=1),JSON.stringify(positions));
+    }
+    assert.equal(await tab.locator('.home-name').textContent(),'Tên tài khoản thử');
+    assert.ok(await tab.locator('#syncBanner').isHidden());
+  } finally {await tab.close();}
+});
+
 test('Home waits for the correct saved account on startup and updates the scene by hour',async()=>{
   const tab=await browser.newPage({reducedMotion:'reduce'});
   try {

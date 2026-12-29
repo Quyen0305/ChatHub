@@ -733,7 +733,7 @@ func (w *worker) connect(s *session) {
 	w.installClientEventHandler(c)
 	w.syncTable(ctx, initial, true, false, false)
 	if name := strings.TrimSpace(user.GetName()); name != "" {
-		emit(map[string]any{"event": "contact", "id": strconv.FormatInt(user.GetFBID(), 10), "name": name})
+		emit(map[string]any{"event": "contact", "id": strconv.FormatInt(user.GetFBID(), 10), "name": name, "account_profile": true})
 	}
 
 	if err = c.Connect(w.baseContext()); err != nil {

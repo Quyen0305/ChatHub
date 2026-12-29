@@ -44,6 +44,7 @@ mod gallery_cache;
 const EMBEDDED_UI_HTML: &str = include_str!("ui.html");
 const APPEARANCE_PREF: &str = "appearance.pref";
 const LAST_CHAT_PREF: &str = "last-chat.pref";
+const HOME_NAME_PREF: &str = "home-name.pref";
 
 // The localhost WebView gets a new port (and localStorage origin) at each launch.
 fn appearance_query(prefs: &Value) -> Option<String> {
@@ -3231,6 +3232,34 @@ impl MediaPage {
     }
 }
 
+struct HomeProfile {
+    platform: String,
+    account: String,
+    name: String,
+}
+
+impl HomeProfile {
+    fn new(platform: &str, account: &str, name: &str) -> Option<Self> {
+        let name = name.trim();
+        if account.is_empty() || name.is_empty() || name == account || name == "Bạn"
+            || name.chars().all(|c| c.is_ascii_digit()) || name.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Self { platform: platform.into(), account: account.into(), name: name.into() })
+    }
+
+    fn restore(dir: &Path, platform: &str, session: &Value) -> Option<Self> {
+        let account = match platform {
+            "messenger" => session["cookies"]["c_user"].as_str()?,
+            "zalo" => session["chathub_account_id"].as_str()?,
+            _ => return None,
+        };
+        let saved: Value = serde_json::from_slice(&secure::load(&dir.join(HOME_NAME_PREF)).ok()?).ok()?;
+        if saved["platform"] != platform || saved["account"] != account { return None; }
+        Self::new(platform, account, saved["name"].as_str()?)
+    }
+}
+
 struct App {
     hwnd: HWND,
     list: HWND,
@@ -3268,6 +3297,7 @@ struct App {
     update: crate::update::Update,
     calls: CallManager,
     active_accounts: HashMap<String, String>,
+    home_profiles: Vec<HomeProfile>,
     last_chat: Option<String>,
     banner: String,
     banner_seq: u64,
@@ -3735,6 +3765,50 @@ fn has_multiple_accounts(threads: &[chat_hub::model::Thread], platform: &str) ->
 }
 
 impl App {
+    fn save_home_name(&self) -> io::Result<()> {
+        let path = self.data.join(HOME_NAME_PREF);
+        if let Some(p) = self.home_profiles.first() {
+            let value = json!({"platform":p.platform, "account":p.account, "name":p.name});
+            secure::save(&path, value.to_string().as_bytes())
+        } else {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            }
+        }
+    }
+
+    fn forget_home_profile(&mut self, platform: &str) -> io::Result<()> {
+        let selected = if let Some(p) = self.home_profiles.first() {
+            p.platform == platform
+        } else {
+            // A saved account can be signed out even when startup skipped session restore.
+            secure::load(&self.data.join(HOME_NAME_PREF)).ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|saved| saved["platform"] == platform)
+        };
+        self.home_profiles.retain(|p| p.platform != platform);
+        if selected { self.save_home_name()?; }
+        Ok(())
+    }
+
+    fn record_home_profile(&mut self, platform: &str, event: &Value) {
+        // The signed-in profile can arrive before the chat socket connects.
+        let Some(account) = event["account_id"].as_str() else { return; };
+        if event["id"] != account || self.active_accounts.get(platform).is_some_and(|id| id != account) { return; }
+        let Some(profile) = HomeProfile::new(platform, account, event["name"].as_str().unwrap_or("")) else { return; };
+        // Contact updates, group nicknames and the other service must never rotate the greeting.
+        if let Some(existing) = self.home_profiles.iter_mut().find(|p| p.platform == platform) {
+            if existing.name == profile.name && existing.account == profile.account { return; }
+            *existing = profile;
+        } else {
+            self.home_profiles.push(profile);
+        }
+        if self.home_profiles[0].platform == platform {
+            let _ = self.save_home_name();
+        }
+    }
+
     unsafe fn webview_active(&self) -> bool {
         !self.webview_host.is_null()
             && !(*self.webview_host).closed.load(Ordering::Acquire)
@@ -3809,12 +3883,9 @@ impl App {
             let mut parts = key.splitn(3, ':');
             self.model.find_thread_index(parts.next()?, parts.next()?, parts.next()?)
         });
-        let profile_name = ["messenger", "zalo"].into_iter().find_map(|platform| {
-            let account = self.active_accounts.get(platform)?;
-            let name = self.model.contacts.get(&(platform.to_owned(), account.clone(), account.clone()))?.name.trim();
-            (!name.is_empty() && name != account && name != "Bạn" && !name.chars().all(|c| c.is_ascii_digit()))
-                .then_some(name)
-        });
+        let profile_name = self.home_profiles.first()
+            .filter(|p| self.active_accounts.get(&p.platform).is_none_or(|id| id == &p.account))
+            .map(|p| p.name.as_str());
         let full_thread = self.selected.or(recent).or_else(|| {
             self.model.threads.iter().enumerate()
                 .max_by_key(|(i, t)| (t.activity_ts(), std::cmp::Reverse(*i)))
@@ -4213,6 +4284,9 @@ impl App {
         self.model.fail_pending(platform);
         self.online.insert(platform.into(), false);
         self.active_accounts.remove(platform);
+        if !resume {
+            let _ = self.forget_home_profile(platform);
+        }
         if platform == "messenger" {
             self.messenger_listener = None;
             self.listen_requested = None;
@@ -4250,6 +4324,11 @@ impl App {
                 .and_then(|data| serde_json::from_slice::<Value>(&data).map_err(std::io::Error::other))
             {
                 Ok(session) => {
+                    if self.home_profiles.is_empty()
+                        && let Some(profile) = HomeProfile::restore(&self.data, platform, &session)
+                    {
+                        self.home_profiles.push(profile);
+                    }
                     if platform == "messenger" && let Some(account) = session["cookies"]["c_user"].as_str() {
                         restore_inbox(&self.data.join(INBOX_FILE), &mut self.model, account);
                     }
@@ -4420,7 +4499,7 @@ impl App {
                         }
                         continue;
                     }
-                    let is_priority = matches!(
+                    let is_priority = value["account_profile"] == true || matches!(
                         value["event"].as_str(),
                         Some(
                             "session"
@@ -4744,6 +4823,9 @@ impl App {
                         .filter(|t| t.platform != target)
                         .map(|t| (t.platform.clone(), t.account_id.clone(), t.id.clone()));
                     self.model.clear_platform(target);
+                    if let Err(error) = self.forget_home_profile(target) {
+                        errors.push(format!("Không thể xóa tên chào: {error}"));
+                    }
                     if self.last_chat.as_deref().and_then(|k| k.split_once(':')).is_some_and(|(p, _)| p == target) {
                         self.last_chat = None;
                         if let Err(error) = std::fs::remove_file(self.data.join(LAST_CHAT_PREF))
@@ -5670,7 +5752,12 @@ impl App {
                     | "incoming_call"
             )
         {
-            self.active_accounts.insert(platform.clone(), acc.to_owned());
+            if self.active_accounts.get(&platform).is_none_or(|id| id != acc) {
+                if self.home_profiles.iter().any(|p| p.platform == platform && p.account != acc) {
+                    let _ = self.forget_home_profile(&platform);
+                }
+                self.active_accounts.insert(platform.clone(), acc.to_owned());
+            }
         }
         let online = chat_hub::model::connection_state(
             self.online.get(&platform).copied().unwrap_or(false),
@@ -5727,6 +5814,9 @@ impl App {
                     None
                 };
                 if self.model.apply_with_selected(&event, self.selected).is_ok() {
+                    if event_name == "contact" && event["account_profile"] == true {
+                        self.record_home_profile(&platform, &event);
+                    }
                     if event_name == "message" && (event["recalled"] == true || event["text"] == "[Tin nhắn đã được thu hồi]")
                         && let (Some(account), Some(thread), Some(id)) =
                             (event["account_id"].as_str(), event["thread_id"].as_str(), event["id"].as_str())
@@ -6991,6 +7081,7 @@ unsafe fn run_native() {
         update: Default::default(),
         calls: CallManager::new(),
         active_accounts: HashMap::new(),
+        home_profiles: Vec::new(),
         last_chat: secure::load(&data.join(LAST_CHAT_PREF)).ok()
             .and_then(|value| String::from_utf8(value).ok())
             .filter(|key| key.starts_with("zalo:") || key.starts_with("messenger:")),
@@ -7432,6 +7523,7 @@ mod lifecycle_tests {
             update: Default::default(),
             calls: CallManager::new(),
             active_accounts: HashMap::new(),
+            home_profiles: Vec::new(),
             last_chat: None,
             banner: String::new(),
             banner_seq: 0,
@@ -8660,9 +8752,11 @@ mod lifecycle_tests {
             serde_json::from_str(&shared.lock().unwrap().json).unwrap()
         };
         assert!(snapshot(&mut app)["profile_name"].is_null());
-        app.model.apply(&json!({"event":"contact","platform":"zalo","account_id":"501",
-            "id":"501","name":"Tài khoản thử"})).unwrap();
+        let (worker, _commands) = spawn_mock_worker(1);
+        app.workers.insert("zalo".into(), worker);
         unsafe {
+            app.event(json!({"event":"contact","platform":"zalo","account_id":"501","_generation":1,
+                "id":"501","name":"Tài khoản thử","account_profile":true}));
             app.handle_ui_action(&json!({"action":"select","key":"zalo:501:42"})).unwrap();
             app.handle_ui_action(&json!({"action":"show_home"})).unwrap();
         }
@@ -8679,7 +8773,55 @@ mod lifecycle_tests {
         assert!(snapshot(&mut app)["profile_name"].is_null());
         unsafe { app.handle_ui_action(&json!({"action":"logout","platform":"zalo"})).unwrap(); }
         assert!(!data.join(LAST_CHAT_PREF).exists());
+        assert!(!data.join(HOME_NAME_PREF).exists());
         assert!(snapshot(&mut app)["recent_key"].is_null());
+        drop(app);
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn greeting_ignores_aliases_and_binds_cached_name_to_the_resumed_session() {
+        let data = std::env::temp_dir().join(format!("chathub-greeting-{}", secure::random_token_hex(8).unwrap()));
+        std::fs::create_dir(&data).unwrap();
+        let (mut app, shared) = make_headless_app(data.clone());
+        let (zalo, _z) = spawn_mock_worker(1);
+        let (messenger, _m) = spawn_mock_worker(2);
+        app.workers.insert("zalo".into(), zalo);
+        app.workers.insert("messenger".into(), messenger);
+        let greeting = |app: &mut App| -> Value {
+            unsafe { app.sync_web_snapshot(); }
+            let snap: Value = serde_json::from_str(&shared.lock().unwrap().json).unwrap();
+            snap["profile_name"].clone()
+        };
+        let contact = |platform: &str, account: &str, name: &str, own: bool| json!({
+            "event":"contact","platform":platform,"account_id":account,"id":account,"name":name,
+            "account_profile":own,"_generation":if platform=="zalo"{1}else{2}
+        });
+        unsafe {
+            app.event(contact("zalo","501","Cached nickname",false));
+            app.event(contact("zalo","501","Bạn",true));
+            assert!(greeting(&mut app).is_null());
+            app.event(contact("zalo","501","Tên Zalo",true));
+            assert_eq!(greeting(&mut app), "Tên Zalo");
+            app.event(json!({"event":"connected","platform":"zalo","account_id":"501","_generation":1}));
+            app.event(json!({"event":"connected","platform":"messenger","account_id":"502","_generation":2}));
+            app.event(contact("messenger","502","Tên Messenger",true));
+            app.event(contact("zalo","501","Biệt danh nhóm",false));
+            app.event(contact("zalo","503","Tài khoản khác",true));
+            assert_eq!(greeting(&mut app), "Tên Zalo");
+            assert!(HomeProfile::restore(&data,"messenger",&json!({"cookies":{"c_user":"501"}})).is_none());
+            assert!(HomeProfile::restore(&data,"zalo",&json!({"chathub_account_id":"503"})).is_none());
+            let cached = HomeProfile::restore(&data,"zalo",&json!({"chathub_account_id":"501"})).unwrap();
+            assert_eq!(cached.name, "Tên Zalo");
+            app.handle_ui_action(&json!({"action":"logout","platform":"zalo"})).unwrap();
+            assert_eq!(greeting(&mut app), "Tên Messenger");
+            let cached = HomeProfile::restore(&data,"messenger",&json!({"cookies":{"c_user":"502"}})).unwrap();
+            assert_eq!(cached.name, "Tên Messenger");
+            app.home_profiles.clear(); // Simulate a launch with --no-resume.
+            app.handle_ui_action(&json!({"action":"logout","platform":"all"})).unwrap();
+            assert!(greeting(&mut app).is_null());
+            assert!(!data.join(HOME_NAME_PREF).exists());
+        }
         drop(app);
         std::fs::remove_dir_all(data).unwrap();
     }

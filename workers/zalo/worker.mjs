@@ -359,7 +359,7 @@ function resetCaches() {
   rejectPendingSessionSaves();
 }
 
-function recordContact(id, name, avatarUrl, { preferExistingHighRes = false, cover = '' } = {}) {
+function recordContact(id, name, avatarUrl, { preferExistingHighRes = false, cover = '', accountProfile = false } = {}) {
   const uid = String(id || '').trim();
   if (!uid) return;
   const cleanName = String(name || '').trim();
@@ -380,10 +380,12 @@ function recordContact(id, name, avatarUrl, { preferExistingHighRes = false, cov
     boundedSet(avatars, uid, cleanAvatar, MAX_CACHE_ENTRIES);
     changed = true;
   }
-  if (changed) {
+  const ownProfile = accountProfile && uid === account && cleanName && cleanName !== uid && cleanName !== 'Bạn';
+  if (changed || ownProfile) {
     emit({
       event: 'contact',
       id: uid,
+      ...(ownProfile ? { account_profile: true } : {}),
       name: names.get(uid) || cleanName || uid,
       avatar_url: avatars.get(uid) || cleanAvatar || '',
       cover_url: covers.get(uid) || '',
@@ -901,7 +903,7 @@ async function syncInitialMetadata(activeApi) {
     const ownProfile = await activeApi.fetchAccountInfo();
     const profile = ownProfile?.profile ?? ownProfile;
     if (profile && activeApi === api) {
-      recordContact(account, profile.displayName || profile.zaloName || account, profile.avatar || '');
+      recordContact(account, profile.displayName || profile.zaloName || account, profile.avatar || '', { accountProfile: true });
     }
   } catch {
     // Ignore own profile fetch failure.
