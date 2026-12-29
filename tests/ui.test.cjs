@@ -248,6 +248,109 @@ test('Home keeps the greeting and buttons in place while the account profile loa
   } finally {await tab.close();}
 });
 
+test('long profile names fit the greeting without moving controls across resizes',async()=>{
+  const tab=await browser.newPage({reducedMotion:'reduce'});
+  try {
+    await tab.route('**/api/action',r=>r.fulfill({json:{ok:true}}));
+    await tab.goto(base+'/?home=1');
+    await tab.evaluate(f=>{
+      state={...f,selected_key:null,profile_name:null};
+      reconcileIncomingState(state);renderUI(true);
+    },fixture);
+    for(const width of [1440,840,390]){
+      await tab.setViewportSize({width,height:760});
+      const positions=await tab.evaluate(async()=>{
+        await document.fonts.ready;
+        const positions=[];
+        for (const name of ['', 'An', 'Nguyễn Thị Hoàng Minh Châu', 'Trần Nguyễn Bảo Ngọc Ánh Tuyết Hà Phương', 'Tên<&"'.repeat(22)]){
+          state.profile_name=name;renderUI();
+          await new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(done)));
+          const slot=document.querySelector('.home-name');
+          const card=document.querySelector('.home-card');
+          positions.push({
+            top:card.querySelector('.home-channels').getBoundingClientRect().top,
+            overflow:card.scrollWidth-card.clientWidth,
+            intact:!name || (slot.title===name && slot.textContent===name),
+            clipped:slot ? slot.firstElementChild.scrollWidth-slot.clientWidth : 0,
+            height:slot ? slot.firstElementChild.offsetHeight-slot.offsetHeight : 0,
+          });
+        }
+        return positions;
+      });
+      positions.forEach((v,i)=>{
+        assert.ok(v.intact && Math.abs(v.top-positions[0].top)<=1 && v.overflow<=1 && v.height<=1,JSON.stringify({width,positions}));
+        if(i<4) assert.ok(v.clipped<=1,JSON.stringify({width,positions}));
+      });
+    }
+  } finally {await tab.close();}
+});
+
+test('long group and sender names keep full tooltips and leave chat actions usable',async()=>{
+  const tab=await browser.newPage({viewport:{width:1080,height:690},reducedMotion:'reduce'});
+  const name='Nhóm <Ánh & "Hoa"> '+ 'Nguyễn'.repeat(35);
+  try {
+    await tab.route('**/api/action',r=>r.fulfill({json:{ok:true}}));
+    await tab.goto(base);
+    await tab.evaluate(({f,name})=>{
+      const t=f.threads[1];
+      t.title=name;t.kind=1;t.members=[{id:'user',name,role:1}];
+      Object.assign(t.messages[0],{sender:name,sender_id:'user'});
+      state=f;selectedKey=threadKey(t);drawerUserOverride=true;renderUI(true);
+    },{f:fixture,name});
+    for (const selector of ['.thread-item.selected','.header-meta h2','.drawer-name','.drawer-member-name','.bubble-sender']){
+      assert.equal(await tab.locator(selector).getAttribute('title'),name,selector);
+    }
+    for (const width of [1080,820,465]){
+      await tab.setViewportSize({width,height:690});
+      const errors=await tab.evaluate(()=>{
+        const overflows=['#infoDrawer','.chat-header','.thread-item.selected','#chatViewport']
+          .filter(s=>{const el=document.querySelector(s);return el.scrollWidth>el.clientWidth+1});
+        const sender=document.querySelector('.bubble-sender');
+        if(sender.clientHeight>24)overflows.push('sender height');
+        if(document.querySelector('.header-meta h2').getBoundingClientRect().right>
+           document.querySelector('.header-actions').getBoundingClientRect().left+1)overflows.push('header overlap');
+        return overflows;
+      });
+      assert.deepEqual(errors,[],String(width));
+    }
+  } finally {await tab.close();}
+});
+
+test('gallery keeps centered navigation and counts while paging silently across all sections',async()=>{
+  const tab=await browser.newPage({viewport:{width:1160,height:630},reducedMotion:'reduce'});
+  try{
+    await tab.route('**/api/action',r=>r.fulfill({json:{ok:true}}));
+    await tab.goto(base);
+    await tab.evaluate(f=>{
+      const t=f.threads[0];
+      t.messages=Array.from({length:120},(_,i)=>({id:String(i+1),sender:'An',timestamp:Date.UTC(2026,11,25)-i*60000,
+        attachments:[{kind:'image',index:0,url:'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1ioAAAAASUVORK5CYII='}]}));
+      state=f;selectedKey=threadKey(t);drawerUserOverride=true;renderUI(true);
+    },fixture);
+    for(const [act,label,width] of [['open-gallery','Ảnh & video',1160],['links','Liên kết',900],['files','Tệp',390]]){
+      await tab.setViewportSize({width,height:630});
+      await tab.locator('[data-drawer-action="'+act+'"]').click();
+      await tab.evaluate(()=>{gallerySession.pages=92;renderUI()});
+      const head=tab.locator('.drawer-gallery-head');
+      assert.equal(await head.locator('h3').textContent(),label);
+      assert.doesNotMatch(await head.innerText(),/Đang tìm|trang|lịch sử|Đang tải/i);
+      assert.equal(await head.locator('.gallery-count').textContent(),(act==='open-gallery'?120:0)+' mục');
+      const geometry=await head.evaluate(el=>{
+        const rect=el.getBoundingClientRect(),title=el.querySelector('h3').getBoundingClientRect();
+        const list=document.querySelector('.gallery-list');
+        list.scrollTop=300;
+        return {drift:Math.abs(rect.top-el.getBoundingClientRect().top),offset:Math.abs(title.x+title.width/2-rect.x-rect.width/2),
+          extra:el.scrollWidth-el.clientWidth,scroll:list.scrollTop};
+      });
+      assert.ok(geometry.drift<1 && geometry.offset<1 && geometry.extra<=1,JSON.stringify(geometry));
+      if(act==='open-gallery')assert.ok(geometry.scroll>0);
+      if(act==='files')await head.getByRole('button',{name:'Đóng'}).click();
+      else await head.getByRole('button',{name:'Quay lại'}).click();
+    }
+    assert.ok(await tab.locator('#infoDrawer').isHidden());
+  }finally{await tab.close();}
+});
+
 test('Home waits for the correct saved account on startup and updates the scene by hour',async()=>{
   const tab=await browser.newPage({reducedMotion:'reduce'});
   try {

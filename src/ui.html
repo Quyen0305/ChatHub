@@ -1788,6 +1788,10 @@
     font-size: 11.5px;
     font-weight: 700;
     margin-bottom: 4px;
+    max-width: min(100%, 32ch);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .bubble-text {
@@ -2544,26 +2548,55 @@
     cursor: pointer;
   }
   .drawer-collapse:hover { background: #101829e6; }
+  .app-shell .info-drawer:has(> .drawer-gallery-head) {
+    overflow: hidden;
+    gap: 0;
+  }
   .drawer-gallery-head {
-    position: sticky;
-    top: -12px;
-    z-index: 3;
-    padding: 12px 0 10px;
-    background: var(--bg-card);
+    display: grid;
+    grid-template-columns: 32px minmax(0, 1fr) 32px;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 0 12px;
     border-bottom: 1px solid var(--hairline);
   }
-  .gallery-status {
-    font-size: 11.5px;
-    line-height: 1.5;
-    color: var(--text-muted);
-    overflow-wrap: anywhere;
+  .gallery-nav {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: 1px solid var(--hairline);
+    background: var(--control);
+    color: var(--text-primary);
+    cursor: pointer;
   }
+  .gallery-nav svg { width: 17px; height: 17px; }
+  .gallery-nav:hover { background: var(--selection); }
+  .gallery-nav:focus-visible { outline: 2px solid var(--meta-text); outline-offset: 1px; }
+  .gallery-heading { text-align: center; color: var(--text-primary); line-height: 1.35; }
+  .gallery-heading h3 { font-size: 14px; font-weight: 600; }
+  .gallery-count { display: block; margin-top: 2px; font-size: 11.5px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+  .info-drawer > .gallery-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: hidden auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: var(--hairline) transparent;
+  }
+  .gallery-list > .drawer-section-meta, .gallery-error { margin-top: 10px; }
+  .gallery-error { font-size: 12px; color: var(--text-secondary); overflow-wrap: anywhere; }
   .gallery-month {
-    margin: 10px 0 7px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 13px 0 8px;
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 600;
   }
+  .gallery-month::after { content: ""; flex: 1; height: 1px; background: var(--hairline); }
   .gallery-video-mark {
     position: absolute;
     inset: 0;
@@ -2579,8 +2612,8 @@
     background: #0b1425a8;
     border-radius: 50%;
   }
-  .gallery-list .drawer-media-tile { aspect-ratio: 1; border-radius: 7px; }
-  .gallery-list .drawer-media-grid { grid-template-columns: repeat(3, minmax(0,1fr)); gap: 4px; }
+  .gallery-list .drawer-media-tile { aspect-ratio: 1; border-radius: 10px; }
+  .gallery-list .drawer-media-grid { grid-template-columns: repeat(3, minmax(0,1fr)); gap: 6px; }
   .gallery-list .drawer-media-fallback { font-size: 10px; padding: 3px; }
   .gallery-more { padding: 12px 0; width: 100%; }
 
@@ -4668,7 +4701,6 @@
   .drawer-section-meta:hover { text-decoration: underline; }
   .info-drawer > :has(> .drawer-section-head) { border-top: 1px solid var(--hairline); padding-top: 16px; }
   .drawer-file-item, .drawer-link-item { min-width: 0; }
-  .drawer-gallery-head { top: -16px; }
   [data-render-key="dmedia-sec"] .drawer-media-grid:has(> :only-child) { grid-template-columns: 1fr; }
   [data-render-key="dmedia-sec"] .drawer-media-grid:has(> :only-child) .drawer-media-tile { aspect-ratio: 2.2; }
   [data-theme="dark"] .drawer-cover img.landscape-cover { filter: brightness(.76) saturate(1.12); }
@@ -4850,7 +4882,6 @@
     .thread-title { font-size: 14px; }
     .thread-top { gap: 5px; }
     .info-drawer { padding: 12px; }
-    .drawer-gallery-head { top: -12px; }
   }
   @media (max-width: 1059px) {
     .kbd-hint { display: none; }
@@ -5081,7 +5112,6 @@
   .drawer-profile .drawer-call-row .drawer-call-btn { border-radius:21px; background:#7269F41C; }
   .drawer-profile .drawer-call-row .drawer-call-btn:hover { background:#7269F42E; }
   .drawer-collapse {background:#16193787;backdrop-filter:blur(12px);}
-  .drawer-gallery-head {border-radius:12px 12px 0 0;}
   .drawer-media-tile {border-radius:14px;}
   .settings-popover, [data-theme=dark] .settings-popover {
     background:var(--paper);border-radius:24px;left:94px;
@@ -5561,6 +5591,7 @@ button:focus-visible,.thread-item:focus-visible {outline:2px solid var(--ch-ink)
 }
 @media(max-width:820px) {
  .app-shell .info-drawer {background-color:rgb(var(--glass-color) / .86);height:auto;right:9px;}
+ .app-shell .info-drawer:has(> .drawer-gallery-head) {background-color:var(--surface);}
  .conv-pane .thread-filters {margin-inline:6px;}
  .thread-filters button {font-size:10px;}
  .conv-head h1 {font-size:17px;}
@@ -6180,7 +6211,14 @@ body.welcome[data-sky=night] .fireflies {visibility:visible;opacity:1;}
 body.welcome[data-sky=night] .birds {color:#0b2334;}
 body.welcome .arrival-copy.home-card {width:clamp(390px,35vw,500px);padding:clamp(24px,4vh,46px) clamp(28px,3vw,48px);background-color:rgb(4 31 39 / calc(.84 - var(--clear)*.36));}
 .app-shell.welcome .arrival-copy.home-card h2 {font-size:clamp(32px,3.2vw,48px);line-height:1.18;min-height:2lh;margin:16px 0 0;letter-spacing:-.035em;}
-.home-card h2 .home-name {display:block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+.home-card h2 .home-name {display:grid;align-items:center;grid-template-columns:minmax(0,1fr);height:1lh;}
+.home-name > span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:-.025em;}
+.home-name > .wrap-name {display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
+  font-size:.5em;letter-spacing:normal;white-space:normal;overflow-wrap:anywhere;text-wrap:balance;}
+.header-sub > span:not(.inline-dot,.dim-detail), .drawer-presence-sub, .welcome-card > h2 {
+  min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.drawer-member-role {flex:none;}
 .home-card .home-count {font-variant-numeric:tabular-nums;color:white;}
 .home-channels {margin:20px 0 22px;display:grid;gap:8px;width:100%;}
 .home-channel {display:flex;align-items:center;text-align:left;gap:12px;min-height:52px;border-radius:16px;padding:9px 14px;background:#ffffff13;color:#fff;border:1px solid #ffffff29;font-size:14px;font-weight:500;}
@@ -6793,6 +6831,22 @@ function homeChannel(platform, count) {
   </button>`;
 }
 
+// Keep the second greeting line at a fixed height, even when the profile or font arrives late.
+function fitHomeName(slot) {
+  const text = slot?.firstElementChild;
+  if (!text || !slot.clientWidth) return;
+  text.classList.remove('wrap-name');
+  text.style.fontSize = '';
+  const width = slot.clientWidth;
+  const natural = text.scrollWidth;
+  if (natural <= width) return;
+  const scale = (width - 2) / natural;
+  if (scale >= .65) text.style.fontSize = scale + 'em';
+  else text.classList.add('wrap-name');
+}
+const homeNameSize = new ResizeObserver(([entry]) => fitHomeName(entry.target));
+document.fonts.addEventListener('loadingdone', () => fitHomeName(document.querySelector('.home-name')));
+
 function arrivalView(hasThreads, metaUnread, zaloUnread) {
   const online = isConnected('messenger') || isConnected('zalo');
   const greeting = updateSky();
@@ -6819,7 +6873,7 @@ function arrivalView(hasThreads, metaUnread, zaloUnread) {
           <path d="M28 34Q8 34 8 10q6 1 12 6M28 34q20 0 20-24-6 1-12 6M13 26q-6-2-12-1 7 13 26 10m16-9q6-2 12-1-7 13-26 10"/>
         </svg>
       </div>
-      ${personal ? `<h2>${greeting}${name ? ',<span class="home-name" title="' + escapeHtml(name) + '">' + escapeHtml(name) + '</span>' : '<span>!</span>'}</h2>
+      ${personal ? `<h2>${greeting}${name ? ',<span class="home-name" title="' + escapeHtml(name) + '"><span>' + escapeHtml(name) + '</span></span>' : '<span>!</span>'}</h2>
       <p aria-live="polite">${summary}</p>
       <div class="home-channels">${homeChannel('messenger',metaUnread)}${homeChannel('zalo',zaloUnread)}</div>
       ${hasThreads ? `<button type="button" class="resume-chat" data-action="resume-chat">Tiếp tục trò chuyện ${arrowRight}</button>` : ''}
@@ -7901,7 +7955,7 @@ function showMessageNotificationToast(t, msg) {
     </div>
     <div class="msg-notif-body">
       <div class="msg-notif-top">
-        <span class="msg-notif-title">${escapeHtml(title)}</span>
+        <span class="msg-notif-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
         <span class="msg-notif-plat ${isZalo ? 'zalo' : 'meta'}">${isZalo ? 'Zalo' : 'Messenger'}</span>
       </div>
       <div class="msg-notif-preview">${escapeHtml(preview)}</div>
@@ -8557,7 +8611,7 @@ function renderGalleryPanel(items, dayHelpers) {
   const session = gallerySession;
   const sections = new Map();
   const type = galleryExpanded === 'files' || galleryExpanded === 'links' ? galleryExpanded : 'media';
-  const title = {files:'Tệp đã chia sẻ', links:'Liên kết đã chia sẻ', media:'Ảnh &amp; video'}[type];
+  const title = {files:'Tệp', links:'Liên kết', media:'Ảnh &amp; video'}[type];
   const visible = type === 'media' ? items.slice(0,session.limit) : [];
   let unavailable = 0;
   for (const item of visible) {
@@ -8567,18 +8621,15 @@ function renderGalleryPanel(items, dayHelpers) {
     if (!sections.has(month)) sections.set(month,[]);
     sections.get(month).push(mediaTile(item));
   }
-  const status = session.error || (session.done || demoMode
-    ? 'Đã tới cuối lịch sử khả dụng'
-    : session.pages ? 'Đang tìm trong tin cũ · ' + session.pages + ' trang' : 'Đang tìm trong tin nhắn cũ…');
   return `<div class="drawer-gallery-head" data-render-key="gallery-head">
-    <div class="drawer-section-head"><button class="drawer-section-meta" data-drawer-action="back" type="button">‹ Quay lại</button>
-    <strong class="drawer-section-title">${title}</strong>
-    <button class="drawer-section-meta" data-drawer-action="close" type="button">Đóng</button></div>
-    <div class="gallery-status" role="status">${items.length} mục · ${escapeHtml(status)}</div>
-    ${unavailable ? '<button class="drawer-section-meta" type="button" data-drawer-action="retry-photos">Thử tải lại ' + unavailable + ' ảnh chưa mở được</button>' : ''}
-    ${session.error ? '<button class="drawer-section-meta" type="button" data-drawer-action="retry">Tải tiếp</button>' : ''}
+    <button class="gallery-nav" data-drawer-action="back" type="button" aria-label="Quay lại" title="Quay lại">${iconPath('M15 5l-7 7 7 7')}</button>
+    <div class="gallery-heading"><h3>${title}</h3><span class="gallery-count">${items.length} mục</span></div>
+    <button class="gallery-nav" data-drawer-action="close" type="button" aria-label="Đóng" title="Đóng">${iconPath('M6 6l12 12M18 6L6 18')}</button>
   </div>
   <div class="gallery-list" data-render-key="gallery-list">
+    ${session.error ? '<div class="gallery-error" role="status">' + escapeHtml(session.error) + '</div>' : ''}
+    ${unavailable ? '<button class="drawer-section-meta" type="button" data-drawer-action="retry-photos">Thử tải lại ' + unavailable + ' ảnh chưa mở được</button>' : ''}
+    ${session.error ? '<button class="drawer-section-meta" type="button" data-drawer-action="retry">Tải tiếp</button>' : ''}
     ${type !== 'media' && items.length ? renderSharedRows(items.slice(0,session.limit), type, dayHelpers) : ''}
     ${[...sections].map(([month,tiles])=>`<section data-render-key="${month}"><h3 class="gallery-month">${month}</h3><div class="drawer-media-grid">${tiles.join('')}</div></section>`).join('')}
     ${items.length > session.limit ? '<button type="button" class="drawer-section-meta gallery-more" data-drawer-action="more">Xem thêm</button>' : ''}
@@ -9993,7 +10044,8 @@ function renderInAppCallOverlay() {
     const visible = active && (callOverlayMinimized || (state.calls?.window && active.screen_sharing));
     if (visible) {
       const sharing = Boolean(active.screen_sharing);
-      mini.querySelector('b').textContent = active.title || active.caller || 'Cuộc gọi';
+      const miniTitle = mini.querySelector('b');
+      miniTitle.textContent = miniTitle.title = active.title || active.caller || 'Cuộc gọi';
       mini.querySelector('time').textContent = sharing ? 'Đang chia sẻ' : 'Đang gọi';
       mini.querySelector('.mini-photo').hidden = true;
       mini.querySelector('[data-mini=end]').setAttribute('aria-label','Kết thúc cuộc gọi');
@@ -10115,7 +10167,7 @@ function renderInAppCallOverlay() {
             <span class="call-ring r2"></span>
             ${renderAvatarCircle(peerTitle, peerAvatar, '', platform)}
           </div>
-          <div class="call-peer-name">${escapeHtml(peerTitle)}</div>
+          <div class="call-peer-name" title="${escapeHtml(peerTitle)}">${escapeHtml(peerTitle)}</div>
           <div class="call-state-row">
             <span class="inline-dot online"></span>
             <span id="callStateLabel">Đang kết nối…</span>
@@ -10248,7 +10300,7 @@ function renderIncomingCallBanner() {
         ${platformBadge(platform)}
       </div>
       <div class="incoming-call-info">
-        <div class="incoming-call-name">${escapeHtml(caller)}</div>
+        <div class="incoming-call-name" title="${escapeHtml(caller)}">${escapeHtml(caller)}</div>
         <div class="incoming-call-sub">
           ${mode === 'video' ? SVG_VIDEO : SVG_PHONE}
           <span>${incoming.is_p2p ? (mode === 'video' ? 'Cuộc gọi video P2P ChatHub…' : 'Cuộc gọi thoại P2P ChatHub…') : (mode === 'video' ? 'Cuộc gọi video đến…' : 'Cuộc gọi thoại đến…')}</span>
@@ -10830,7 +10882,7 @@ function renderReplyPreview() {
   const title=draft ? 'Đang trả lời '+draft.sender : '';
   const body=draft?.text || '';
   const label=preview.querySelector('strong'), snippet=preview.querySelector('span');
-  if(label.textContent!==title)label.textContent=title;
+  if(label.textContent!==title) label.textContent=label.title=title;
   if(snippet.textContent!==body)snippet.textContent=body;
 }
 function cancelReply() {
@@ -11361,9 +11413,9 @@ function beginTrial(mode,incoming=false){
   const name=displayThreadTitle(t);
   trialCall={origin:document.activeElement,platform:t.platform,video:mode==='video'};
   pip.classList.toggle('at-bottom',innerWidth>550&&innerHeight>510);
-  avatarName.textContent=name;
-  atCall('.share-party span').textContent=name;
-  mini.querySelector('b').textContent=name;
+  for (const label of [avatarName,atCall('.share-party span'),mini.querySelector('b')]) {
+    label.textContent=label.title=name;
+  }
   mini.querySelector('.mini-photo').hidden=false;
   const avatar=renderAvatarCircle(name,t.avatar_url,'',t.platform);
   atCall('.stage-photo').innerHTML=avatar;
@@ -12018,7 +12070,7 @@ function renderInfoDrawer(selectedThread, msgs, dayHelpers) {
           return `<div class="drawer-member-row" data-render-key="dmem:${escapeHtml(String(mem?.id || idx))}">
             ${renderAvatarCircle(mName, mem?.avatar_url || '', '', selectedThread.platform)}
             <div class="drawer-member-meta">
-              <div class="drawer-member-name">${escapeHtml(mName)}</div>
+              <div class="drawer-member-name" title="${escapeHtml(mName)}">${escapeHtml(mName)}</div>
             </div>
             ${roleLabel ? `<span class="drawer-member-role">${escapeHtml(roleLabel)}</span>` : ''}
           </div>`;
@@ -12059,8 +12111,8 @@ function renderInfoDrawer(selectedThread, msgs, dayHelpers) {
         </div>
         ${presence.showOnlineDot ? `<span class="drawer-online-dot" aria-label="Đang hoạt động"></span>` : ''}
       </div>
-      <div class="drawer-name">${escapeHtml(selTitle)}</div>
-      ${presence.text ? `<div class="drawer-presence-sub ${presence.showOnlineDot ? 'online' : ''}">${escapeHtml(presence.text)}</div>` : ''}
+      <div class="drawer-name" title="${escapeHtml(selTitle)}">${escapeHtml(selTitle)}</div>
+      ${presence.text ? `<div class="drawer-presence-sub ${presence.showOnlineDot ? 'online' : ''}" title="${escapeHtml(presence.text)}">${escapeHtml(presence.text)}</div>` : ''}
       <div class="drawer-tags">
         <span class="drawer-tag ${isZalo ? 'zalo' : 'meta'}">${isZalo ? 'Zalo' : 'Messenger'}</span>
         ${e2ee ? `<span class="drawer-tag e2ee">${SVG_LOCK} E2EE</span>` : ''}
@@ -12504,6 +12556,9 @@ function renderUI(forceScrollBottom = false) {
     const nextViewport = arrivalView(all.length > 0,metaUnread,zaloUnread);
     if (nextViewport !== lastViewportHtml) {
       updateContent(viewportEl, nextViewport);
+      homeNameSize.disconnect();
+      const nameSlot = viewportEl.querySelector('.home-name');
+      if (nameSlot) homeNameSize.observe(nameSlot);
       lastViewportHtml = nextViewport;
     }
 
@@ -12515,6 +12570,7 @@ function renderUI(forceScrollBottom = false) {
     updateJumpPillUI(null, false);
     renderInfoDrawer(null, [], dayHelpers);
   } else {
+    homeNameSize.disconnect();
     const isZalo = selectedThread.platform === 'zalo';
     const clientOnline = demoMode || (isZalo ? state.zalo_state === 2 : state.meta_state === 2);
     const presence = buildThreadPresence(selectedThread);
@@ -12564,7 +12620,7 @@ function renderUI(forceScrollBottom = false) {
           ${platformBadge(isZalo?'zalo':'messenger')}
         </div>
         <div class="header-meta">
-          <h2>${escapeHtml(selTitle)}</h2>
+          <h2 title="${escapeHtml(selTitle)}">${escapeHtml(selTitle)}</h2>
           <div class="header-sub">
             ${presenceParts.join('')}
           </div>
@@ -12612,7 +12668,7 @@ function renderUI(forceScrollBottom = false) {
             <div class="avatar-wrap xl" style="margin:0 auto 12px;">
               ${renderAvatarCircle(selTitle, selectedThread.avatar_url, '', selectedThread.platform)}
             </div>
-            <h2 style="font-size:16px;">${escapeHtml(selTitle)}</h2>
+            <h2 style="font-size:16px;" title="${escapeHtml(selTitle)}">${escapeHtml(selTitle)}</h2>
             ${browsing
               ? `<p style="margin-bottom:0;">Chưa có tin nhắn hiển thị từ phần lưu trữ này.</p>`
               : selectedThread.snippet
@@ -12694,7 +12750,8 @@ function renderUI(forceScrollBottom = false) {
         const hasCall = Boolean(callHtml);
         const {text:msgText,quote} = replyParts(m,displayMsgs,i);
         const source = quote && (originals.get(String(quote.id)) || quote);
-        const quoteHtml = source ? `<div class="reply-card" data-render-key="quote"><strong>${escapeHtml(replyLabel(source,selectedThread))}</strong><span>${escapeHtml(replySnippet(source))}</span></div>` : '';
+        const author = source && escapeHtml(replyLabel(source,selectedThread));
+        const quoteHtml = source ? `<div class="reply-card" data-render-key="quote"><strong title="${author}">${author}</strong><span>${escapeHtml(replySnippet(source))}</span></div>` : '';
         const linkAtt = hasLinkCard ? atts.find(a => a.kind === 'link') : null;
         const linkDuplicatesText = Boolean(
           linkAtt && (
@@ -12723,7 +12780,7 @@ function renderUI(forceScrollBottom = false) {
             ${!m.own ? `<div class="msg-avatar-slot" data-render-key="avslot">${showAvatar ? renderMsgAvatar(senderName, senderAvatar, selectedThread.platform) : ''}</div>` : ''}
             <div class="bubble-shell" data-render-key="bshell">
               <div class="bubble ${hasPhoto ? 'has-photo' : hasLinkCard ? 'has-link-card' : ''}" data-render-key="bub">
-                ${(!m.own && !samePrev && groupChat) ? `<div class="bubble-sender" data-render-key="sender" style="color:${avatarColor(senderName)}">${escapeHtml(senderName)}</div>` : ''}
+                ${(!m.own && !samePrev && groupChat) ? `<div class="bubble-sender" data-render-key="sender" title="${escapeHtml(senderName)}" style="color:${avatarColor(senderName)}">${escapeHtml(senderName)}</div>` : ''}
                 ${quoteHtml}
                 ${callHtml}
                 ${renderAttachments(m, hasPhoto ? timeStr : '')}

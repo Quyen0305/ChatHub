@@ -8,7 +8,7 @@
 
 ChatHub is an open-source, Windows-first desktop application for reading and replying to messages from multiple personal messaging accounts in one interface. It combines a Rust desktop UI with separate Messenger and Zalo connectors and local data handling.
 
-**Latest release:** v1.2.0 · Hạ Long · **Platform:** Windows 10/11 x64 · **License:** AGPL-3.0-or-later · **Development:** Active, experimental connectors
+**Latest release:** v1.2.1 · Hạ Long · **Platform:** Windows 10/11 x64 · **License:** AGPL-3.0-or-later · **Development:** Active, experimental connectors
 
 [Download](#download) · [Tiếng Việt](#tiếng-việt) · [Build from source](#build-from-source) · [Contributing](#contributing) · [Privacy and security](#privacy-and-security)
 
@@ -38,11 +38,11 @@ Features vary by platform, account, and service availability. Outgoing attachmen
 
 ## Download
 
-**ChatHub v1.2.0 · Hạ Long** is a portable Windows x64 release. On v1.0.0 or v1.1.0, open **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**. For earlier date-based builds, download the ZIP below.
+**ChatHub v1.2.1 · Hạ Long** is a portable Windows x64 release. On v1.0.0, v1.1.0 or v1.2.0, open **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**. For earlier date-based builds, download the ZIP below.
 
 - [Latest release and release notes](https://github.com/Quyen0305/ChatHub/releases/latest)
-- [Download v1.2.0 Portable (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.0/ChatHub-Portable-Windows-x64-v1.2.0.zip)
-- [Matching v1.2.0 source archive (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.0/ChatHub-Source-v1.2.0.zip)
+- [Download v1.2.1 Portable (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.1/ChatHub-Portable-Windows-x64-v1.2.1.zip)
+- [Matching v1.2.1 source archive (ZIP)](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.1/ChatHub-Source-v1.2.1.zip)
 
 Extract the **entire** portable ZIP into a writable folder, keep the `bin/` and `workers/` directories intact, and run `ChatHub.exe`.
 
@@ -50,7 +50,7 @@ ChatHub requires Windows 10/11 x64 with WebView2 Runtime. Windows N editions nee
 
 ## Build from source
 
-Use the [v1.2.0 tag](https://github.com/Quyen0305/ChatHub/tree/v1.2.0) or the matching source archive above. The custom archive also includes the third-party Zalo backup reader and dependency notices.
+Use the [v1.2.1 tag](https://github.com/Quyen0305/ChatHub/tree/v1.2.1) or the matching source archive above. The custom archive also includes the third-party Zalo backup reader and dependency notices.
 
 ### Requirements
 
@@ -136,7 +136,7 @@ See [Zalo phone history notes](docs/zalo-phone-sync.md) and [Messenger history a
 
 The [Windows test plan](docs/testing.md) includes [267 manual and simulated cases in Vietnamese](docs/test-cases.tsv). Download the [Excel test workbook](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.0/ChatHub-Test-Cases-v1.2.0.xlsx) to record each run and review automated results.
 
-The repository includes fixture-based tests for the application and connectors, along with UI tests. Use the v1.2.0 tag or matching source package for release-specific verification. The build script is the reference for development environment configuration.
+The repository includes fixture-based tests for the application and connectors, along with UI tests. Use the v1.2.1 tag or matching source package for release-specific verification. The build script is the reference for development environment configuration.
 
 ```powershell
 # From the repository root
@@ -198,11 +198,11 @@ The names Messenger and Zalo belong to their respective owners. This project mak
 
 [Tải bộ kiểm thử Excel](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.0/ChatHub-Test-Cases-v1.2.0.xlsx) hoặc xem [hướng dẫn chạy 267 ca kiểm thử](docs/testing.md).
 
-Nếu đang dùng v1.0.0 hoặc v1.1.0, chọn **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**.
+Nếu đang dùng v1.0.0, v1.1.0 hoặc v1.2.0, chọn **Cài đặt → Kiểm tra cập nhật → Tải bản mới → Cài và khởi động lại**.
 
-Nếu cài mới hoặc đang dùng bản đánh số theo ngày, [tải ChatHub v1.2.0 Portable](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.0/ChatHub-Portable-Windows-x64-v1.2.0.zip), giải nén toàn bộ vào thư mục mới có quyền ghi, giữ nguyên `bin/` và `workers/`, rồi chạy `ChatHub.exe`. Ứng dụng cần Windows 10/11 x64 và WebView2 Runtime. Windows N cần Media Feature Pack để gọi. Gói Portable đã kèm Node.js, FFmpeg và bộ đọc VNG, không cần cài Zalo PC.
+Nếu cài mới hoặc đang dùng bản đánh số theo ngày, [tải ChatHub v1.2.1 Portable](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.1/ChatHub-Portable-Windows-x64-v1.2.1.zip), giải nén toàn bộ vào thư mục mới có quyền ghi, giữ nguyên `bin/` và `workers/`, rồi chạy `ChatHub.exe`. Ứng dụng cần Windows 10/11 x64 và WebView2 Runtime. Windows N cần Media Feature Pack để gọi. Gói Portable đã kèm Node.js, FFmpeg và bộ đọc VNG, không cần cài Zalo PC.
 
-Để tự build v1.2.0, dùng [gói mã nguồn của bản phát hành](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.0/ChatHub-Source-v1.2.0.zip) hoặc thẻ `v1.2.0`. Cần Rust MSVC, Windows SDK / C++ Build Tools, Go theo `workers/messenger/go.mod`, GCC, `windres`, Node.js 24+ và npm. Để build từ nhánh main, chạy các lệnh sau trong PowerShell.
+Để tự build v1.2.1, dùng [gói mã nguồn của bản phát hành](https://github.com/Quyen0305/ChatHub/releases/download/v1.2.1/ChatHub-Source-v1.2.1.zip) hoặc thẻ `v1.2.1`. Cần Rust MSVC, Windows SDK / C++ Build Tools, Go theo `workers/messenger/go.mod`, GCC, `windres`, Node.js 24+ và npm. Để build từ nhánh main, chạy các lệnh sau trong PowerShell.
 
 ```powershell
 git clone https://github.com/Quyen0305/ChatHub.git
